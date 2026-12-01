@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         GD Gacha - Auto Opener (Points + Signed)
 // @namespace    http://tampermonkey.net/
-// @version      8.7
+// @version      8.8
 // @description  Claims daily orbs and free packs, then opens the best paid pack for the mode: Max points (Easy & Medium), Balanced (default: points plus in-stock signed-card EV, at most ~35% pts/orb loss), or Signed hunt. Optional duplicate selling stays OFF. Built for the Nov 29 balance update and the December signed rotation.
 // @match        https://gachagd.com/*
 // @grant        none
@@ -41,7 +41,8 @@
    v8.4 shows the running version in the HUD title. With Auto-reload on update on (default), it polls the GitHub raw @updateURL about every 20 minutes (plus once ~1 minute after load) and reloads this tab after the current pack when a newer version is up, so Tampermonkey can load it while you are away. The only new network call is that GitHub GET; it never talks to gachagd for the check. A localStorage guard caps retries at 12 per target version, at least 30 minutes apart, so a tab that reloads before Tampermonkey has the new file does not loop. When a loader is present, a reload is only triggered after the loader has stored the new source in its cache.
 
    v8.6 (Human pacing, default ON): /api/signed is polled every 120–180s instead of ~60s, tightening to 20–40s from 23:59:30–00:05 UTC and once 5–15s after a signed `from` time passes, so daily drops are not missed. Pack-card chances refresh every 10–15 min (was 8). Between opens, a log-normal 1.5–4s pause, plus a 20–90s break every 25–60 opens, skipped or cut to 1–3s when the current pick holds a ready>0 signed card. The toggle restores the old timings when off. Polling continues while the tab is hidden (unattended use). A tiny companion loader (GD Gacha - Loader) can inject this file from GitHub on each page load so updates no longer wait for Tampermonkey; the HUD badge reads LIVE UPDATE in that case, or standalone otherwise. window.__gdOpenerRunning prevents a double start if both are installed. Default mode is Auto: Easy & Medium for max points when no pullable signed card is ready; the moment one is (ready>0 and in a pack), chase its best pack by signed EV/orb with no points-loss cap, saving orbs if needed, then return to Easy & Medium. A signed pack that cannot be afforded even after the max wait (default 6h of orb regen) is skipped and noted in the HUD. v8.6.1: no behavior change (live-update test build). v8.6.2: Firefox fix. Tampermonkey's sandbox and the page are separate compartments in Firefox, so event.detail objects from the loader throw 'Permission denied' when read by page code; the 8.6/8.6.1 update listener and loader hook silently died and the tab never reloaded. Details are now read defensively (string or object, inside try), the update listener is bound at script start so an early loader event is not missed, the loader refresh is requested directly with a 30s timeout, and an unreadable 'updated' event still triggers an idle reload. v8.6.3/8.6.4: no behavior change (Firefox auto-reload tests).
-   v8.7: configurable chase-card list (default i n j u r y). A listed chase card with ready>0 that appears in a pack is always first: the pack with the best signed EV/orb for that card, and among packs within ~10% of those best odds, the one with the highest points per orb. Saving for a chase card ignores the max-wait / unreachable skip (it keeps saving). When no chase card is pullable, Auto is unchanged — other ready signed cards (same 10% points near-tie), else Easy & Medium. Orphan chase cards (not in any pack) do not change the pick. Free and daily packs still run while saving. */
+   v8.7: configurable chase-card list (default i n j u r y). A listed chase card with ready>0 that appears in a pack is always first: the pack with the best signed EV/orb for that card, and among packs within ~10% of those best odds, the one with the highest points per orb. Saving for a chase card ignores the max-wait / unreachable skip (it keeps saving). When no chase card is pullable, Auto is unchanged — other ready signed cards (same 10% points near-tie), else Easy & Medium. Orphan chase cards (not in any pack) do not change the pick. Free and daily packs still run while saving.
+   v8.8: match the Dec 1 2026 scoring deploy. signedRunFactor cap is 1.5 (was 5), so signed scores for runs of 1–11 copies drop; of=12+ is unchanged. Chase priority and pack UI hooks are unchanged. Site isVintage now excludes signed cards; the opener already never sells signed copies. */
 
 
 (function () {
@@ -86,7 +87,7 @@
       if (typeof window !== 'undefined' && window.__gdOpenerVersion) return String(window.__gdOpenerVersion);
       if (typeof GM_info !== 'undefined' && GM_info.script && GM_info.script.version) return String(GM_info.script.version);
     } catch (e) {}
-    return '8.7';
+    return '8.8';
   })();
   function fmtCheckTime(ts) {
     try { return new Date(ts).toLocaleTimeString('en-US', { timeZone: 'America/New_York', hour: 'numeric', minute: '2-digit' }); } catch (e) { return ''; }
@@ -117,12 +118,12 @@
   const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
   const RLABEL = { legendary: 'Legendary', mythic: 'Mythic', impossible: 'Supreme' }; // site now shows "impossible" as Supreme
 
-  // copyScore / collectionScore — live /shared/score.ts after the Nov 29 2026 update
+  // copyScore / collectionScore — live /shared/score.ts after the Dec 1 2026 signedRunFactor cap (1.5, was 5)
   const BASE = { common: .52, uncommon: .29, rare: .145, epic: .04, legendary: .004, mythic: .001, impossible: 1e-4 };
   const ICON = { common: .03 * .1475, uncommon: .004413, rare: .03 * .1473, epic: .03 * .1454, legendary: .003801, mythic: .01149, impossible: .0045 };
   const SPECIAL = { common: 3e-7, uncommon: 3e-7, rare: 9e-7, epic: 156e-7, legendary: 883e-7, mythic: .001 * .4681 * 2, impossible: 5556e-7 * 10 };
   const pullChance = (c) => { const m = c.modifiers ?? []; let r = BASE[c.rarity] ?? BASE.impossible; if (m.includes('special')) return r * SPECIAL[c.rarity]; if (m.includes('foil')) r *= .08; if (m.includes('full-art')) r *= .06; if (m.includes('icon')) r *= ICON[c.rarity]; return r; };
-  const signedRunFactor = (of) => Math.min(5, Math.max(1, Math.sqrt(25 / (of && of > 0 ? of : 25)))); // 1/1 → 5×, of≥25 → 1×
+  const signedRunFactor = (of) => Math.min(1.5, Math.max(1, Math.sqrt(25 / (of && of > 0 ? of : 25)))); // runs of 1–11 → 1.5×, of≥25 → 1×
   const copyScore = (c) => {
     if (c.artistCopy || c.valueless || c.signature?.number === 0) return 0;
     if (c.signature) {
@@ -790,6 +791,7 @@
     if (c.artistCopy) return 'artist copy';
     if (c.valueless) return 'valueless';
     if (c.unsellable) return 'unsellable';
+    // Site isVintage (Dec 1 2026) is !signature && (misprint || rarity changed). Signed cards are not vintage; they are already skipped above.
     if (c.misprint) return 'misprint/vintage';
     if ((c.modifiers || []).some((m) => m === 'golden' || m === 'special' || m === 'icon')) return 'golden/special/icon';
     if (!(c.rarity in BASE)) return 'unknown rarity';
