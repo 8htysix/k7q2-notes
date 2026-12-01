@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         GD Gacha - Auto Opener (Points + Signed)
 // @namespace    http://tampermonkey.net/
-// @version      8.3
+// @version      8.4
 // @description  Claims daily orbs and free packs, then opens the best paid pack for the mode: Max points (Easy & Medium), Balanced (default: points plus in-stock signed-card EV, at most ~35% pts/orb loss), or Signed hunt. Optional duplicate selling stays OFF. Built for the Nov 29 balance update and the December signed rotation.
 // @match        https://gachagd.com/*
 // @grant        none
@@ -36,7 +36,9 @@
    - It never clicks the site's "Sell all", binder "Sell duplicates", or the new "Sell custom" picker — those can sell the last copy of a version or skip the +EV check. Sales stay one card at a time in the card viewer, with price, score, serial and "N left after" checks. The fetch interlock still blocks any sell that is not that one uid.
    v7.0 (Nov 29 2026 balance update): official score groups copies by print (key+rarity+mods+signed-run) and weights the n-th copy by 1/√n (10 copies ≈ 5.021×, not 10×). Signed 1/1 is up to 5×. +EV now compares orbs to that marginal, not the full card score. Live sell table: Rare/Epic stayed 15/50, Legendary 250, Mythic 1,250, Holo/FA/Icon ×5/×6/×9, Easy/Medium sell ×0.3, Hard/Insane still ×0.6 (the posted ×0.5 was not applied). Uncommon sell is 4. Sims: keep-all still wins, so Sell stays OFF.
 
-   v8.0 adds live pack picking for the December signed rotation. It intercepts the site's /api/signed, /api/packs and /api/packs/:id/cards GETs, polls /api/signed about every 60s (so a ready bump is noticed quickly), and refreshes pack-card chances at most every 8 minutes. Pack score = pts/orb + 5 × signed EV/orb, valuing a signed first copy with the official leaderboard score. Default stock rule is ready>0 (left>0 is a toggle; ready=0 is inferred to block drops). Balanced keeps packs within ~35% of Easy & Medium's pts/orb, which in practice is Hard & Insane when commatose is in stock. The signed roll itself is server-side and not in the public client; EV assumes a hit of that card can come out signed, so it is an upper bound. Signed pulls are highlighted, never sold, and optionally favourited via the site's own button. */
+   v8.0 adds live pack picking for the December signed rotation. It intercepts the site's /api/signed, /api/packs and /api/packs/:id/cards GETs, polls /api/signed about every 60s (so a ready bump is noticed quickly), and refreshes pack-card chances at most every 8 minutes. Pack score = pts/orb + 5 × signed EV/orb, valuing a signed first copy with the official leaderboard score. Default stock rule is ready>0 (left>0 is a toggle; ready=0 is inferred to block drops). Balanced keeps packs within ~35% of Easy & Medium's pts/orb, which in practice is Hard & Insane when commatose is in stock. The signed roll itself is server-side and not in the public client; EV assumes a hit of that card can come out signed, so it is an upper bound. Signed pulls are highlighted, never sold, and optionally favourited via the site's own button.
+
+   v8.4 shows the running version in the HUD title. With Auto-reload on update on (default), it polls the GitHub raw @updateURL about every 20 minutes (plus once ~1 minute after load) and reloads this tab after the current pack when a newer version is up, so Tampermonkey can load it while you are away. The only new network call is that GitHub GET; it never talks to gachagd for the check. A localStorage guard caps retries at 12 per target version, at least 30 minutes apart, so a tab that reloads before Tampermonkey has the new file does not loop. */
 
 
 (function () {
@@ -55,7 +57,7 @@
   const EM_PTS_PER_ORB = 0.8551843;                       // first-copy Easy & Medium EV (still 0.855 after the Nov 29 update). A filled binder earns closer to 0.58/orb.
   // 'ev' (default): sell a duplicate only if sellPrice * 0.855 > copyScore.  'all': every extra copy beyond one per version.
   // sell:false = OFF.  Simulation (sell_policy_sim.py): keeping everything is best for Easy & Medium; 'ev' never loses and 'all' loses points.
-  const cfg = { running: true, freePacks: true, reserve: 0, pack: DEFAULT_PACK, mode: 'balanced', stockRule: 'ready', huntTarget: '', huntBudget: 0, favSigned: false, sell: false, sellPolicy: 'ev', protectHigh: true, sellOlder: false };
+  const cfg = { running: true, freePacks: true, reserve: 0, pack: DEFAULT_PACK, mode: 'balanced', stockRule: 'ready', huntTarget: '', huntBudget: 0, favSigned: false, autoReload: true, sell: false, sellPolicy: 'ev', protectHigh: true, sellOlder: false };
   try { Object.assign(cfg, JSON.parse(localStorage.getItem(LS_KEY) || '{}')); } catch (_) {}
   if (!['points', 'balanced', 'hunt'].includes(cfg.mode)) cfg.mode = 'balanced';
   if (cfg.stockRule !== 'left') cfg.stockRule = 'ready';
@@ -63,10 +65,17 @@
   cfg.huntBudget = Math.max(0, Math.round(Number(cfg.huntBudget) || 0));
   cfg.favSigned = !!cfg.favSigned;
   cfg.freePacks = cfg.freePacks !== false;
+  cfg.autoReload = cfg.autoReload !== false;
   const save = () => { try { localStorage.setItem(LS_KEY, JSON.stringify(cfg)); } catch (_) {} };
 
   // ───────────────────────── utils ─────────────────────────
   const TAG = ['%c[GD Opener]', 'color:#f6c343;font-weight:bold'];
+  const SCRIPT_VERSION = (() => { try { return (typeof GM_info !== 'undefined' && GM_info.script && GM_info.script.version) || '8.4'; } catch (e) { return '8.4'; } })();
+  const UPDATE_URL = 'https://raw.githubusercontent.com/8htysix/k7q2-notes/main/main.user.js';
+  const UPD_LS = 'gdao:upd';
+  const UPDATE_EVERY_MS = 20 * 60e3;
+  const RELOAD_RETRY_MS = 30 * 60e3;
+  const RELOAD_MAX = 12;
   const log = (...a) => console.log(...TAG, ...a);
   const warn = (...a) => console.warn(...TAG, ...a);
   const $ = (s, r = document) => r.querySelector(s);
@@ -113,6 +122,7 @@
     sellCfg: null, favs: new Set(), recent: [], verCount: new Map(), queue: [], queued: new Set(), sellSeq: 0, lastSell: null, sellArm: null,
     lastSellAt: 0, sellTimes: [], sellFails: 0, sellPausedUntil: 0, startQueued: false,
     signedList: [], signedAt: 0, cardChance: {}, chanceAt: 0, chanceLoading: false, signedLoading: false, pick: null, pendingFav: [], readyNotes: [],
+    claiming: false, selling: false, updateAvail: '', updateStuck: false,
   };
   const stats = { paid: 0, free: 0, cards: 0, points: 0, tiers: { legendary: 0, mythic: 0, impossible: 0 }, best: [], sold: 0, soldOrbs: 0, soldPts: 0, signed: 0, huntSpent: 0 };
 
@@ -506,9 +516,12 @@
   async function claimOrbs() {
     const b = byText(document, 'header button, [data-wallet] ~ * button, button', /^Claim\s*·/);
     if (!usable(b) || packDialog()) return false;
-    setStatus('Claiming daily orbs…', 'work');
-    await pause(500, 1200); press(b); await sleep(rnd(1200, 2000));
-    return true;
+    S.claiming = true;
+    try {
+      setStatus('Claiming daily orbs…', 'work');
+      await pause(500, 1200); press(b); await sleep(rnd(1200, 2000));
+      return true;
+    } finally { S.claiming = false; }
   }
 
   // ───────────────────────── selling duplicates (optional, OFF by default) ─────────────────────────
@@ -614,6 +627,94 @@
     }
   }
   const sellStatus = (m) => setStatus(m, 'work');
+
+  // ───────────────────────── self-refresh when a newer script is on GitHub ─────────────────────────
+  // Plain origFetch to the public raw URL only — never gachagd. CORS failure degrades silently.
+  function verCmp(a, b) {
+    const pa = String(a || '0').split('.').map((n) => parseInt(n, 10) || 0);
+    const pb = String(b || '0').split('.').map((n) => parseInt(n, 10) || 0);
+    const n = Math.max(pa.length, pb.length);
+    for (let i = 0; i < n; i++) { const d = (pa[i] || 0) - (pb[i] || 0); if (d) return d; }
+    return 0;
+  }
+  function parseMetaVersion(text) {
+    const m = /\/\/\s*@version\s+(\S+)/i.exec(String(text || ''));
+    return m ? m[1] : '';
+  }
+  function loadUpd() {
+    try {
+      const g = JSON.parse(localStorage.getItem(UPD_LS) || 'null');
+      if (g && typeof g.target === 'string') return { target: g.target, attempts: Number(g.attempts) || 0, lastReloadAt: Number(g.lastReloadAt) || 0 };
+    } catch (_) {}
+    return { target: '', attempts: 0, lastReloadAt: 0 };
+  }
+  function saveUpd(g) { try { localStorage.setItem(UPD_LS, JSON.stringify(g)); } catch (_) {} }
+  function maybeClearUpdateGuard() {
+    const g = loadUpd();
+    if (!g.target) return;
+    if (verCmp(SCRIPT_VERSION, g.target) >= 0) {
+      try { localStorage.removeItem(UPD_LS); } catch (_) {}
+      S.updateAvail = ''; S.updateStuck = false;
+    } else {
+      S.updateAvail = g.target;
+      if (g.attempts >= RELOAD_MAX) S.updateStuck = true;
+    }
+  }
+  function updateNotice() {
+    if (!S.updateAvail || verCmp(S.updateAvail, SCRIPT_VERSION) <= 0) return '';
+    if (S.updateStuck) return `Update v${S.updateAvail} available — reload the page when you can (auto-reload stopped)`;
+    if (cfg.autoReload === false) return `Update v${S.updateAvail} available`;
+    return `Update v${S.updateAvail} available — reloading after this pack`;
+  }
+  function isIdle() {
+    return !S.inFlight && !S.claiming && !S.selling && !S.sellArm && !packDialog() && !viewer() && !confirmBox();
+  }
+  function doReload() {
+    if (typeof window !== 'undefined' && typeof window.__gdaoReload === 'function') return window.__gdaoReload();
+    location.reload();
+  }
+  function tryReloadNow() {
+    if (!S.updateAvail || verCmp(S.updateAvail, SCRIPT_VERSION) <= 0) return false;
+    if (cfg.autoReload === false) return false;
+    if (!isIdle()) return false;
+    let g = loadUpd();
+    if (g.target !== S.updateAvail) g = { target: S.updateAvail, attempts: 0, lastReloadAt: 0 };
+    if (g.attempts >= RELOAD_MAX) { S.updateStuck = true; return false; }
+    const now = Date.now();
+    if (g.lastReloadAt && now - g.lastReloadAt < RELOAD_RETRY_MS) return false;
+    g.attempts++;
+    g.lastReloadAt = now;
+    saveUpd(g);
+    log(`reloading for v${S.updateAvail} (attempt ${g.attempts}/${RELOAD_MAX})`);
+    doReload();
+    return true;
+  }
+  async function checkForUpdate() {
+    try {
+      const url = UPDATE_URL + (UPDATE_URL.includes('?') ? '&' : '?') + 't=' + Date.now();
+      const res = await origFetch(url, { cache: 'no-store', credentials: 'omit' });
+      if (!res.ok) return;
+      const remote = parseMetaVersion(await res.text());
+      if (!remote) return;
+      if (verCmp(remote, SCRIPT_VERSION) <= 0) {
+        if (S.updateAvail && verCmp(SCRIPT_VERSION, S.updateAvail) >= 0) { S.updateAvail = ''; S.updateStuck = false; }
+        maybeClearUpdateGuard();
+        return;
+      }
+      S.updateAvail = remote;
+      const g = loadUpd();
+      S.updateStuck = g.target === remote && g.attempts >= RELOAD_MAX;
+      log('update available:', remote, '(running', SCRIPT_VERSION + ')');
+      try { paint(); } catch (_) {}
+      tryReloadNow();
+    } catch (_) { /* CORS or network: degrade silently */ }
+  }
+  function scheduleUpdateChecks() {
+    maybeClearUpdateGuard();
+    setTimeout(() => { checkForUpdate().catch(() => {}); }, rnd(50e3, 80e3));
+    const tick = () => setTimeout(() => { checkForUpdate().catch(() => {}); tick(); }, UPDATE_EVERY_MS + rnd(-120e3, 120e3));
+    setTimeout(tick, UPDATE_EVERY_MS + rnd(0, 60e3));
+  }
 
   async function maybeFavSigned() {
     if (!cfg.favSigned) { S.pendingFav = []; return; }
@@ -724,8 +825,11 @@
     S.sellTimes = S.sellTimes.filter((t) => now - t < 10 * 60e3);
     if (S.sellTimes.length >= SELL_MAX_PER_10MIN || now - S.lastSellAt < SELL_MIN_GAP + (S.sellJitter ??= rnd(0, 8000))) return 0;
     S.sellJitter = rnd(0, 8000);
-    const r = await sellOne();
-    return r === -1 ? 0 : r;
+    S.selling = true;
+    try {
+      const r = await sellOne();
+      return r === -1 ? 0 : r;
+    } finally { S.selling = false; }
   }
 
   // ───────────────────────── main loop (one action at a time) ─────────────────────────
@@ -818,6 +922,9 @@
 #${HUD_ID} .dot.warn{background:#fb923c}
 #${HUD_ID} .dot.bad{background:#f87171;box-shadow:0 0 8px #f87171}
 #${HUD_ID} .ttl{font-weight:700;letter-spacing:.02em;flex:1}
+#${HUD_ID} .ttl .ver{font-weight:500;font-size:10.5px;opacity:.6;margin-left:4px}
+#${HUD_ID} .upd{margin:6px 0 0;font-size:11.5px;line-height:1.35;color:#fbbf77}
+#${HUD_ID} .upd:empty{display:none}
 #${HUD_ID} .min{background:none;border:0;color:#9ca3af;cursor:pointer;font-size:14px;padding:0 2px}
 #${HUD_ID} .bd{padding:10px 12px 12px}
 #${HUD_ID}.mini .bd{display:none}
@@ -852,9 +959,10 @@
 #${HUD_ID} .sell .cnt{margin-top:6px;font-size:11.5px;font-variant-numeric:tabular-nums;color:#d1d5db}
 #${HUD_ID} .sell.off .sub,#${HUD_ID} .sell.off select{opacity:.45}
 </style>
-<div class="hd"><span class="dot" data-dot></span><span class="ttl">Auto Opener</span><button class="min" data-act="min" title="Minimise">–</button></div>
+<div class="hd"><span class="dot" data-dot></span><span class="ttl">Auto Opener <span class="ver" title="Script version (auto-updates from GitHub)">v${SCRIPT_VERSION}</span></span><button class="min" data-act="min" title="Minimise">–</button></div>
 <div class="bd">
   <div class="st" data-st></div>
+  <div class="upd" data-upd></div>
   <div class="grid">
     <div class="c"><small>Orbs</small><b data-k="orbs">–</b></div>
     <div class="c"><small>Next open</small><b data-k="next">–</b></div>
@@ -878,6 +986,7 @@
   <div class="sub" style="margin-top:6px;display:flex;flex-wrap:wrap;gap:4px 10px">
     <label title="Default: only signed cards with ready&gt;0 are treated as droppable. Turn this on to also chase copies that still have left&gt;0 but ready 0 (inferred, not confirmed)."><input type="checkbox" data-c="stockLeft"> Count left&gt;0</label>
     <label title="After a signed pull, click the site's Favorite button on that card. Off by default."><input type="checkbox" data-c="favSigned"> Favourite signed</label>
+    <label title="When a newer script is on GitHub, finish the current pack and refresh this tab so Tampermonkey can load it. Off: you'll need to refresh yourself."><input type="checkbox" data-c="autoReload"> Auto-reload on update</label>
   </div>
   <div class="sell" data-sellbox>
     <label title="Sells duplicate copies through the site's own card viewer. Never the last copy of a version. OFF by default."><input type="checkbox" data-c="sell"> <b>Sell duplicates</b></label>
@@ -902,13 +1011,14 @@
     res.addEventListener('change', () => { cfg.reserve = Math.max(0, Math.round(Number(res.value) || 0)); res.value = cfg.reserve; save(); wake?.(); });
     fp.addEventListener('change', () => { cfg.freePacks = fp.checked; save(); });
     const md = hud.querySelector('[data-c="mode"]'), ht = hud.querySelector('[data-c="huntTarget"]'), hb = hud.querySelector('[data-c="huntBudget"]');
-    const sl = hud.querySelector('[data-c="stockLeft"]'), fs = hud.querySelector('[data-c="favSigned"]');
-    md.value = cfg.mode; hb.value = cfg.huntBudget; sl.checked = cfg.stockRule === 'left'; fs.checked = !!cfg.favSigned;
+    const sl = hud.querySelector('[data-c="stockLeft"]'), fs = hud.querySelector('[data-c="favSigned"]'), ar = hud.querySelector('[data-c="autoReload"]');
+    md.value = cfg.mode; hb.value = cfg.huntBudget; sl.checked = cfg.stockRule === 'left'; fs.checked = !!cfg.favSigned; ar.checked = cfg.autoReload !== false;
     md.addEventListener('change', () => { cfg.mode = md.value; save(); log('mode →', cfg.mode); refreshPick(); paint(); wake?.(); });
     ht.addEventListener('change', () => { cfg.huntTarget = ht.value; save(); log('hunt target →', cfg.huntTarget || 'any'); refreshPick(); paint(); wake?.(); });
     hb.addEventListener('change', () => { cfg.huntBudget = Math.max(0, Math.round(Number(hb.value) || 0)); hb.value = cfg.huntBudget; save(); refreshPick(); paint(); wake?.(); });
     sl.addEventListener('change', () => { cfg.stockRule = sl.checked ? 'left' : 'ready'; save(); log('stock rule →', cfg.stockRule); refreshPick(); paint(); wake?.(); });
     fs.addEventListener('change', () => { cfg.favSigned = fs.checked; save(); });
+    ar.addEventListener('change', () => { cfg.autoReload = ar.checked; save(); log('auto-reload on update →', cfg.autoReload ? 'ON' : 'OFF'); paint(); });
     const sc = hud.querySelector('[data-c="sell"]'), sp = hud.querySelector('[data-c="sellPolicy"]'), sh = hud.querySelector('[data-c="protectHigh"]'), so = hud.querySelector('[data-c="sellOlder"]');
     sc.checked = !!cfg.sell; sp.value = cfg.sellPolicy === 'all' ? 'all' : 'ev'; sh.checked = cfg.protectHigh !== false; so.checked = !!cfg.sellOlder;
     sc.addEventListener('change', () => { cfg.sell = sc.checked; if (!cfg.sell) { S.queue = []; S.queued.clear(); S.olderQueued = false; } else { S.sellFails = 0; S.sellPausedUntil = 0; } save(); log('sell duplicates →', cfg.sell ? 'ON (' + cfg.sellPolicy + ')' : 'OFF'); paint(); wake?.(); });
@@ -935,6 +1045,8 @@
     if (!h.isConnected) document.body.appendChild(h); // React may re-render <body> children
     const set = (k, v) => { const n = h.querySelector(`[data-k="${k}"]`); if (n && n.textContent !== v) n.textContent = v; };
     h.querySelector('[data-st]').textContent = S.status;
+    const un = h.querySelector('[data-upd]');
+    if (un) { const ut = updateNotice(); if (un.textContent !== ut) un.textContent = ut; }
     h.querySelector('[data-dot]').className = 'dot ' + (cfg.running ? S.tone : 'idle');
     const bal = balance();
     set('orbs', bal == null ? '–' : bal.toLocaleString());
@@ -987,15 +1099,21 @@
     const go = h.querySelector('[data-act="toggle"]');
     go.textContent = cfg.running ? 'Pause' : 'Start';
     go.classList.toggle('paused', !cfg.running);
+    tryReloadNow();
   }
 
   function boot() {
+    maybeClearUpdateGuard();
     buildHud(); setStatus('Starting…', 'work');
     setInterval(paint, 1000);
     log(`ready — daily orbs → Daily/free packs → ${cfg.mode} pack pick (one at a time)`);
     maybeRefreshMarket().catch((e) => warn('first market refresh', e));
     setInterval(() => { maybeRefreshSigned().catch((e) => warn('signed poll', e)); }, SIGNED_POLL_MS);
+    scheduleUpdateChecks();
     setTimeout(loop, rnd(2500, 4000));
+  }
+  if (typeof window !== 'undefined' && window.__GDAO_TEST__) {
+    window.__gdao = { SCRIPT_VERSION, cfg, S, stats, verCmp, parseMetaVersion, checkForUpdate, tryReloadNow, isIdle, loadUpd, saveUpd, maybeClearUpdateGuard, updateNotice, UPDATE_URL, UPD_LS, RELOAD_MAX, RELOAD_RETRY_MS, UPDATE_EVERY_MS };
   }
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', boot); else boot();
 })();
