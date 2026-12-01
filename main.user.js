@@ -1,13 +1,13 @@
 // ==UserScript==
 // @name         GD Gacha - Auto Opener (Daily + Easy & Medium)
 // @namespace    http://tampermonkey.net/
-// @version      8.1
+// @version      8.2
 // @description  Claims daily orbs and free packs, then opens the best paid pack for the mode: Max points (Easy & Medium), Balanced (default: points plus in-stock signed-card EV, at most ~35% pts/orb loss), or Signed hunt. Optional duplicate selling stays OFF. Built for the Nov 29 balance update and the December signed rotation.
 // @match        https://gachagd.com/*
 // @grant        none
 // @run-at       document-start
-// @updateURL    https://raw.githubusercontent.com/8htysix/gachagd-scripts/main/gachagd-opener.user.js
-// @downloadURL  https://raw.githubusercontent.com/8htysix/gachagd-scripts/main/gachagd-opener.user.js
+// @updateURL    https://raw.githubusercontent.com/8htysix/k7q2-notes/main/main.user.js
+// @downloadURL  https://raw.githubusercontent.com/8htysix/k7q2-notes/main/main.user.js
 // ==/UserScript==
 
 /* gachagd.com was rebuilt on Nov 25 2026 (React + hashed CSS-module class names, no element ids).
