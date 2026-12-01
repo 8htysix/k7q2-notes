@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         GD Gacha - Auto Opener (Points + Signed)
 // @namespace    http://tampermonkey.net/
-// @version      8.5
+// @version      8.6
 // @description  Claims daily orbs and free packs, then opens the best paid pack for the mode: Max points (Easy & Medium), Balanced (default: points plus in-stock signed-card EV, at most ~35% pts/orb loss), or Signed hunt. Optional duplicate selling stays OFF. Built for the Nov 29 balance update and the December signed rotation.
 // @match        https://gachagd.com/*
 // @grant        none
@@ -38,12 +38,16 @@
 
    v8.0 adds live pack picking for the December signed rotation. It intercepts the site's /api/signed, /api/packs and /api/packs/:id/cards GETs, polls /api/signed about every 60s (so a ready bump is noticed quickly), and refreshes pack-card chances at most every 8 minutes. Pack score = pts/orb + 5 × signed EV/orb, valuing a signed first copy with the official leaderboard score. Default stock rule is ready>0 (left>0 is a toggle; ready=0 is inferred to block drops). Balanced keeps packs within ~35% of Easy & Medium's pts/orb, which in practice is Hard & Insane when commatose is in stock. The signed roll itself is server-side and not in the public client; EV assumes a hit of that card can come out signed, so it is an upper bound. Signed pulls are highlighted, never sold, and optionally favourited via the site's own button.
 
-   v8.4 shows the running version in the HUD title. With Auto-reload on update on (default), it polls the GitHub raw @updateURL about every 20 minutes (plus once ~1 minute after load) and reloads this tab after the current pack when a newer version is up, so Tampermonkey can load it while you are away. The only new network call is that GitHub GET; it never talks to gachagd for the check. A localStorage guard caps retries at 12 per target version, at least 30 minutes apart, so a tab that reloads before Tampermonkey has the new file does not loop. */
+   v8.4 shows the running version in the HUD title. With Auto-reload on update on (default), it polls the GitHub raw @updateURL about every 20 minutes (plus once ~1 minute after load) and reloads this tab after the current pack when a newer version is up, so Tampermonkey can load it while you are away. The only new network call is that GitHub GET; it never talks to gachagd for the check. A localStorage guard caps retries at 12 per target version, at least 30 minutes apart, so a tab that reloads before Tampermonkey has the new file does not loop. When a loader is present, a reload is only triggered after the loader has stored the new source in its cache.
+
+   v8.6 (Human pacing, default ON): /api/signed is polled every 120–180s instead of ~60s, tightening to 20–40s from 23:59:30–00:05 UTC and once 5–15s after a signed `from` time passes, so daily drops are not missed. Pack-card chances refresh every 10–15 min (was 8). Between opens, a log-normal 1.5–4s pause, plus a 20–90s break every 25–60 opens, skipped or cut to 1–3s when the current pick holds a ready>0 signed card. The toggle restores the old timings when off. Polling continues while the tab is hidden (unattended use). A tiny companion loader (GD Gacha - Loader) can inject this file from GitHub on each page load so updates no longer wait for Tampermonkey; the HUD badge reads LIVE UPDATE in that case, or standalone otherwise. window.__gdOpenerRunning prevents a double start if both are installed. Default mode is Auto: Easy & Medium for max points when no pullable signed card is ready; the moment one is (ready>0 and in a pack), chase its best pack by signed EV/orb with no points-loss cap, saving orbs if needed, then return to Easy & Medium. A signed pack that cannot be afforded even after the max wait (default 6h of orb regen) is skipped and noted in the HUD. */
 
 
 (function () {
   'use strict';
   if (typeof window === 'undefined' || typeof document === 'undefined') return;
+  if (window.__gdOpenerRunning) return;
+  window.__gdOpenerRunning = true;
 
   // ───────────────────────── config ─────────────────────────
   const DEFAULT_PACK = 'easy-medium';
@@ -57,20 +61,39 @@
   const EM_PTS_PER_ORB = 0.8551843;                       // first-copy Easy & Medium EV (still 0.855 after the Nov 29 update). A filled binder earns closer to 0.58/orb.
   // 'ev' (default): sell a duplicate only if sellPrice * 0.855 > copyScore.  'all': every extra copy beyond one per version.
   // sell:false = OFF.  Simulation (sell_policy_sim.py): keeping everything is best for Easy & Medium; 'ev' never loses and 'all' loses points.
-  const cfg = { running: true, freePacks: true, reserve: 0, pack: DEFAULT_PACK, mode: 'balanced', stockRule: 'ready', huntTarget: '', huntBudget: 0, favSigned: false, autoReload: true, sell: false, sellPolicy: 'ev', protectHigh: true, sellOlder: false };
+  const cfg = { running: true, freePacks: true, reserve: 0, pack: DEFAULT_PACK, mode: 'auto', stockRule: 'ready', huntTarget: '', huntBudget: 0, favSigned: false, autoReload: true, humanPace: true, saveForSigned: true, saveMaxHours: 6, sell: false, sellPolicy: 'ev', protectHigh: true, sellOlder: false };
   try { Object.assign(cfg, JSON.parse(localStorage.getItem(LS_KEY) || '{}')); } catch (_) {}
-  if (!['points', 'balanced', 'hunt'].includes(cfg.mode)) cfg.mode = 'balanced';
+  if (cfg.mode === 'balanced' && cfg.migratedAuto86 !== true) { cfg.mode = 'auto'; cfg.migratedAuto86 = true; }
+  if (!['auto', 'points', 'balanced', 'hunt'].includes(cfg.mode)) cfg.mode = 'auto';
+  cfg.saveForSigned = cfg.saveForSigned !== false;
+  cfg.saveMaxHours = Math.min(48, Math.max(1, Number(cfg.saveMaxHours) || 6));
   if (cfg.stockRule !== 'left') cfg.stockRule = 'ready';
   cfg.huntTarget = typeof cfg.huntTarget === 'string' ? cfg.huntTarget : '';
   cfg.huntBudget = Math.max(0, Math.round(Number(cfg.huntBudget) || 0));
   cfg.favSigned = !!cfg.favSigned;
   cfg.freePacks = cfg.freePacks !== false;
   cfg.autoReload = cfg.autoReload !== false;
+  cfg.humanPace = cfg.humanPace !== false;
   const save = () => { try { localStorage.setItem(LS_KEY, JSON.stringify(cfg)); } catch (_) {} };
 
   // ───────────────────────── utils ─────────────────────────
   const TAG = ['%c[GD Opener]', 'color:#f6c343;font-weight:bold'];
-  const SCRIPT_VERSION = (() => { try { return (typeof GM_info !== 'undefined' && GM_info.script && GM_info.script.version) || '8.5'; } catch (e) { return '8.5'; } })();
+  const VIA_LOADER = !!(typeof window !== 'undefined' && window.__gdLoadedByLoader);
+  const SCRIPT_VERSION = (() => {
+    try {
+      if (typeof window !== 'undefined' && window.__gdOpenerVersion) return String(window.__gdOpenerVersion);
+      if (typeof GM_info !== 'undefined' && GM_info.script && GM_info.script.version) return String(GM_info.script.version);
+    } catch (e) {}
+    return '8.6';
+  })();
+  function fmtCheckTime(ts) {
+    try { return new Date(ts).toLocaleTimeString('en-US', { timeZone: 'America/New_York', hour: 'numeric', minute: '2-digit' }); } catch (e) { return ''; }
+  }
+  function lastCheckTitle() {
+    const t = S.lastUpdateCheckAt || (typeof window !== 'undefined' && window.__gdLoaderLastCheck) || 0;
+    if (t) return 'Last update check ' + fmtCheckTime(t);
+    return VIA_LOADER ? 'Checks GitHub on every page load' : 'Checks GitHub about every 20 minutes';
+  }
   const UPDATE_URL = 'https://raw.githubusercontent.com/8htysix/k7q2-notes/main/main.user.js';
   const UPD_LS = 'gdao:upd';
   const UPDATE_EVERY_MS = 20 * 60e3;
@@ -122,7 +145,8 @@
     sellCfg: null, favs: new Set(), recent: [], verCount: new Map(), queue: [], queued: new Set(), sellSeq: 0, lastSell: null, sellArm: null,
     lastSellAt: 0, sellTimes: [], sellFails: 0, sellPausedUntil: 0, startQueued: false,
     signedList: [], signedAt: 0, cardChance: {}, chanceAt: 0, chanceLoading: false, signedLoading: false, pick: null, pendingFav: [], readyNotes: [],
-    claiming: false, selling: false, updateAvail: '', updateStuck: false,
+    claiming: false, selling: false, updateAvail: '', updateStuck: false, lastUpdateCheckAt: 0,
+    chanceEvery: 0, opensUntilBreak: null, signedPollTimer: 0, saveStartedAt: 0, saveSkipNote: '',
   };
   const stats = { paid: 0, free: 0, cards: 0, points: 0, tiers: { legendary: 0, mythic: 0, impossible: 0 }, best: [], sold: 0, soldOrbs: 0, soldPts: 0, signed: 0, huntSpent: 0 };
 
@@ -267,8 +291,122 @@
   const SIGNED_LAMBDA = 5;                 // pack score = pts/orb + λ × signed EV/orb (official first-copy score)
   const BALANCED_FLOOR = 0.65;             // Balanced: at most ~35% pts/orb loss vs Easy & Medium
   const PACK_PTS = { 'easy-medium': 0.8551843, 'hard-insane': 0.5701634, 'demon': 0.5522629, 'extreme': 0.3507347, 'list': 0.3333069, 'udl': 0.2602153, 'top10': 0.0922014 };
-  const CHANCE_MAX_AGE = 8 * 60e3;
-  const SIGNED_POLL_MS = 60e3;            // /api/signed only; matches the site's own signed-band refresh. Pack-card chances stay at 8 min.
+  const CHANCE_MAX_AGE = 8 * 60e3;       // Human pacing off (and v8.0–8.5 default)
+  const SIGNED_POLL_MS = 60e3;            // Human pacing off. On: 120–180s, or 20–40s in the daily drop window.
+
+  const fromPollIds = new Set();
+  const fromPollJitter = new Map();
+  function randn() {
+    let u = 0, v = 0;
+    while (u === 0) u = Math.random();
+    while (v === 0) v = Math.random();
+    return Math.sqrt(-2 * Math.log(u)) * Math.cos(2 * Math.PI * v);
+  }
+  function logNormalBetween(min, max) {
+    const lnMin = Math.log(min), lnMax = Math.log(max);
+    const mu = (lnMin + lnMax) / 2, sigma = (lnMax - lnMin) / 4;
+    const x = Math.exp(mu + sigma * randn());
+    return Math.min(max, Math.max(min, x));
+  }
+  function utcMidnight(now) {
+    const d = new Date(now);
+    return Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate(), 0, 0, 0);
+  }
+  function inDailyDropWindow(now = Date.now()) {
+    const mid = utcMidnight(now);
+    const inWin = (m) => now >= m - 30e3 && now < m + 5 * 60e3;
+    return inWin(mid) || inWin(mid + 864e5) || inWin(mid - 864e5);
+  }
+  function nextUtcMidnight(now = Date.now()) {
+    const mid = utcMidnight(now);
+    return now <= mid + 5 * 60e3 ? mid : mid + 864e5; // still in/after today's window → today's midnight; else tomorrow
+  }
+  function nextSignedDelay(now = Date.now()) {
+    if (cfg.humanPace === false) return SIGNED_POLL_MS;
+    if (inDailyDropWindow(now)) return rnd(20e3, 40e3);
+    const winStart = nextUtcMidnight(now) - 30e3;
+    const normal = rnd(120e3, 180e3);
+    if (winStart > now && winStart - now < normal) return Math.max(0, winStart - now) + rnd(0, 1000);
+    return normal;
+  }
+  function signedPollMinGap(now = Date.now()) {
+    if (cfg.humanPace === false) return SIGNED_POLL_MS;
+    if (inDailyDropWindow(now)) return 20e3;
+    return 120e3;
+  }
+  function rollChanceEvery() {
+    S.chanceEvery = rnd(10 * 60e3, 15 * 60e3);
+    return S.chanceEvery;
+  }
+  function chanceMaxAge() {
+    if (cfg.humanPace === false) return CHANCE_MAX_AGE;
+    return S.chanceEvery > 0 ? S.chanceEvery : rollChanceEvery();
+  }
+  function isSignedPickUrgent() {
+    const pick = S.pick;
+    if (!pick || !pick.id) return false;
+    const now = Date.now();
+    const stock = (S.signedList || []).filter((e) => entryInStock(e, 'ready', now));
+    if (!stock.length) return false;
+    const pack = (S.packs || []).find((p) => p.id === pick.id) || pick;
+    const ev = packSignedEV(pack, stock, S.cardChance, cfg.mode === 'hunt' ? cfg.huntTarget : '');
+    return ev.cards.some((c) => (c.ready || 0) > 0);
+  }
+  function openPaceDelay(pack, opts) {
+    if (cfg.humanPace === false) return opts && opts.free ? rnd(1500, 2500) : rnd(1500, 2600);
+    if (isSignedPickUrgent()) {
+      const ms = rnd(1000, 3000);
+      S.nextAt = Date.now() + ms;
+      return ms;
+    }
+    if (S.opensUntilBreak == null) S.opensUntilBreak = Math.round(rnd(25, 60));
+    S.opensUntilBreak--;
+    let ms;
+    if (S.opensUntilBreak <= 0) {
+      S.opensUntilBreak = Math.round(rnd(25, 60));
+      ms = rnd(20e3, 90e3);
+      setStatus(`Taking a short break (${fmtDur(ms)})…`, 'idle');
+    } else {
+      ms = logNormalBetween(1500, 4000);
+    }
+    S.nextAt = Date.now() + ms;
+    return ms;
+  }
+  function upcomingFromPolls(now = Date.now()) {
+    const horizon = now + (cfg.humanPace === false ? SIGNED_POLL_MS + 20e3 : 200e3);
+    const out = [];
+    for (const e of S.signedList || []) {
+      if (!e.from) continue;
+      const t = Date.parse(e.from);
+      if (!Number.isFinite(t)) continue;
+      const id = (e.card?.key || e.card?.name || '') + '|' + e.from;
+      if (!fromPollJitter.has(id)) fromPollJitter.set(id, rnd(5e3, 15e3));
+      const fireAt = t + fromPollJitter.get(id);
+      if (fireAt <= now - 1000 || fireAt > horizon) continue;
+      out.push({ id, from: t, fireAt, wait: fireAt - now, after: fromPollJitter.get(id) });
+    }
+    return out;
+  }
+  function scheduleFromPolls() {
+    const now = Date.now();
+    for (const u of upcomingFromPolls(now)) {
+      if (fromPollIds.has(u.id)) continue;
+      fromPollIds.add(u.id);
+      setTimeout(() => { maybeRefreshSigned(true).catch((e) => warn('from-poll', e)); }, Math.max(0, u.fireAt - Date.now()));
+    }
+  }
+  function armSignedPoll(delay, force) {
+    clearTimeout(S.signedPollTimer);
+    S.signedPollTimer = setTimeout(() => {
+      maybeRefreshSigned(!!force).catch((e) => warn('signed poll', e)).finally(() => {
+        const now = Date.now();
+        const next = nextSignedDelay(now);
+        // if a drop window starts before the next tick, wake at the window instead
+        armSignedPoll(next, !inDailyDropWindow(now) && inDailyDropWindow(now + next));
+      });
+    }, Math.max(0, delay));
+  }
+
   const ptsOf = (p) => PACK_PTS[p?.id] ?? 0;
   const signedCopyScore = (rarity, of) => copyScore({ rarity, modifiers: [], signature: { number: 1, of } });
   const signedTradeValue = (of) => Math.round(25000 / Math.sqrt(Math.max(1, of || 1)));
@@ -299,33 +437,39 @@
     }
     const shop = (packs || []).filter((p) => !p.retired && p.price > 0 && (!p.until || Date.parse(p.until) > now) && (!p.from || Date.parse(p.from) <= now));
     const target = mode === 'hunt' ? (huntTarget || '') : '';
+    const chase = mode === 'auto' || mode === 'hunt';
     let cands = shop.slice();
     if (mode === 'balanced') cands = cands.filter((p) => p.id === DEFAULT_PACK || ptsOf(p) >= emPts * BALANCED_FLOOR);
-    if (mode === 'hunt') {
-      cands = cands.filter((p) => packSignedEV(p, stock, chances, target).eCount > 0);
+    if (chase) {
+      cands = shop.filter((p) => packSignedEV(p, stock, chances, target).eCount > 0);
       if (!cands.length) {
-        const why = stock.length
-          ? (target ? 'Target is not in a paid pack, or chances have not loaded yet → Easy & Medium · 50 (max pts)' : 'No in-stock signed card has a known pack chance yet → Easy & Medium · 50 (max pts)')
-          : 'No signed cards in stock → Easy & Medium · 50 (max pts)';
+        const why = mode === 'auto'
+          ? (stock.length ? 'Auto: no pullable signed card in a pack → Easy & Medium · 50 (max pts)' : 'Auto: no signed cards ready → Easy & Medium · 50 (max pts)')
+          : (stock.length
+            ? (target ? 'Target is not in a paid pack, or chances have not loaded yet → Easy & Medium · 50 (max pts)' : 'No in-stock signed card has a known pack chance yet → Easy & Medium · 50 (max pts)')
+            : 'No signed cards in stock → Easy & Medium · 50 (max pts)');
         return { id: DEFAULT_PACK, name: em.name, price: em.price, why, ev: packSignedEV(em, stock, chances, ''), stock };
       }
     }
     let best = null;
     for (const p of cands) {
       const ev = packSignedEV(p, stock, chances, target);
-      const score = mode === 'hunt' ? ev.ev + ptsOf(p) * 1e-4 : ptsOf(p) + SIGNED_LAMBDA * ev.ev;
+      const score = chase ? ev.ev + ptsOf(p) * 1e-4 : ptsOf(p) + SIGNED_LAMBDA * ev.ev;
       if (!best || score > best.score) best = { pack: p, ev, score };
     }
-    if (!best || (mode !== 'hunt' && best.ev.eCount <= 0)) {
-      return { id: DEFAULT_PACK, name: em.name, price: em.price, why: 'No signed cards in stock → Easy & Medium · 50 (max pts)', ev: packSignedEV(em, stock, chances, ''), stock };
+    if (!best || (!chase && best.ev.eCount <= 0)) {
+      const why = mode === 'auto' ? 'Auto: Easy & Medium · 50 (max pts)' : 'No signed cards in stock → Easy & Medium · 50 (max pts)';
+      return { id: DEFAULT_PACK, name: em.name, price: em.price, why, ev: packSignedEV(em, stock, chances, ''), stock };
     }
     const p = best.pack, ev = best.ev;
     const who = ev.cards.map((h) => `${h.name} (~${Math.round((p.price / ((p.size || 1) * h.p))).toLocaleString()} orbs)`).join(', ');
     const why = mode === 'hunt'
       ? `Signed hunt: ${p.name} · ${p.price} — best signed EV/orb for ${target ? ev.cards[0]?.name || 'target' : 'any in-stock card'}`
-      : (p.id === DEFAULT_PACK
-        ? 'Balanced: Easy & Medium · 50 (max pts)'
-        : `Balanced: ${p.name} · ${p.price} — ${who || 'in-stock signed EV'}, still within 35% of E&M points`);
+      : mode === 'auto'
+        ? (p.id === DEFAULT_PACK ? 'Auto: Easy & Medium · 50 (max pts)' : `Auto: ${p.name} · ${p.price} — chasing ${who || 'a ready signed card'}`)
+        : (p.id === DEFAULT_PACK
+          ? 'Balanced: Easy & Medium · 50 (max pts)'
+          : `Balanced: ${p.name} · ${p.price} — ${who || 'in-stock signed EV'}, still within 35% of E&M points`);
     return { id: p.id, name: p.name, price: p.price, why, ev, stock, score: best.score };
   }
   function currentMarket() {
@@ -369,6 +513,7 @@
     refreshPick();
     paint();
     if (bumps.length) wake?.();
+    scheduleFromPolls();
   }
   function ingestPackChances(pid, cards) {
     if (!pid || !Array.isArray(cards)) return;
@@ -390,10 +535,11 @@
     if (!res.ok) throw new Error('HTTP ' + res.status);
     return res.json();
   }
-  async function maybeRefreshSigned() {
+  async function maybeRefreshSigned(force) {
     const now = Date.now();
     if (S.signedLoading || now < (S.marketRetryAt || 0)) return;
-    if (S.signedAt && now - S.signedAt < SIGNED_POLL_MS) return;
+    const minGap = force ? 8e3 : signedPollMinGap(now);
+    if (S.signedAt && now - S.signedAt < minGap) return;
     S.signedLoading = true;
     try {
       const j = await apiGet('/api/signed');
@@ -407,7 +553,7 @@
     const now = Date.now();
     try { await maybeRefreshSigned(); } catch (e) { warn('signed poll', e); }
     if (S.chanceLoading || now < (S.marketRetryAt || 0)) return;
-    const packsStale = !S.packs || now - (S.chanceAt || 0) > CHANCE_MAX_AGE;
+    const packsStale = !S.packs || now - (S.chanceAt || 0) > chanceMaxAge();
     const liveLeft = (S.signedList || []).filter((e) => entryLive(e, now));
     const needChances = liveLeft.some((e) => {
       const key = e.card?.key;
@@ -442,6 +588,7 @@
         }
       }
       S.chanceAt = Date.now();
+      if (cfg.humanPace !== false) rollChanceEvery();
       refreshPick();
     } catch (err) {
       warn('market refresh failed', err?.message || err);
@@ -449,6 +596,42 @@
     } finally {
       S.chanceLoading = false;
     }
+  }
+
+  const SAVE_DEFAULT_MS = 6 * 3600e3;
+  function packsHolding(key, packs, chances) {
+    return (packs || []).filter((p) => !p.retired && p.price > 0 && chances && chances[p.id] && chances[p.id][key] > 0);
+  }
+  function orphanReadyEntries(signed, packs, chances, now) {
+    return (signed || []).filter((e) => (e.ready || 0) > 0 && entryLive(e, now) && e.card?.key && !packsHolding(e.card.key, packs, chances).length);
+  }
+  function orphanReadyText(signed, packs, chances, now) {
+    return orphanReadyEntries(signed, packs, chances, now).map((e) => `${e.card.name}: ${e.ready} ready (not in any pack)`);
+  }
+  function readyCardOfPick(pick) {
+    const cards = (pick && pick.ev && pick.ev.cards) || [];
+    const ready = cards.filter((c) => (c.ready || 0) > 0);
+    if (!ready.length) return null;
+    return ready.slice().sort((a, b) => (b.p || 0) - (a.p || 0))[0];
+  }
+  function maxOrbsInWindow(bal, wallet, waitMs) {
+    const cap = wallet && wallet.cap != null ? wallet.cap : Infinity;
+    const rate = !wallet ? 0 : ((bal < (wallet.cap != null ? wallet.cap : Infinity) ? wallet.perHour : (wallet.slowPerHour || wallet.perHour)) || 0);
+    return Math.min(cap, (Number(bal) || 0) + rate * (waitMs / 3600e3));
+  }
+  function saveForDecision({ mode, saveForSigned, saveMaxMs, saveStartedAt, pick, bal, reserve, wallet, now }) {
+    const waitMs = saveMaxMs > 0 ? saveMaxMs : SAVE_DEFAULT_MS;
+    const need = (pick && pick.price || 0) + (Number(reserve) || 0);
+    const have = bal == null ? 0 : bal;
+    const card = readyCardOfPick(pick);
+    const chasing = (mode === 'auto' || mode === 'hunt' || mode === 'balanced') && pick && pick.id && pick.id !== DEFAULT_PACK && pick.price > 0 && card && (card.ready || 0) > 0;
+    if (!chasing) return { action: 'open', packId: (pick && pick.id) || DEFAULT_PACK, have, need, reason: 'no-chase' };
+    if (have >= need) return { action: 'open', packId: pick.id, card, packName: pick.name, have, need, reason: 'affordable' };
+    if (saveForSigned === false) return { action: 'fallback', packId: DEFAULT_PACK, card, packName: pick.name, have, need, reason: 'save-off' };
+    const maxReach = maxOrbsInWindow(have, wallet, waitMs);
+    if (need > maxReach) return { action: 'unreachable', packId: DEFAULT_PACK, card, packName: pick.name, have, need, maxReach, waitMs, reason: 'unreachable' };
+    if (saveStartedAt && now - saveStartedAt >= waitMs) return { action: 'timeout', packId: DEFAULT_PACK, card, packName: pick.name, have, need, waitMs, reason: 'timeout' };
+    return { action: 'save', packId: pick.id, card, packName: pick.name, have, need, startedAt: saveStartedAt || now, waitMs, reason: 'saving' };
   }
   // === END v8 pick ===
 
@@ -689,25 +872,45 @@
     doReload();
     return true;
   }
+  function noteUpdateCheck(ts) {
+    if (ts) { S.lastUpdateCheckAt = ts; try { window.__gdLoaderLastCheck = ts; } catch (_) {} }
+  }
+  function applyRemoteVersion(remote, cacheReady) {
+    if (!remote) return;
+    if (verCmp(remote, SCRIPT_VERSION) <= 0) {
+      if (S.updateAvail && verCmp(SCRIPT_VERSION, S.updateAvail) >= 0) { S.updateAvail = ''; S.updateStuck = false; }
+      maybeClearUpdateGuard();
+      try { paint(); } catch (_) {}
+      return;
+    }
+    if (cacheReady === false) return; // loader present but cache does not yet have the new file — do not reload
+    S.updateAvail = remote;
+    const g = loadUpd();
+    S.updateStuck = g.target === remote && g.attempts >= RELOAD_MAX;
+    log('update available:', remote, '(running', SCRIPT_VERSION + ')');
+    try { paint(); } catch (_) {}
+    tryReloadNow();
+  }
   async function checkForUpdate() {
     try {
+      const hook = (typeof window !== 'undefined' && window.__gdLoader && typeof window.__gdLoader.refresh === 'function') ? window.__gdLoader : null;
+      if (hook) {
+        const r = await hook.refresh();
+        if (!r || r.ok === false) return;
+        if (r.checkedAt) noteUpdateCheck(r.checkedAt);
+        const remote = r.version || '';
+        const cacheReady = !!remote; // refresh only reports a version once it is in the loader cache (or already was)
+        applyRemoteVersion(remote, cacheReady);
+        return;
+      }
       const url = UPDATE_URL + (UPDATE_URL.includes('?') ? '&' : '?') + 't=' + Date.now();
       const res = await origFetch(url, { cache: 'no-store', credentials: 'omit' });
       if (!res.ok) return;
       const remote = parseMetaVersion(await res.text());
       if (!remote) return;
-      if (verCmp(remote, SCRIPT_VERSION) <= 0) {
-        if (S.updateAvail && verCmp(SCRIPT_VERSION, S.updateAvail) >= 0) { S.updateAvail = ''; S.updateStuck = false; }
-        maybeClearUpdateGuard();
-        return;
-      }
-      S.updateAvail = remote;
-      const g = loadUpd();
-      S.updateStuck = g.target === remote && g.attempts >= RELOAD_MAX;
-      log('update available:', remote, '(running', SCRIPT_VERSION + ')');
-      try { paint(); } catch (_) {}
-      tryReloadNow();
-    } catch (_) { /* CORS or network: degrade silently */ }
+      noteUpdateCheck(Date.now());
+      applyRemoteVersion(remote, true);
+    } catch (_) { /* CORS, CSP, or network: degrade silently */ }
   }
   function scheduleUpdateChecks() {
     maybeClearUpdateGuard();
@@ -854,7 +1057,7 @@
       for (const p of freePacks()) {
         if (!packBtn(p.name)) continue;
         const r = await open(p);
-        if (r !== 'skipped') return r === 'ok' ? rnd(1500, 2500) : 1000;
+        if (r !== 'skipped') return r === 'ok' ? openPaceDelay(p, { free: true }) : 1000;
       }
     }
 
@@ -863,11 +1066,41 @@
     if (cfg.sell) { const r = await maybeSell(); if (r) return r; }
 
     const pick = refreshPick();
-    const pk = packInfo(pick.id) || packInfo(DEFAULT_PACK);
-    const bal = balance(), need = pk.price + (Number(cfg.reserve) || 0);
+    const bal = balance();
     if (bal == null) return setStatus('Reading wallet…', 'idle'), 2000;
+    const decision = saveForDecision({
+      mode: cfg.mode, saveForSigned: cfg.saveForSigned !== false,
+      saveMaxMs: (Number(cfg.saveMaxHours) || 6) * 3600e3, saveStartedAt: S.saveStartedAt,
+      pick, bal, reserve: cfg.reserve, wallet: S.wallet, now: Date.now(),
+    });
+    let pk = packInfo(pick.id) || packInfo(DEFAULT_PACK);
+    if (decision.action === 'save') {
+      S.saveStartedAt = decision.startedAt;
+      S.saveSkipNote = '';
+      const eta = orbEta(decision.need);
+      S.nextAt = eta ? Date.now() + eta : 0;
+      setStatus(`Saving for ${decision.packName} (${decision.have}/${decision.need}) — ${decision.card.name} ready`, 'idle');
+      return eta ? Math.max(2000, Math.min(eta / 3, 30e3)) + rnd(0, 1500) : rnd(4000, 8000);
+    }
+    if (decision.action === 'unreachable') {
+      S.saveStartedAt = 0;
+      S.saveSkipNote = `Can't reach ${decision.packName} (${decision.need}) in ${fmtDur(decision.waitMs)} (have ${decision.have}, cap ${S.wallet?.cap ?? '—'}) — back to Easy & Medium`;
+      log(S.saveSkipNote);
+      pk = packInfo(DEFAULT_PACK);
+    } else if (decision.action === 'timeout' || decision.action === 'fallback') {
+      S.saveStartedAt = 0;
+      S.saveSkipNote = decision.action === 'timeout'
+        ? `Gave up saving for ${decision.packName} after ${fmtDur(decision.waitMs)} — back to Easy & Medium`
+        : '';
+      if (S.saveSkipNote) log(S.saveSkipNote);
+      pk = packInfo(DEFAULT_PACK);
+    } else {
+      S.saveStartedAt = 0;
+      if (decision.reason === 'no-chase' || decision.reason === 'affordable') S.saveSkipNote = '';
+    }
+    const need = pk.price + (Number(cfg.reserve) || 0);
     if (!packBtn(pk.name)) return setStatus(`${pk.name} isn't in the pack carousel`, 'warn'), 5000;
-    if (bal >= need) { const r = await open(pk); return r === 'ok' ? rnd(1500, 2600) : r === 'failed' ? 1000 : 3000; }
+    if (bal >= need) { const r = await open(pk); return r === 'ok' ? openPaceDelay(pk) : r === 'failed' ? 1000 : 3000; }
     const eta = orbEta(need);
     S.nextAt = eta ? Date.now() + eta : 0;
     setStatus(`Waiting for orbs · ${bal}/${need} for ${pk.name}`, 'idle');
@@ -923,6 +1156,11 @@
 #${HUD_ID} .dot.bad{background:#f87171;box-shadow:0 0 8px #f87171}
 #${HUD_ID} .ttl{font-weight:700;letter-spacing:.02em;flex:1}
 #${HUD_ID} .ttl .ver{font-weight:500;font-size:10.5px;opacity:.6;margin-left:4px}
+#${HUD_ID} .ttl .badge{display:inline-block;font-weight:700;font-size:9px;letter-spacing:.04em;line-height:1;margin-left:6px;padding:2px 5px;border-radius:4px;vertical-align:middle;position:relative;top:-1px}
+#${HUD_ID} .ttl .badge.live{background:#14532d;color:#86efac}
+#${HUD_ID} .ttl .badge.alone{background:#3f3f46;color:#a1a1aa}
+#${HUD_ID} .orphan{margin-top:6px;font-size:11px;line-height:1.4;color:#fbbf77}
+#${HUD_ID} .savenote{margin-top:6px;font-size:11px;line-height:1.35;color:#fbbf77}
 #${HUD_ID} .upd{margin:6px 0 0;font-size:11.5px;line-height:1.35;color:#fbbf77}
 #${HUD_ID} .upd:empty{display:none}
 #${HUD_ID} .min{background:none;border:0;color:#9ca3af;cursor:pointer;font-size:14px;padding:0 2px}
@@ -959,7 +1197,7 @@
 #${HUD_ID} .sell .cnt{margin-top:6px;font-size:11.5px;font-variant-numeric:tabular-nums;color:#d1d5db}
 #${HUD_ID} .sell.off .sub,#${HUD_ID} .sell.off select{opacity:.45}
 </style>
-<div class="hd"><span class="dot" data-dot></span><span class="ttl">Auto Opener <span class="ver" title="Script version (auto-updates from GitHub)">v${SCRIPT_VERSION}</span></span><button class="min" data-act="min" title="Minimise">–</button></div>
+<div class="hd"><span class="dot" data-dot></span><span class="ttl">Auto Opener <span class="ver" title="Script version">v${SCRIPT_VERSION}</span><span class="badge ${VIA_LOADER ? 'live' : 'alone'}" data-build title="">${VIA_LOADER ? 'LIVE UPDATE' : 'standalone'}</span></span><button class="min" data-act="min" title="Minimise">–</button></div>
 <div class="bd">
   <div class="st" data-st></div>
   <div class="upd" data-upd></div>
@@ -973,10 +1211,12 @@
   <div class="best" data-best></div>
   <div class="pick" data-pick></div>
   <div class="sig" data-signed></div>
+  <div class="orphan" data-orphan></div>
   <div class="drop" data-drop></div>
   <div class="row"><select data-c="mode" title="How to pick the paid pack">
+    <option value="auto">Auto (default)</option>
     <option value="points">Max points</option>
-    <option value="balanced">Balanced (default)</option>
+    <option value="balanced">Balanced (~35% cap)</option>
     <option value="hunt">Signed hunt</option>
   </select></div>
   <div class="huntbox" data-huntbox>
@@ -987,6 +1227,9 @@
     <label title="Default: only signed cards with ready&gt;0 are treated as droppable. Turn this on to also chase copies that still have left&gt;0 but ready 0 (inferred, not confirmed)."><input type="checkbox" data-c="stockLeft"> Count left&gt;0</label>
     <label title="After a signed pull, click the site's Favorite button on that card. Off by default."><input type="checkbox" data-c="favSigned"> Favourite signed</label>
     <label title="When a newer script is on GitHub, finish the current pack and refresh this tab so Tampermonkey can load it. Off: you'll need to refresh yourself."><input type="checkbox" data-c="autoReload"> Auto-reload on update</label>
+    <label title="Slightly slower, less regular requests so the account looks more like a person. Signed-card checks stay quicker around the daily drop, and long breaks are skipped when a signed card is ready in the current pack. Off restores the old timings."><input type="checkbox" data-c="humanPace"> Human pacing</label>
+    <label title="When a pullable signed card is ready and the pack costs more than your balance, stop opening paid packs and save orbs (free packs and daily orbs still run). Off: keep opening Easy & Medium instead."><input type="checkbox" data-c="saveForSigned"> Save orbs for signed</label>
+    <label title="Give up saving and go back to Easy & Medium after this many hours, or sooner if the card's ready hits 0. If the pack costs more than you could earn in this window, it is skipped immediately.">Max wait (h) <input type="number" min="1" max="48" step="1" data-c="saveMaxHours"></label>
   </div>
   <div class="sell" data-sellbox>
     <label title="Sells duplicate copies through the site's own card viewer. Never the last copy of a version. OFF by default."><input type="checkbox" data-c="sell"> <b>Sell duplicates</b></label>
@@ -1011,14 +1254,19 @@
     res.addEventListener('change', () => { cfg.reserve = Math.max(0, Math.round(Number(res.value) || 0)); res.value = cfg.reserve; save(); wake?.(); });
     fp.addEventListener('change', () => { cfg.freePacks = fp.checked; save(); });
     const md = hud.querySelector('[data-c="mode"]'), ht = hud.querySelector('[data-c="huntTarget"]'), hb = hud.querySelector('[data-c="huntBudget"]');
-    const sl = hud.querySelector('[data-c="stockLeft"]'), fs = hud.querySelector('[data-c="favSigned"]'), ar = hud.querySelector('[data-c="autoReload"]');
-    md.value = cfg.mode; hb.value = cfg.huntBudget; sl.checked = cfg.stockRule === 'left'; fs.checked = !!cfg.favSigned; ar.checked = cfg.autoReload !== false;
+    const sl = hud.querySelector('[data-c="stockLeft"]'), fs = hud.querySelector('[data-c="favSigned"]'), ar = hud.querySelector('[data-c="autoReload"]'), hp = hud.querySelector('[data-c="humanPace"]');
+    const sv = hud.querySelector('[data-c="saveForSigned"]'), shrs = hud.querySelector('[data-c="saveMaxHours"]');
+    md.value = cfg.mode; hb.value = cfg.huntBudget; sl.checked = cfg.stockRule === 'left'; fs.checked = !!cfg.favSigned; ar.checked = cfg.autoReload !== false; hp.checked = cfg.humanPace !== false;
+    sv.checked = cfg.saveForSigned !== false; shrs.value = cfg.saveMaxHours;
     md.addEventListener('change', () => { cfg.mode = md.value; save(); log('mode →', cfg.mode); refreshPick(); paint(); wake?.(); });
     ht.addEventListener('change', () => { cfg.huntTarget = ht.value; save(); log('hunt target →', cfg.huntTarget || 'any'); refreshPick(); paint(); wake?.(); });
     hb.addEventListener('change', () => { cfg.huntBudget = Math.max(0, Math.round(Number(hb.value) || 0)); hb.value = cfg.huntBudget; save(); refreshPick(); paint(); wake?.(); });
     sl.addEventListener('change', () => { cfg.stockRule = sl.checked ? 'left' : 'ready'; save(); log('stock rule →', cfg.stockRule); refreshPick(); paint(); wake?.(); });
     fs.addEventListener('change', () => { cfg.favSigned = fs.checked; save(); });
     ar.addEventListener('change', () => { cfg.autoReload = ar.checked; save(); log('auto-reload on update →', cfg.autoReload ? 'ON' : 'OFF'); paint(); });
+    hp.addEventListener('change', () => { cfg.humanPace = hp.checked; save(); log('human pacing →', cfg.humanPace ? 'ON' : 'OFF'); if (cfg.humanPace) { S.opensUntilBreak = null; rollChanceEvery(); } });
+    sv.addEventListener('change', () => { cfg.saveForSigned = sv.checked; if (!cfg.saveForSigned) S.saveStartedAt = 0; save(); log('save orbs for signed →', cfg.saveForSigned ? 'ON' : 'OFF'); paint(); wake?.(); });
+    shrs.addEventListener('change', () => { cfg.saveMaxHours = Math.min(48, Math.max(1, Math.round(Number(shrs.value) || 6))); shrs.value = cfg.saveMaxHours; save(); paint(); wake?.(); });
     const sc = hud.querySelector('[data-c="sell"]'), sp = hud.querySelector('[data-c="sellPolicy"]'), sh = hud.querySelector('[data-c="protectHigh"]'), so = hud.querySelector('[data-c="sellOlder"]');
     sc.checked = !!cfg.sell; sp.value = cfg.sellPolicy === 'all' ? 'all' : 'ev'; sh.checked = cfg.protectHigh !== false; so.checked = !!cfg.sellOlder;
     sc.addEventListener('change', () => { cfg.sell = sc.checked; if (!cfg.sell) { S.queue = []; S.queued.clear(); S.olderQueued = false; } else { S.sellFails = 0; S.sellPausedUntil = 0; } save(); log('sell duplicates →', cfg.sell ? 'ON (' + cfg.sellPolicy + ')' : 'OFF'); paint(); wake?.(); });
@@ -1045,6 +1293,7 @@
     if (!h.isConnected) document.body.appendChild(h); // React may re-render <body> children
     const set = (k, v) => { const n = h.querySelector(`[data-k="${k}"]`); if (n && n.textContent !== v) n.textContent = v; };
     h.querySelector('[data-st]').textContent = S.status;
+    const badge = h.querySelector('[data-build]'); if (badge) { const tt = lastCheckTitle(); if (badge.getAttribute('title') !== tt) badge.setAttribute('title', tt); }
     const un = h.querySelector('[data-upd]');
     if (un) { const ut = updateNotice(); if (un.textContent !== ut) un.textContent = ut; }
     h.querySelector('[data-dot]').className = 'dot ' + (cfg.running ? S.tone : 'idle');
@@ -1076,6 +1325,13 @@
       const shtml = notes.concat(lines.map((t) => `<div>${t}</div>`)).join('');
       if (sig.innerHTML !== shtml) sig.innerHTML = shtml;
     }
+    const oEl = h.querySelector('[data-orphan]');
+    if (oEl) {
+      const lines = orphanReadyText(S.signedList, S.packs, S.cardChance, now);
+      const skip = S.saveSkipNote ? [S.saveSkipNote] : [];
+      const otxt = skip.concat(lines).map((t) => `<div>${esc(t)}</div>`).join('');
+      if (oEl.innerHTML !== otxt) oEl.innerHTML = otxt;
+    }
     const dropAt = nextSignedDrop(now), dEl = h.querySelector('[data-drop]');
     if (dEl) {
       let dtxt = '';
@@ -1104,16 +1360,22 @@
 
   function boot() {
     maybeClearUpdateGuard();
+    if (typeof window !== 'undefined' && window.__gdLoaderLastCheck) S.lastUpdateCheckAt = window.__gdLoaderLastCheck;
+    document.addEventListener('gd-loader-updated', (e) => {
+      const d = e.detail || {};
+      if (d.checkedAt) noteUpdateCheck(d.checkedAt);
+      applyRemoteVersion(d.version || '', true);
+    });
     buildHud(); setStatus('Starting…', 'work');
     setInterval(paint, 1000);
     log(`ready — daily orbs → Daily/free packs → ${cfg.mode} pack pick (one at a time)`);
     maybeRefreshMarket().catch((e) => warn('first market refresh', e));
-    setInterval(() => { maybeRefreshSigned().catch((e) => warn('signed poll', e)); }, SIGNED_POLL_MS);
+    armSignedPoll(nextSignedDelay(), false);
     scheduleUpdateChecks();
     setTimeout(loop, rnd(2500, 4000));
   }
   if (typeof window !== 'undefined' && window.__GDAO_TEST__) {
-    window.__gdao = { SCRIPT_VERSION, cfg, S, stats, verCmp, parseMetaVersion, checkForUpdate, tryReloadNow, isIdle, loadUpd, saveUpd, maybeClearUpdateGuard, updateNotice, UPDATE_URL, UPD_LS, RELOAD_MAX, RELOAD_RETRY_MS, UPDATE_EVERY_MS };
+    window.__gdao = { SCRIPT_VERSION, VIA_LOADER, cfg, S, stats, verCmp, parseMetaVersion, checkForUpdate, tryReloadNow, isIdle, loadUpd, saveUpd, maybeClearUpdateGuard, updateNotice, UPDATE_URL, UPD_LS, RELOAD_MAX, RELOAD_RETRY_MS, UPDATE_EVERY_MS, SIGNED_POLL_MS, CHANCE_MAX_AGE, inDailyDropWindow, nextSignedDelay, signedPollMinGap, chanceMaxAge, rollChanceEvery, logNormalBetween, openPaceDelay, isSignedPickUrgent, upcomingFromPolls, scheduleFromPolls, maybeRefreshSigned, utcMidnight, nextUtcMidnight, fmtCheckTime, lastCheckTitle, applyRemoteVersion, saveForDecision, orphanReadyText, orphanReadyEntries, maxOrbsInWindow, readyCardOfPick, SAVE_DEFAULT_MS };
   }
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', boot); else boot();
 })();
