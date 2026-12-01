@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         GD Gacha - Auto Opener (Points + Signed)
 // @namespace    http://tampermonkey.net/
-// @version      8.6.4
+// @version      8.7
 // @description  Claims daily orbs and free packs, then opens the best paid pack for the mode: Max points (Easy & Medium), Balanced (default: points plus in-stock signed-card EV, at most ~35% pts/orb loss), or Signed hunt. Optional duplicate selling stays OFF. Built for the Nov 29 balance update and the December signed rotation.
 // @match        https://gachagd.com/*
 // @grant        none
@@ -40,7 +40,8 @@
 
    v8.4 shows the running version in the HUD title. With Auto-reload on update on (default), it polls the GitHub raw @updateURL about every 20 minutes (plus once ~1 minute after load) and reloads this tab after the current pack when a newer version is up, so Tampermonkey can load it while you are away. The only new network call is that GitHub GET; it never talks to gachagd for the check. A localStorage guard caps retries at 12 per target version, at least 30 minutes apart, so a tab that reloads before Tampermonkey has the new file does not loop. When a loader is present, a reload is only triggered after the loader has stored the new source in its cache.
 
-   v8.6 (Human pacing, default ON): /api/signed is polled every 120–180s instead of ~60s, tightening to 20–40s from 23:59:30–00:05 UTC and once 5–15s after a signed `from` time passes, so daily drops are not missed. Pack-card chances refresh every 10–15 min (was 8). Between opens, a log-normal 1.5–4s pause, plus a 20–90s break every 25–60 opens, skipped or cut to 1–3s when the current pick holds a ready>0 signed card. The toggle restores the old timings when off. Polling continues while the tab is hidden (unattended use). A tiny companion loader (GD Gacha - Loader) can inject this file from GitHub on each page load so updates no longer wait for Tampermonkey; the HUD badge reads LIVE UPDATE in that case, or standalone otherwise. window.__gdOpenerRunning prevents a double start if both are installed. Default mode is Auto: Easy & Medium for max points when no pullable signed card is ready; the moment one is (ready>0 and in a pack), chase its best pack by signed EV/orb with no points-loss cap, saving orbs if needed, then return to Easy & Medium. A signed pack that cannot be afforded even after the max wait (default 6h of orb regen) is skipped and noted in the HUD. v8.6.1: no behavior change (live-update test build). v8.6.2: Firefox fix. Tampermonkey's sandbox and the page are separate compartments in Firefox, so event.detail objects from the loader throw 'Permission denied' when read by page code; the 8.6/8.6.1 update listener and loader hook silently died and the tab never reloaded. Details are now read defensively (string or object, inside try), the update listener is bound at script start so an early loader event is not missed, the loader refresh is requested directly with a 30s timeout, and an unreadable 'updated' event still triggers an idle reload. v8.6.3/8.6.4: no behavior change (Firefox auto-reload tests). */
+   v8.6 (Human pacing, default ON): /api/signed is polled every 120–180s instead of ~60s, tightening to 20–40s from 23:59:30–00:05 UTC and once 5–15s after a signed `from` time passes, so daily drops are not missed. Pack-card chances refresh every 10–15 min (was 8). Between opens, a log-normal 1.5–4s pause, plus a 20–90s break every 25–60 opens, skipped or cut to 1–3s when the current pick holds a ready>0 signed card. The toggle restores the old timings when off. Polling continues while the tab is hidden (unattended use). A tiny companion loader (GD Gacha - Loader) can inject this file from GitHub on each page load so updates no longer wait for Tampermonkey; the HUD badge reads LIVE UPDATE in that case, or standalone otherwise. window.__gdOpenerRunning prevents a double start if both are installed. Default mode is Auto: Easy & Medium for max points when no pullable signed card is ready; the moment one is (ready>0 and in a pack), chase its best pack by signed EV/orb with no points-loss cap, saving orbs if needed, then return to Easy & Medium. A signed pack that cannot be afforded even after the max wait (default 6h of orb regen) is skipped and noted in the HUD. v8.6.1: no behavior change (live-update test build). v8.6.2: Firefox fix. Tampermonkey's sandbox and the page are separate compartments in Firefox, so event.detail objects from the loader throw 'Permission denied' when read by page code; the 8.6/8.6.1 update listener and loader hook silently died and the tab never reloaded. Details are now read defensively (string or object, inside try), the update listener is bound at script start so an early loader event is not missed, the loader refresh is requested directly with a 30s timeout, and an unreadable 'updated' event still triggers an idle reload. v8.6.3/8.6.4: no behavior change (Firefox auto-reload tests).
+   v8.7: configurable chase-card list (default i n j u r y). A listed chase card with ready>0 that appears in a pack is always first: the pack with the best signed EV/orb for that card, and among packs within ~10% of those best odds, the one with the highest points per orb. Saving for a chase card ignores the max-wait / unreachable skip (it keeps saving). When no chase card is pullable, Auto is unchanged — other ready signed cards (same 10% points near-tie), else Easy & Medium. Orphan chase cards (not in any pack) do not change the pick. Free and daily packs still run while saving. */
 
 
 (function () {
@@ -61,12 +62,13 @@
   const EM_PTS_PER_ORB = 0.8551843;                       // first-copy Easy & Medium EV (still 0.855 after the Nov 29 update). A filled binder earns closer to 0.58/orb.
   // 'ev' (default): sell a duplicate only if sellPrice * 0.855 > copyScore.  'all': every extra copy beyond one per version.
   // sell:false = OFF.  Simulation (sell_policy_sim.py): keeping everything is best for Easy & Medium; 'ev' never loses and 'all' loses points.
-  const cfg = { running: true, freePacks: true, reserve: 0, pack: DEFAULT_PACK, mode: 'auto', stockRule: 'ready', huntTarget: '', huntBudget: 0, favSigned: false, autoReload: true, humanPace: true, saveForSigned: true, saveMaxHours: 6, sell: false, sellPolicy: 'ev', protectHigh: true, sellOlder: false };
+  const cfg = { running: true, freePacks: true, reserve: 0, pack: DEFAULT_PACK, mode: 'auto', stockRule: 'ready', huntTarget: '', huntBudget: 0, favSigned: false, autoReload: true, humanPace: true, saveForSigned: true, saveMaxHours: 6, chaseCards: ['i n j u r y'], sell: false, sellPolicy: 'ev', protectHigh: true, sellOlder: false };
   try { Object.assign(cfg, JSON.parse(localStorage.getItem(LS_KEY) || '{}')); } catch (_) {}
   if (cfg.mode === 'balanced' && cfg.migratedAuto86 !== true) { cfg.mode = 'auto'; cfg.migratedAuto86 = true; }
   if (!['auto', 'points', 'balanced', 'hunt'].includes(cfg.mode)) cfg.mode = 'auto';
   cfg.saveForSigned = cfg.saveForSigned !== false;
   cfg.saveMaxHours = Math.min(48, Math.max(1, Number(cfg.saveMaxHours) || 6));
+  cfg.chaseCards = parseChaseCards(cfg.chaseCards);
   if (cfg.stockRule !== 'left') cfg.stockRule = 'ready';
   cfg.huntTarget = typeof cfg.huntTarget === 'string' ? cfg.huntTarget : '';
   cfg.huntBudget = Math.max(0, Math.round(Number(cfg.huntBudget) || 0));
@@ -84,7 +86,7 @@
       if (typeof window !== 'undefined' && window.__gdOpenerVersion) return String(window.__gdOpenerVersion);
       if (typeof GM_info !== 'undefined' && GM_info.script && GM_info.script.version) return String(GM_info.script.version);
     } catch (e) {}
-    return '8.6.4';
+    return '8.7';
   })();
   function fmtCheckTime(ts) {
     try { return new Date(ts).toLocaleTimeString('en-US', { timeZone: 'America/New_York', hour: 'numeric', minute: '2-digit' }); } catch (e) { return ''; }
@@ -345,6 +347,7 @@
   function isSignedPickUrgent() {
     const pick = S.pick;
     if (!pick || !pick.id) return false;
+    if (pick.chase) return true;
     const now = Date.now();
     const stock = (S.signedList || []).filter((e) => entryInStock(e, 'ready', now));
     if (!stock.length) return false;
@@ -427,15 +430,73 @@
     const evPts = (pack.size || 1) * hits.reduce((t, h) => t + h.p * h.value, 0);
     return { ev: evPts / pack.price, pPack: 1 - Math.pow(1 - pSlot, pack.size || 1), eCount, orbsPer: eCount ? pack.price / eCount : Infinity, cards: hits };
   }
-  function pickPaidPackFrom({ mode, stockRule, huntTarget, huntBudget, huntSpent, signed, packs, chances, now }) {
+  const CHASE_ODDS_BAND = 0.9; // packs within 10% of the best per-orb signed odds may yield to higher pts/orb
+  function normName(s) {
+    return String(s || '').toLowerCase().replace(/\s+/g, ' ').trim();
+  }
+  function parseChaseCards(v) {
+    if (v == null) return ['i n j u r y'];
+    const parts = Array.isArray(v) ? v : String(v).split(',');
+    const out = [], seen = new Set();
+    for (const p of parts) {
+      const raw = String(p).replace(/\s+/g, ' ').trim();
+      if (!raw) continue;
+      const k = normName(raw);
+      if (seen.has(k)) continue;
+      seen.add(k);
+      out.push(raw);
+    }
+    return out;
+  }
+  function nameMatchesChase(name, list) {
+    const n = normName(name);
+    return !!(n && (list || []).some((c) => normName(c) === n));
+  }
+  function findActiveChase(signed, packs, chances, now, stockRule, chaseList) {
+    for (const label of (chaseList || [])) {
+      for (const e of signed || []) {
+        if (!nameMatchesChase(e.card?.name, [label])) continue;
+        if (!entryInStock(e, stockRule, now)) continue;
+        if (!e.card?.key || !packsHolding(e.card.key, packs, chances).length) continue;
+        return { entry: e, label: e.card.name };
+      }
+    }
+    return null;
+  }
+  // Among packs that can drop the target (or any in-stock signed card if no target),
+  // take the best signed EV/orb, then among packs within 10% of that, the highest pts/orb (then cheaper).
+  function pickBestPackForTarget(shop, stock, chances, targetKey) {
+    const scored = [];
+    for (const p of shop || []) {
+      const ev = packSignedEV(p, stock, chances, targetKey || '');
+      if (!(ev.eCount > 0)) continue;
+      scored.push({ pack: p, ev, odds: ev.ev, pts: ptsOf(p) });
+    }
+    if (!scored.length) return null;
+    const bestOdds = Math.max(...scored.map((s) => s.odds));
+    const band = scored.filter((s) => s.odds >= bestOdds * CHASE_ODDS_BAND);
+    band.sort((a, b) => (b.pts - a.pts) || ((a.pack.price || 0) - (b.pack.price || 0)) || (b.odds - a.odds));
+    return band[0];
+  }
+  function pickPaidPackFrom({ mode, stockRule, huntTarget, huntBudget, huntSpent, signed, packs, chances, now, chaseCards }) {
+
     const em = (packs || []).find((p) => p.id === DEFAULT_PACK) || { id: DEFAULT_PACK, name: 'Easy & Medium', price: 50, size: 5 };
     const emPts = ptsOf(em) || EM_PTS_PER_ORB;
     const stock = (signed || []).filter((e) => entryInStock(e, stockRule, now));
+    const shop = (packs || []).filter((p) => !p.retired && p.price > 0 && (!p.until || Date.parse(p.until) > now) && (!p.from || Date.parse(p.from) <= now));
+    const activeChase = findActiveChase(signed, packs, chances, now, stockRule, parseChaseCards(chaseCards));
+    if (activeChase) {
+      const best = pickBestPackForTarget(shop, stock, chances, activeChase.entry.card.key);
+      if (best) {
+        const p = best.pack, ev = best.ev;
+        const nm = activeChase.entry.card.name;
+        return { id: p.id, name: p.name, price: p.price, why: `CHASE: ${nm} — ${p.name} · ${p.price}`, ev, stock, score: best.odds, chase: nm, chaseKey: activeChase.entry.card.key };
+      }
+    }
     if (mode === 'points') return { id: DEFAULT_PACK, name: em.name, price: em.price, why: 'Max points: Easy & Medium · 50 (max pts)', ev: packSignedEV(em, stock, chances, ''), stock };
     if (mode === 'hunt' && huntBudget > 0 && (huntSpent || 0) >= huntBudget) {
       return { id: DEFAULT_PACK, name: em.name, price: em.price, why: `Hunt budget spent (${Math.round(huntSpent)}/${huntBudget} orbs) → Easy & Medium · 50 (max pts)`, ev: packSignedEV(em, stock, chances, ''), stock };
     }
-    const shop = (packs || []).filter((p) => !p.retired && p.price > 0 && (!p.until || Date.parse(p.until) > now) && (!p.from || Date.parse(p.from) <= now));
     const target = mode === 'hunt' ? (huntTarget || '') : '';
     const chase = mode === 'auto' || mode === 'hunt';
     let cands = shop.slice();
@@ -452,10 +513,15 @@
       }
     }
     let best = null;
-    for (const p of cands) {
-      const ev = packSignedEV(p, stock, chances, target);
-      const score = chase ? ev.ev + ptsOf(p) * 1e-4 : ptsOf(p) + SIGNED_LAMBDA * ev.ev;
-      if (!best || score > best.score) best = { pack: p, ev, score };
+    if (chase) {
+      best = pickBestPackForTarget(cands, stock, chances, target);
+      if (best) best = { pack: best.pack, ev: best.ev, score: best.odds };
+    } else {
+      for (const p of cands) {
+        const ev = packSignedEV(p, stock, chances, target);
+        const score = ptsOf(p) + SIGNED_LAMBDA * ev.ev;
+        if (!best || score > best.score) best = { pack: p, ev, score };
+      }
     }
     if (!best || (!chase && best.ev.eCount <= 0)) {
       const why = mode === 'auto' ? 'Auto: Easy & Medium · 50 (max pts)' : 'No signed cards in stock → Easy & Medium · 50 (max pts)';
@@ -473,7 +539,7 @@
     return { id: p.id, name: p.name, price: p.price, why, ev, stock, score: best.score };
   }
   function currentMarket() {
-    return { mode: cfg.mode, stockRule: cfg.stockRule, huntTarget: cfg.huntTarget, huntBudget: Number(cfg.huntBudget) || 0, huntSpent: stats.huntSpent || 0, signed: S.signedList, packs: S.packs || [], chances: S.cardChance, now: Date.now() };
+    return { mode: cfg.mode, stockRule: cfg.stockRule, huntTarget: cfg.huntTarget, huntBudget: Number(cfg.huntBudget) || 0, huntSpent: stats.huntSpent || 0, signed: S.signedList, packs: S.packs || [], chances: S.cardChance, now: Date.now(), chaseCards: cfg.chaseCards };
   }
   function refreshPick() {
     const pick = pickPaidPackFrom(currentMarket());
@@ -626,8 +692,10 @@
     const card = readyCardOfPick(pick);
     const chasing = (mode === 'auto' || mode === 'hunt' || mode === 'balanced') && pick && pick.id && pick.id !== DEFAULT_PACK && pick.price > 0 && card && (card.ready || 0) > 0;
     if (!chasing) return { action: 'open', packId: (pick && pick.id) || DEFAULT_PACK, have, need, reason: 'no-chase' };
-    if (have >= need) return { action: 'open', packId: pick.id, card, packName: pick.name, have, need, reason: 'affordable' };
-    if (saveForSigned === false) return { action: 'fallback', packId: DEFAULT_PACK, card, packName: pick.name, have, need, reason: 'save-off' };
+    const priorityChase = !!(pick && pick.chase);
+    if (have >= need) return { action: 'open', packId: pick.id, card, packName: pick.name, have, need, reason: 'affordable', chase: priorityChase };
+    if (saveForSigned === false) return { action: 'fallback', packId: DEFAULT_PACK, card, packName: pick.name, have, need, reason: 'save-off', chase: priorityChase };
+    if (priorityChase) return { action: 'save', packId: pick.id, card, packName: pick.name, have, need, startedAt: saveStartedAt || now, waitMs, reason: 'saving', chase: true };
     const maxReach = maxOrbsInWindow(have, wallet, waitMs);
     if (need > maxReach) return { action: 'unreachable', packId: DEFAULT_PACK, card, packName: pick.name, have, need, maxReach, waitMs, reason: 'unreachable' };
     if (saveStartedAt && now - saveStartedAt >= waitMs) return { action: 'timeout', packId: DEFAULT_PACK, card, packName: pick.name, have, need, waitMs, reason: 'timeout' };
@@ -1113,7 +1181,9 @@
       S.saveSkipNote = '';
       const eta = orbEta(decision.need);
       S.nextAt = eta ? Date.now() + eta : 0;
-      setStatus(`Saving for ${decision.packName} (${decision.have}/${decision.need}) — ${decision.card.name} ready`, 'idle');
+      setStatus(decision.chase
+        ? `CHASE: ${decision.card.name} — saving for ${decision.packName} (${decision.have}/${decision.need})`
+        : `Saving for ${decision.packName} (${decision.have}/${decision.need}) — ${decision.card.name} ready`, 'idle');
       return eta ? Math.max(2000, Math.min(eta / 3, 30e3)) + rnd(0, 1500) : rnd(4000, 8000);
     }
     if (decision.action === 'unreachable') {
@@ -1263,8 +1333,9 @@
     <label title="When a newer script is on GitHub, finish the current pack and refresh this tab so Tampermonkey can load it. Off: you'll need to refresh yourself."><input type="checkbox" data-c="autoReload"> Auto-reload on update</label>
     <label title="Slightly slower, less regular requests so the account looks more like a person. Signed-card checks stay quicker around the daily drop, and long breaks are skipped when a signed card is ready in the current pack. Off restores the old timings."><input type="checkbox" data-c="humanPace"> Human pacing</label>
     <label title="When a pullable signed card is ready and the pack costs more than your balance, stop opening paid packs and save orbs (free packs and daily orbs still run). Off: keep opening Easy & Medium instead."><input type="checkbox" data-c="saveForSigned"> Save orbs for signed</label>
-    <label title="Give up saving and go back to Easy & Medium after this many hours, or sooner if the card's ready hits 0. If the pack costs more than you could earn in this window, it is skipped immediately.">Max wait (h) <input type="number" min="1" max="48" step="1" data-c="saveMaxHours"></label>
+    <label title="Give up saving and go back to Easy & Medium after this many hours, or sooner if the card's ready hits 0. If the pack costs more than you could earn in this window, it is skipped immediately. Chase cards (below) ignore this skip and keep saving.">Max wait (h) <input type="number" min="1" max="48" step="1" data-c="saveMaxHours"></label>
   </div>
+  <div class="row" style="margin-top:6px"><label title="Comma-separated signed card names. When a listed card has ready&gt;0 and is in a pack, it is picked first (best odds, then points if odds are close). Default: i n j u r y. Names match case-insensitively with spaces normalised. A chase card that is not in any pack is listed as an orphan and does not change the pick.">Chase cards <input type="text" data-c="chaseCards" placeholder="i n j u r y" style="width:14em"></label></div>
   <div class="sell" data-sellbox>
     <label title="Sells duplicate copies through the site's own card viewer. Never the last copy of a version. OFF by default."><input type="checkbox" data-c="sell"> <b>Sell duplicates</b></label>
     <div class="row" style="margin-top:6px"><select data-c="sellPolicy" title="Which duplicates to sell">
@@ -1289,9 +1360,9 @@
     fp.addEventListener('change', () => { cfg.freePacks = fp.checked; save(); });
     const md = hud.querySelector('[data-c="mode"]'), ht = hud.querySelector('[data-c="huntTarget"]'), hb = hud.querySelector('[data-c="huntBudget"]');
     const sl = hud.querySelector('[data-c="stockLeft"]'), fs = hud.querySelector('[data-c="favSigned"]'), ar = hud.querySelector('[data-c="autoReload"]'), hp = hud.querySelector('[data-c="humanPace"]');
-    const sv = hud.querySelector('[data-c="saveForSigned"]'), shrs = hud.querySelector('[data-c="saveMaxHours"]');
+    const sv = hud.querySelector('[data-c="saveForSigned"]'), shrs = hud.querySelector('[data-c="saveMaxHours"]'), chs = hud.querySelector('[data-c="chaseCards"]');
     md.value = cfg.mode; hb.value = cfg.huntBudget; sl.checked = cfg.stockRule === 'left'; fs.checked = !!cfg.favSigned; ar.checked = cfg.autoReload !== false; hp.checked = cfg.humanPace !== false;
-    sv.checked = cfg.saveForSigned !== false; shrs.value = cfg.saveMaxHours;
+    sv.checked = cfg.saveForSigned !== false; shrs.value = cfg.saveMaxHours; chs.value = (cfg.chaseCards || []).join(', ');
     md.addEventListener('change', () => { cfg.mode = md.value; save(); log('mode →', cfg.mode); refreshPick(); paint(); wake?.(); });
     ht.addEventListener('change', () => { cfg.huntTarget = ht.value; save(); log('hunt target →', cfg.huntTarget || 'any'); refreshPick(); paint(); wake?.(); });
     hb.addEventListener('change', () => { cfg.huntBudget = Math.max(0, Math.round(Number(hb.value) || 0)); hb.value = cfg.huntBudget; save(); refreshPick(); paint(); wake?.(); });
@@ -1301,6 +1372,7 @@
     hp.addEventListener('change', () => { cfg.humanPace = hp.checked; save(); log('human pacing →', cfg.humanPace ? 'ON' : 'OFF'); if (cfg.humanPace) { S.opensUntilBreak = null; rollChanceEvery(); } });
     sv.addEventListener('change', () => { cfg.saveForSigned = sv.checked; if (!cfg.saveForSigned) S.saveStartedAt = 0; save(); log('save orbs for signed →', cfg.saveForSigned ? 'ON' : 'OFF'); paint(); wake?.(); });
     shrs.addEventListener('change', () => { cfg.saveMaxHours = Math.min(48, Math.max(1, Math.round(Number(shrs.value) || 6))); shrs.value = cfg.saveMaxHours; save(); paint(); wake?.(); });
+    chs.addEventListener('change', () => { cfg.chaseCards = parseChaseCards(chs.value); chs.value = cfg.chaseCards.join(', '); save(); log('chase cards →', cfg.chaseCards.join(', ') || '(none)'); refreshPick(); paint(); wake?.(); });
     const sc = hud.querySelector('[data-c="sell"]'), sp = hud.querySelector('[data-c="sellPolicy"]'), sh = hud.querySelector('[data-c="protectHigh"]'), so = hud.querySelector('[data-c="sellOlder"]');
     sc.checked = !!cfg.sell; sp.value = cfg.sellPolicy === 'all' ? 'all' : 'ev'; sh.checked = cfg.protectHigh !== false; so.checked = !!cfg.sellOlder;
     sc.addEventListener('change', () => { cfg.sell = sc.checked; if (!cfg.sell) { S.queue = []; S.queued.clear(); S.olderQueued = false; } else { S.sellFails = 0; S.sellPausedUntil = 0; } save(); log('sell duplicates →', cfg.sell ? 'ON (' + cfg.sellPolicy + ')' : 'OFF'); paint(); wake?.(); });
@@ -1353,7 +1425,8 @@
       const lines = live.length ? live.map((e) => {
         const stock = entryInStock(e, cfg.stockRule, now);
         const packs = (S.packs || []).filter((p) => !p.retired && S.cardChance[p.id]?.[e.card.key] > 0).map((p) => p.name.replace(/ Pack$/, ''));
-        return `${stock ? '●' : '○'} ${esc(e.card.name)} · ${e.left}/${e.of} left · ready ${e.ready || 0}${packs.length ? ' · ' + packs.join(', ') : ''}`;
+        const star = nameMatchesChase(e.card?.name, cfg.chaseCards) ? '★ ' : '';
+        return `${stock ? '●' : '○'} ${star}${esc(e.card.name)} · ${e.left}/${e.of} left · ready ${e.ready || 0}${packs.length ? ' · ' + packs.join(', ') : ''}`;
       }) : ['No live signed cards with copies left.'];
       const notes = (S.readyNotes || []).slice(0, 4).map((b) => `<div class="go-live">ready up: ${esc(b.name)} ${b.from}→${b.to}</div>`);
       const shtml = notes.concat(lines.map((t) => `<div>${t}</div>`)).join('');
@@ -1406,7 +1479,7 @@
     setTimeout(loop, rnd(2500, 4000));
   }
   if (typeof window !== 'undefined' && window.__GDAO_TEST__) {
-    window.__gdao = { SCRIPT_VERSION, VIA_LOADER, cfg, S, stats, verCmp, parseMetaVersion, checkForUpdate, tryReloadNow, isIdle, loadUpd, saveUpd, maybeClearUpdateGuard, updateNotice, UPDATE_URL, UPD_LS, RELOAD_MAX, RELOAD_RETRY_MS, UPDATE_EVERY_MS, SIGNED_POLL_MS, CHANCE_MAX_AGE, inDailyDropWindow, nextSignedDelay, signedPollMinGap, chanceMaxAge, rollChanceEvery, logNormalBetween, openPaceDelay, isSignedPickUrgent, upcomingFromPolls, scheduleFromPolls, maybeRefreshSigned, utcMidnight, nextUtcMidnight, fmtCheckTime, lastCheckTitle, applyRemoteVersion, saveForDecision, orphanReadyText, orphanReadyEntries, maxOrbsInWindow, readyCardOfPick, SAVE_DEFAULT_MS };
+    window.__gdao = { SCRIPT_VERSION, VIA_LOADER, cfg, S, stats, verCmp, parseMetaVersion, checkForUpdate, tryReloadNow, isIdle, loadUpd, saveUpd, maybeClearUpdateGuard, updateNotice, UPDATE_URL, UPD_LS, RELOAD_MAX, RELOAD_RETRY_MS, UPDATE_EVERY_MS, SIGNED_POLL_MS, CHANCE_MAX_AGE, inDailyDropWindow, nextSignedDelay, signedPollMinGap, chanceMaxAge, rollChanceEvery, logNormalBetween, openPaceDelay, isSignedPickUrgent, upcomingFromPolls, scheduleFromPolls, maybeRefreshSigned, utcMidnight, nextUtcMidnight, fmtCheckTime, lastCheckTitle, applyRemoteVersion, saveForDecision, orphanReadyText, orphanReadyEntries, maxOrbsInWindow, readyCardOfPick, SAVE_DEFAULT_MS, parseChaseCards, normName, nameMatchesChase, findActiveChase, pickBestPackForTarget, CHASE_ODDS_BAND, pickPaidPackFrom };
   }
   document.addEventListener('gd-loader-updated', (e) => { if (S.booted) onLoaderUpdated(e); else S.pendingLoaderUpdate = e; });
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', boot); else boot();
