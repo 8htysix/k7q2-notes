@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         GD Gacha - Auto Opener (Points + Signed)
 // @namespace    http://tampermonkey.net/
-// @version      8.6.1
+// @version      8.6.2
 // @description  Claims daily orbs and free packs, then opens the best paid pack for the mode: Max points (Easy & Medium), Balanced (default: points plus in-stock signed-card EV, at most ~35% pts/orb loss), or Signed hunt. Optional duplicate selling stays OFF. Built for the Nov 29 balance update and the December signed rotation.
 // @match        https://gachagd.com/*
 // @grant        none
@@ -40,7 +40,7 @@
 
    v8.4 shows the running version in the HUD title. With Auto-reload on update on (default), it polls the GitHub raw @updateURL about every 20 minutes (plus once ~1 minute after load) and reloads this tab after the current pack when a newer version is up, so Tampermonkey can load it while you are away. The only new network call is that GitHub GET; it never talks to gachagd for the check. A localStorage guard caps retries at 12 per target version, at least 30 minutes apart, so a tab that reloads before Tampermonkey has the new file does not loop. When a loader is present, a reload is only triggered after the loader has stored the new source in its cache.
 
-   v8.6 (Human pacing, default ON): /api/signed is polled every 120–180s instead of ~60s, tightening to 20–40s from 23:59:30–00:05 UTC and once 5–15s after a signed `from` time passes, so daily drops are not missed. Pack-card chances refresh every 10–15 min (was 8). Between opens, a log-normal 1.5–4s pause, plus a 20–90s break every 25–60 opens, skipped or cut to 1–3s when the current pick holds a ready>0 signed card. The toggle restores the old timings when off. Polling continues while the tab is hidden (unattended use). A tiny companion loader (GD Gacha - Loader) can inject this file from GitHub on each page load so updates no longer wait for Tampermonkey; the HUD badge reads LIVE UPDATE in that case, or standalone otherwise. window.__gdOpenerRunning prevents a double start if both are installed. Default mode is Auto: Easy & Medium for max points when no pullable signed card is ready; the moment one is (ready>0 and in a pack), chase its best pack by signed EV/orb with no points-loss cap, saving orbs if needed, then return to Easy & Medium. A signed pack that cannot be afforded even after the max wait (default 6h of orb regen) is skipped and noted in the HUD. v8.6.1: no behavior change (live-update test build). */
+   v8.6 (Human pacing, default ON): /api/signed is polled every 120–180s instead of ~60s, tightening to 20–40s from 23:59:30–00:05 UTC and once 5–15s after a signed `from` time passes, so daily drops are not missed. Pack-card chances refresh every 10–15 min (was 8). Between opens, a log-normal 1.5–4s pause, plus a 20–90s break every 25–60 opens, skipped or cut to 1–3s when the current pick holds a ready>0 signed card. The toggle restores the old timings when off. Polling continues while the tab is hidden (unattended use). A tiny companion loader (GD Gacha - Loader) can inject this file from GitHub on each page load so updates no longer wait for Tampermonkey; the HUD badge reads LIVE UPDATE in that case, or standalone otherwise. window.__gdOpenerRunning prevents a double start if both are installed. Default mode is Auto: Easy & Medium for max points when no pullable signed card is ready; the moment one is (ready>0 and in a pack), chase its best pack by signed EV/orb with no points-loss cap, saving orbs if needed, then return to Easy & Medium. A signed pack that cannot be afforded even after the max wait (default 6h of orb regen) is skipped and noted in the HUD. v8.6.1: no behavior change (live-update test build). v8.6.2: Firefox fix. Tampermonkey's sandbox and the page are separate compartments in Firefox, so event.detail objects from the loader throw 'Permission denied' when read by page code; the 8.6/8.6.1 update listener and loader hook silently died and the tab never reloaded. Details are now read defensively (string or object, inside try), the update listener is bound at script start so an early loader event is not missed, the loader refresh is requested directly with a 30s timeout, and an unreadable 'updated' event still triggers an idle reload. */
 
 
 (function () {
@@ -84,7 +84,7 @@
       if (typeof window !== 'undefined' && window.__gdOpenerVersion) return String(window.__gdOpenerVersion);
       if (typeof GM_info !== 'undefined' && GM_info.script && GM_info.script.version) return String(GM_info.script.version);
     } catch (e) {}
-    return '8.6.1';
+    return '8.6.2';
   })();
   function fmtCheckTime(ts) {
     try { return new Date(ts).toLocaleTimeString('en-US', { timeZone: 'America/New_York', hour: 'numeric', minute: '2-digit' }); } catch (e) { return ''; }
@@ -813,6 +813,22 @@
 
   // ───────────────────────── self-refresh when a newer script is on GitHub ─────────────────────────
   // Plain origFetch to the public raw URL only — never gachagd. CORS failure degrades silently.
+  function safeDetail(e) {
+    try {
+      const d = e && e.detail;
+      if (d == null) return null;
+      if (typeof d === 'string') { try { return JSON.parse(d); } catch (_) { return null; } }
+      return { id: d.id, ok: d.ok, version: d.version ? String(d.version) : '', updated: d.updated, checkedAt: Number(d.checkedAt) || 0, error: d.error ? String(d.error) : '' };
+    } catch (_) { return null; } // Firefox: cross-compartment object, unreadable
+  }
+  function onLoaderUpdated(e) {
+    const d = safeDetail(e);
+    if (d && d.checkedAt) noteUpdateCheck(d.checkedAt);
+    if (d && d.version) { applyRemoteVersion(d.version, true); return; }
+    // detail unreadable (Firefox) — the loader only fires this when its cache now holds a different version
+    S.updateUnknown = true;
+    applyRemoteVersion(SCRIPT_VERSION + '.9999', true);
+  }
   function verCmp(a, b) {
     const pa = String(a || '0').split('.').map((n) => parseInt(n, 10) || 0);
     const pb = String(b || '0').split('.').map((n) => parseInt(n, 10) || 0);
@@ -840,11 +856,13 @@
       S.updateAvail = ''; S.updateStuck = false;
     } else {
       S.updateAvail = g.target;
+      if (/\.9999$/.test(g.target)) S.updateUnknown = true;
       if (g.attempts >= RELOAD_MAX) S.updateStuck = true;
     }
   }
   function updateNotice() {
     if (!S.updateAvail || verCmp(S.updateAvail, SCRIPT_VERSION) <= 0) return '';
+    if (S.updateUnknown) return S.updateStuck ? 'Update available — reload the page when you can' : (cfg.autoReload === false ? 'Update available' : 'Update available — reloading after this pack');
     if (S.updateStuck) return `Update v${S.updateAvail} available — reload the page when you can (auto-reload stopped)`;
     if (cfg.autoReload === false) return `Update v${S.updateAvail} available`;
     return `Update v${S.updateAvail} available — reloading after this pack`;
@@ -891,11 +909,27 @@
     try { paint(); } catch (_) {}
     tryReloadNow();
   }
+  function loaderRefresh() {
+    return new Promise((resolve) => {
+      const id = Math.random().toString(36).slice(2);
+      let done = false;
+      const finish = (v) => { if (done) return; done = true; document.removeEventListener('gd-loader-result', onRes); resolve(v); };
+      const onRes = (e) => {
+        const d = safeDetail(e);
+        if (d && d.id && d.id !== id) return;
+        if (!d) { try { if (window.__gdLoaderLastCheck) noteUpdateCheck(window.__gdLoaderLastCheck); } catch (_) {} finish(null); return; }
+        finish(d);
+      };
+      document.addEventListener('gd-loader-result', onRes);
+      setTimeout(() => finish(null), 30e3);
+      try { document.dispatchEvent(new CustomEvent('gd-loader-refresh', { detail: { id } })); } catch (_) { finish(null); }
+    });
+  }
   async function checkForUpdate() {
     try {
-      const hook = (typeof window !== 'undefined' && window.__gdLoader && typeof window.__gdLoader.refresh === 'function') ? window.__gdLoader : null;
+      const hook = VIA_LOADER || (typeof window !== 'undefined' && window.__gdLoader);
       if (hook) {
-        const r = await hook.refresh();
+        const r = await loaderRefresh();
         if (!r || r.ok === false) return;
         if (r.checkedAt) noteUpdateCheck(r.checkedAt);
         const remote = r.version || '';
@@ -1359,13 +1393,10 @@
   }
 
   function boot() {
+    S.booted = true;
+    if (S.pendingLoaderUpdate) { const ev = S.pendingLoaderUpdate; S.pendingLoaderUpdate = null; onLoaderUpdated(ev); }
     maybeClearUpdateGuard();
     if (typeof window !== 'undefined' && window.__gdLoaderLastCheck) S.lastUpdateCheckAt = window.__gdLoaderLastCheck;
-    document.addEventListener('gd-loader-updated', (e) => {
-      const d = e.detail || {};
-      if (d.checkedAt) noteUpdateCheck(d.checkedAt);
-      applyRemoteVersion(d.version || '', true);
-    });
     buildHud(); setStatus('Starting…', 'work');
     setInterval(paint, 1000);
     log(`ready — daily orbs → Daily/free packs → ${cfg.mode} pack pick (one at a time)`);
@@ -1377,5 +1408,6 @@
   if (typeof window !== 'undefined' && window.__GDAO_TEST__) {
     window.__gdao = { SCRIPT_VERSION, VIA_LOADER, cfg, S, stats, verCmp, parseMetaVersion, checkForUpdate, tryReloadNow, isIdle, loadUpd, saveUpd, maybeClearUpdateGuard, updateNotice, UPDATE_URL, UPD_LS, RELOAD_MAX, RELOAD_RETRY_MS, UPDATE_EVERY_MS, SIGNED_POLL_MS, CHANCE_MAX_AGE, inDailyDropWindow, nextSignedDelay, signedPollMinGap, chanceMaxAge, rollChanceEvery, logNormalBetween, openPaceDelay, isSignedPickUrgent, upcomingFromPolls, scheduleFromPolls, maybeRefreshSigned, utcMidnight, nextUtcMidnight, fmtCheckTime, lastCheckTitle, applyRemoteVersion, saveForDecision, orphanReadyText, orphanReadyEntries, maxOrbsInWindow, readyCardOfPick, SAVE_DEFAULT_MS };
   }
+  document.addEventListener('gd-loader-updated', (e) => { if (S.booted) onLoaderUpdated(e); else S.pendingLoaderUpdate = e; });
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', boot); else boot();
 })();
