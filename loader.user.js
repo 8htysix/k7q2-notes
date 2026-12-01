@@ -1,11 +1,12 @@
 // ==UserScript==
 // @name         GD Gacha - Loader
 // @namespace    http://tampermonkey.net/
-// @version      1.0
+// @version      1.1
 // @description  Loads the GD Gacha opener from GitHub on each page load so updates apply without waiting for Tampermonkey.
 // @match        https://gachagd.com/*
 // @run-at       document-start
 // @grant        GM_xmlhttpRequest
+// @grant        GM_addElement
 // @grant        GM_getValue
 // @grant        GM_setValue
 // @grant        unsafeWindow
@@ -41,7 +42,7 @@
     if (!/\/\/\s*==UserScript==/.test(code)) return null;
     const m = /\/\/\s*@version\s+(\S+)/i.exec(code);
     if (!m) return null;
-    try { new Function(code); } catch (e) { return null; }
+    try { new Function(code); } catch (e) { if (e && e.name === 'SyntaxError') return null; /* EvalError = eval blocked in this world; skip check */ }
     return { version: m[1], code: code };
   }
 
