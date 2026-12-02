@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         GD Gacha - Auto Opener (Points + Signed)
 // @namespace    http://tampermonkey.net/
-// @version      8.8
-// @description  Claims daily orbs and free packs, then opens the best paid pack for the mode: Max points (Easy & Medium), Balanced (default: points plus in-stock signed-card EV, at most ~35% pts/orb loss), or Signed hunt. Optional duplicate selling stays OFF. Built for the Nov 29 balance update and the December signed rotation.
+// @version      8.9
+// @description  Claims daily orbs and free packs, then opens the best paid pack for the mode: Max points (highest expected marginal points per orb for YOUR collection, v8.9), Balanced (default: points plus in-stock signed-card EV, at most ~35% pts/orb loss), or Signed hunt. Optional duplicate selling stays OFF. Built for the Nov 29 balance update and the December signed rotation.
 // @match        https://gachagd.com/*
 // @grant        none
 // @run-at       document-start
@@ -42,7 +42,16 @@
 
    v8.6 (Human pacing, default ON): /api/signed is polled every 120–180s instead of ~60s, tightening to 20–40s from 23:59:30–00:05 UTC and once 5–15s after a signed `from` time passes, so daily drops are not missed. Pack-card chances refresh every 10–15 min (was 8). Between opens, a log-normal 1.5–4s pause, plus a 20–90s break every 25–60 opens, skipped or cut to 1–3s when the current pick holds a ready>0 signed card. The toggle restores the old timings when off. Polling continues while the tab is hidden (unattended use). A tiny companion loader (GD Gacha - Loader) can inject this file from GitHub on each page load so updates no longer wait for Tampermonkey; the HUD badge reads LIVE UPDATE in that case, or standalone otherwise. window.__gdOpenerRunning prevents a double start if both are installed. Default mode is Auto: Easy & Medium for max points when no pullable signed card is ready; the moment one is (ready>0 and in a pack), chase its best pack by signed EV/orb with no points-loss cap, saving orbs if needed, then return to Easy & Medium. A signed pack that cannot be afforded even after the max wait (default 6h of orb regen) is skipped and noted in the HUD. v8.6.1: no behavior change (live-update test build). v8.6.2: Firefox fix. Tampermonkey's sandbox and the page are separate compartments in Firefox, so event.detail objects from the loader throw 'Permission denied' when read by page code; the 8.6/8.6.1 update listener and loader hook silently died and the tab never reloaded. Details are now read defensively (string or object, inside try), the update listener is bound at script start so an early loader event is not missed, the loader refresh is requested directly with a 30s timeout, and an unreadable 'updated' event still triggers an idle reload. v8.6.3/8.6.4: no behavior change (Firefox auto-reload tests).
    v8.7: configurable chase-card list (default i n j u r y). A listed chase card with ready>0 that appears in a pack is always first: the pack with the best signed EV/orb for that card, and among packs within ~10% of those best odds, the one with the highest points per orb. Saving for a chase card ignores the max-wait / unreachable skip (it keeps saving). When no chase card is pullable, Auto is unchanged — other ready signed cards (same 10% points near-tie), else Easy & Medium. Orphan chase cards (not in any pack) do not change the pick. Free and daily packs still run while saving.
-   v8.8: match the Dec 1 2026 scoring deploy. signedRunFactor cap is 1.5 (was 5), so signed scores for runs of 1–11 copies drop; of=12+ is unchanged. Chase priority and pack UI hooks are unchanged. Site isVintage now excludes signed cards; the opener already never sells signed copies. */
+   v8.8: match the Dec 1 2026 scoring deploy. signedRunFactor cap is 1.5 (was 5), so signed scores for runs of 1–11 copies drop; of=12+ is unchanged. Chase priority and pack UI hooks are unchanged. Site isVintage now excludes signed cards; the opener already never sells signed copies.
+   v8.9: points side = expected MARGINAL points per orb for your own collection (site score.ts). Every print — card × rarity × version combo
+   (standard/foil/full-art/icon and their combos, special) × signed run × misprint — is its own copy group; a new copy adds printTotal(after) − printTotal(before)
+   (copies sorted high→low, weighted 1/√(i+1)). Pack odds come from the site's own /api/packs/:id/cards lists (cached in localStorage, re-read about daily),
+   version odds from /api/status (modifiers + shownOdds; icon only on Extreme demons, per rules.ts). Your copies come from the page's own /api/collection
+   load (or one quiet fetch if the page didn't load it), and every pull updates the counts, so the table is recomputed after each pack. The points pack only
+   changes when another pack beats the current one by more than SWITCH_MARGIN (5%). If every pack is below EV_FLOOR pts/orb, paid opens pause with a HUD alert
+   (free/daily packs keep going; ignored while the wallet is full, so regen is never wasted). Missing pack odds → estimate from your own pull history
+   (localStorage), then the old static first-copy table; estimates are marked ~ in the HUD and console. Signed priority is unchanged: chase list > other ready
+   signed cards > points; marginal points replace the static pts/orb everywhere (chase 10% band, Auto λ score, Balanced floor, fallbacks). */
 
 
 (function () {
@@ -52,6 +61,18 @@
   window.__gdOpenerRunning = true;
 
   // ───────────────────────── config ─────────────────────────
+  // === BEGIN v8.9 tunables (edit these) ===
+  const SWITCH_MARGIN = 0.05;          // switch points packs only when another pack's marginal pts/orb is >5% better than the current one
+  const EV_FLOOR = 0.25;               // pts/orb. If EVERY paid pack is below this, paid opens pause and the HUD alerts (free/daily packs continue).
+                                       // 0.25 ≈ Unrated Demons' first-copy value; Easy & Medium starts at ~0.88 and is still ~0.49 after ~1.5M orbs in sims.
+  const EV_FLOOR_IGNORE_AT_CAP = true; // with a full wallet, unspent orbs are wasted regen, so keep opening even below the floor
+  const PACK_COST = {};                // optional per-pack cost override in orbs, e.g. { 'easy-medium': 50 }. Default: the price from /api/packs.
+  const HIST_MIN = 30;                 // cards of your own pull history needed before a pack's EV is estimated from it (when site odds are missing)
+  const HIST_MAX = 400;                // pulls kept per pack in localStorage for those estimates
+  const CONTENTS_MAX_AGE = 24 * 3600e3;    // re-read a pack's card list (odds) after this long
+  const CONTENTS_RECHECK_AGE = 6 * 3600e3; // …or sooner, once this old, if the pack's card count changed (nightly signed drops)
+  const COLLECTION_RESYNC_MS = 6 * 3600e3; // quiet re-read of your collection (pulls are also counted live)
+  // === END v8.9 tunables ===
   const DEFAULT_PACK = 'easy-medium';
   const KNOWN = { 'easy-medium': { name: 'Easy & Medium', price: 50 } };
   const MIN_GAP_MS = 4500;
@@ -87,7 +108,7 @@
       if (typeof window !== 'undefined' && window.__gdOpenerVersion) return String(window.__gdOpenerVersion);
       if (typeof GM_info !== 'undefined' && GM_info.script && GM_info.script.version) return String(GM_info.script.version);
     } catch (e) {}
-    return '8.8';
+    return '8.9';
   })();
   function fmtCheckTime(ts) {
     try { return new Date(ts).toLocaleTimeString('en-US', { timeZone: 'America/New_York', hour: 'numeric', minute: '2-digit' }); } catch (e) { return ''; }
@@ -150,6 +171,9 @@
     signedList: [], signedAt: 0, cardChance: {}, chanceAt: 0, chanceLoading: false, signedLoading: false, pick: null, pendingFav: [], readyNotes: [],
     claiming: false, selling: false, updateAvail: '', updateStuck: false, lastUpdateCheckAt: 0,
     chanceEvery: 0, opensUntilBreak: null, signedPollTimer: 0, saveStartedAt: 0, saveSkipNote: '',
+    // v8.9 points EV
+    contents: {}, own: null, colAt: 0, colFetching: false, modOdds: null, shownOdds: null, vt: null, evRows: null, evAt: 0, evDirty: true,
+    ptsCurrent: '', ptsChoice: null, pullHist: {}, crawling: false, crawlRetryAt: 0, crawlNote: '', floorNote: '', bootAt: Date.now(),
   };
   const stats = { paid: 0, free: 0, cards: 0, points: 0, tiers: { legendary: 0, mythic: 0, impossible: 0 }, best: [], sold: 0, soldOrbs: 0, soldPts: 0, signed: 0, huntSpent: 0 };
 
@@ -224,6 +248,7 @@
         }
         stats.best = stats.best.slice(0, 8);
         try { onOpenedCards(cards, j.newUids); } catch (e) { warn('queue error', e); }
+        try { onPulledForEV(id, cards); } catch (e) { warn('EV update error', e); }
         log(`opened ${id}: ${cards.length} cards, +${pts.toFixed(1)} pts →`, cards.map((c) => `${c.name} [${c.signature ? 'SIGNED ' + c.signature.number + '/' + c.signature.of + ' ' : ''}${RLABEL[c.rarity] || c.rarity}${c.modifiers?.length ? ' ' + c.modifiers.join('+') : ''}]`).join(', '));
         paint();
       } else if (method === 'POST' && path === '/api/cards/sell') {
@@ -235,8 +260,9 @@
         return;
       } else if (method === 'GET' && path === '/api/collection') {
         onCollection(j);
-      } else if (method === 'GET' && path === '/api/status' && j.sell && j.sell.rarities) {
-        S.sellCfg = j.sell;
+      } else if (method === 'GET' && path === '/api/status') {
+        if (j.sell && j.sell.rarities) S.sellCfg = j.sell;
+        if (j.modifiers || j.shownOdds) { S.modOdds = j.modifiers || S.modOdds; S.shownOdds = j.shownOdds || S.shownOdds; S.vt = null; S.evDirty = true; }
       } else if (method === 'GET' && path === '/api/packs' && Array.isArray(j)) {
         S.packs = j; paint();
       } else if (method === 'GET' && path === '/api/signed' && Array.isArray(j)) {
@@ -411,7 +437,8 @@
     }, Math.max(0, delay));
   }
 
-  const ptsOf = (p) => PACK_PTS[p?.id] ?? 0;
+  let PTS_LIVE = null; // pack id → live marginal pts/orb (v8.9); null → static first-copy table
+  const ptsOf = (p) => (PTS_LIVE && PTS_LIVE[p?.id] != null ? PTS_LIVE[p.id] : (PACK_PTS[p?.id] ?? 0));
   const signedCopyScore = (rarity, of) => copyScore({ rarity, modifiers: [], signature: { number: 1, of } });
   const signedTradeValue = (of) => Math.round(25000 / Math.sqrt(Math.max(1, of || 1)));
   const entryLive = (e, now) => (e.left || 0) > 0 && (!e.from || Date.parse(e.from) <= now);
@@ -479,11 +506,20 @@
     band.sort((a, b) => (b.pts - a.pts) || ((a.pack.price || 0) - (b.pack.price || 0)) || (b.odds - a.odds));
     return band[0];
   }
-  function pickPaidPackFrom({ mode, stockRule, huntTarget, huntBudget, huntSpent, signed, packs, chances, now, chaseCards }) {
-
+  function pickPaidPackFrom({ mode, stockRule, huntTarget, huntBudget, huntSpent, signed, packs, chances, now, chaseCards, points }) {
+    PTS_LIVE = points && points.perOrb ? points.perOrb : null;
     const em = (packs || []).find((p) => p.id === DEFAULT_PACK) || { id: DEFAULT_PACK, name: 'Easy & Medium', price: 50, size: 5 };
-    const emPts = ptsOf(em) || EM_PTS_PER_ORB;
+    const pc = points && points.choice ? points.choice : null;
+    const pp = pc ? (packs || []).find((p) => p.id === pc.id) : null;
+    const emPts = pp ? pc.best.perOrb : (ptsOf(em) || EM_PTS_PER_ORB);
     const stock = (signed || []).filter((e) => entryInStock(e, stockRule, now));
+    // points fallback: the live marginal-EV pack (v8.9), or Easy & Medium when no live table is available
+    const fb = (oldWhy) => {
+      if (!pp) return { id: DEFAULT_PACK, name: em.name, price: em.price, why: oldWhy, ev: packSignedEV(em, stock, chances, ''), stock, pointsPick: true };
+      const pre = oldWhy.replace(/ → Easy & Medium · 50 \(max pts\)$/, '').replace(/: Easy & Medium · 50 \(max pts\)$/, '');
+      const r = pc.row;
+      return { id: pp.id, name: pp.name, price: pp.price, why: `${pre} → ${pp.name} · ${pp.price} (best marginal ${r.perOrb.toFixed(3)} pts/orb${r.est ? ', estimated' : ''}; ${pc.reason})`, ev: packSignedEV(pp, stock, chances, ''), stock, pointsPick: true, floorStop: !!pc.floorStop, belowFloor: !!pc.belowFloor };
+    };
     const shop = (packs || []).filter((p) => !p.retired && p.price > 0 && (!p.until || Date.parse(p.until) > now) && (!p.from || Date.parse(p.from) <= now));
     const activeChase = findActiveChase(signed, packs, chances, now, stockRule, parseChaseCards(chaseCards));
     if (activeChase) {
@@ -494,14 +530,14 @@
         return { id: p.id, name: p.name, price: p.price, why: `CHASE: ${nm} — ${p.name} · ${p.price}`, ev, stock, score: best.odds, chase: nm, chaseKey: activeChase.entry.card.key };
       }
     }
-    if (mode === 'points') return { id: DEFAULT_PACK, name: em.name, price: em.price, why: 'Max points: Easy & Medium · 50 (max pts)', ev: packSignedEV(em, stock, chances, ''), stock };
+    if (mode === 'points') return fb('Max points: Easy & Medium · 50 (max pts)');
     if (mode === 'hunt' && huntBudget > 0 && (huntSpent || 0) >= huntBudget) {
-      return { id: DEFAULT_PACK, name: em.name, price: em.price, why: `Hunt budget spent (${Math.round(huntSpent)}/${huntBudget} orbs) → Easy & Medium · 50 (max pts)`, ev: packSignedEV(em, stock, chances, ''), stock };
+      return fb(`Hunt budget spent (${Math.round(huntSpent)}/${huntBudget} orbs) → Easy & Medium · 50 (max pts)`);
     }
     const target = mode === 'hunt' ? (huntTarget || '') : '';
     const chase = mode === 'auto' || mode === 'hunt';
     let cands = shop.slice();
-    if (mode === 'balanced') cands = cands.filter((p) => p.id === DEFAULT_PACK || ptsOf(p) >= emPts * BALANCED_FLOOR);
+    if (mode === 'balanced') cands = cands.filter((p) => p.id === (pp ? pp.id : DEFAULT_PACK) || ptsOf(p) >= emPts * BALANCED_FLOOR);
     if (chase) {
       cands = shop.filter((p) => packSignedEV(p, stock, chances, target).eCount > 0);
       if (!cands.length) {
@@ -510,7 +546,7 @@
           : (stock.length
             ? (target ? 'Target is not in a paid pack, or chances have not loaded yet → Easy & Medium · 50 (max pts)' : 'No in-stock signed card has a known pack chance yet → Easy & Medium · 50 (max pts)')
             : 'No signed cards in stock → Easy & Medium · 50 (max pts)');
-        return { id: DEFAULT_PACK, name: em.name, price: em.price, why, ev: packSignedEV(em, stock, chances, ''), stock };
+        return fb(why);
       }
     }
     let best = null;
@@ -526,7 +562,7 @@
     }
     if (!best || (!chase && best.ev.eCount <= 0)) {
       const why = mode === 'auto' ? 'Auto: Easy & Medium · 50 (max pts)' : 'No signed cards in stock → Easy & Medium · 50 (max pts)';
-      return { id: DEFAULT_PACK, name: em.name, price: em.price, why, ev: packSignedEV(em, stock, chances, ''), stock };
+      return fb(why);
     }
     const p = best.pack, ev = best.ev;
     const who = ev.cards.map((h) => `${h.name} (~${Math.round((p.price / ((p.size || 1) * h.p))).toLocaleString()} orbs)`).join(', ');
@@ -539,8 +575,32 @@
           : `Balanced: ${p.name} · ${p.price} — ${who || 'in-stock signed EV'}, still within 35% of E&M points`);
     return { id: p.id, name: p.name, price: p.price, why, ev, stock, score: best.score };
   }
+  function currentPoints() {
+    const now = Date.now();
+    if (!S.packs || !S.packs.length) return null;
+    if (S.evDirty || !S.evRows || now - (S.evAt || 0) > 60e3) {
+      if (!S.own) S.own = buildOwnership([]);
+      if (!S.vt) S.vt = versionTable(S.modOdds, S.shownOdds);
+      S.evRows = pointsTable({ packs: S.packs, contents: S.contents, own: S.own, vt: S.vt, history: S.pullHist, now });
+      if (!S.colKnown) for (const r of S.evRows) { r.est = true; r.note = (r.note ? r.note + '; ' : '') + 'collection not loaded yet: assuming no copies owned'; }
+      S.evDirty = false; S.evAt = now;
+    }
+    const bal = balance();
+    const atCap = !!(S.wallet && S.wallet.cap != null && bal != null && bal >= S.wallet.cap);
+    const ch = choosePointsPack(S.evRows, S.ptsCurrent, { atCap });
+    if (!ch) return null;
+    if (ch.id !== S.ptsCurrent) {
+      log(`points pack → ${ch.row.name} (${ch.reason}) | marginal pts/orb: ${fmtEvTable(S.evRows)}`);
+      for (const r of S.evRows) if (r.est && r.note) log(`  estimating ${r.name}: ${r.note}`);
+      S.ptsCurrent = ch.id;
+    }
+    S.ptsChoice = ch;
+    const perOrb = {};
+    for (const r of S.evRows) if (r.perOrb != null) perOrb[r.id] = r.perOrb;
+    return { choice: ch, perOrb, rows: S.evRows };
+  }
   function currentMarket() {
-    return { mode: cfg.mode, stockRule: cfg.stockRule, huntTarget: cfg.huntTarget, huntBudget: Number(cfg.huntBudget) || 0, huntSpent: stats.huntSpent || 0, signed: S.signedList, packs: S.packs || [], chances: S.cardChance, now: Date.now(), chaseCards: cfg.chaseCards };
+    return { mode: cfg.mode, stockRule: cfg.stockRule, huntTarget: cfg.huntTarget, huntBudget: Number(cfg.huntBudget) || 0, huntSpent: stats.huntSpent || 0, signed: S.signedList, packs: S.packs || [], chances: S.cardChance, now: Date.now(), chaseCards: cfg.chaseCards, points: (() => { try { return currentPoints(); } catch (e) { warn('points EV error', e); return null; } })() };
   }
   function refreshPick() {
     const pick = pickPaidPackFrom(currentMarket());
@@ -691,7 +751,7 @@
     const need = (pick && pick.price || 0) + (Number(reserve) || 0);
     const have = bal == null ? 0 : bal;
     const card = readyCardOfPick(pick);
-    const chasing = (mode === 'auto' || mode === 'hunt' || mode === 'balanced') && pick && pick.id && pick.id !== DEFAULT_PACK && pick.price > 0 && card && (card.ready || 0) > 0;
+    const chasing = (mode === 'auto' || mode === 'hunt' || mode === 'balanced') && pick && pick.id && !pick.pointsPick && pick.id !== DEFAULT_PACK && pick.price > 0 && card && (card.ready || 0) > 0;
     if (!chasing) return { action: 'open', packId: (pick && pick.id) || DEFAULT_PACK, have, need, reason: 'no-chase' };
     const priorityChase = !!(pick && pick.chase);
     if (have >= need) return { action: 'open', packId: pick.id, card, packName: pick.name, have, need, reason: 'affordable', chase: priorityChase };
@@ -702,6 +762,122 @@
     if (saveStartedAt && now - saveStartedAt >= waitMs) return { action: 'timeout', packId: DEFAULT_PACK, card, packName: pick.name, have, need, waitMs, reason: 'timeout' };
     return { action: 'save', packId: pick.id, card, packName: pick.name, have, need, startedAt: saveStartedAt || now, waitMs, reason: 'saving' };
   }
+  // === BEGIN v8.9 points EV ===
+  // Expected MARGINAL points per orb for each paid pack, for the current collection, using the site's own score.ts:
+  // every print (card × rarity × version combo × signed run × misprint) is its own copy group, and adding a copy to a
+  // group adds printTotal(after) − printTotal(before), where printTotal weights the copies, sorted high→low, by 1/√(i+1).
+  const EV_RARITIES = ['common', 'uncommon', 'rare', 'epic', 'legendary', 'mythic', 'impossible'];
+  const MOD_ORDER = ['foil', 'full-art', 'icon', 'special', 'golden'];
+  const MOD_ODDS_FALLBACK = { foil: 8, 'full-art': 6, icon: 3, special: 0.1 };              // /api/status "modifiers" (percent)
+  const SPECIAL_FALLBACK = { common: 0, uncommon: 0, rare: 2e-5, epic: 1.2e-4, legendary: 1.2e-3, mythic: 4.1e-3, impossible: 9e-3 }; // P(special | rarity), from shownOdds on Dec 2 2026
+  const verKey = (mods) => MOD_ORDER.filter((m) => (mods || []).includes(m)).join('+');
+  const evPrintKey = (key, rarity, mods) => `${key}:${rarity}:${verKey(mods)}:-`;
+  // score.ts printTotal for a list sorted high→low
+  function printTotalSorted(vals) { let t = 0; for (let i = 0; i < vals.length; i++) t += vals[i] / Math.sqrt(i + 1); return t; }
+  // exact gain of adding one copy worth x to a group whose values are sorted high→low
+  function marginalGain(vals, x) {
+    if (!vals || !vals.length) return x;
+    let j = 0; while (j < vals.length && vals[j] >= x) j++;
+    let g = x / Math.sqrt(j + 1);
+    for (let i = j; i < vals.length; i++) g += vals[i] * (1 / Math.sqrt(i + 2) - 1 / Math.sqrt(i + 1));
+    return g;
+  }
+  function ownAdd(own, c) {
+    if (!c || !c.key || !c.rarity) return;
+    const v = copyScore(c); if (!(v > 0)) return;
+    const k = printKey(c);
+    const a = own.groups.get(k) || []; let i = 0; while (i < a.length && a[i] >= v) i++; a.splice(i, 0, v);
+    own.groups.set(k, a); own.cards.add(String(c.key)); own.n++;
+  }
+  function buildOwnership(cards) {
+    const own = { groups: new Map(), cards: new Set(), n: 0 };
+    for (const c of cards || []) ownAdd(own, c);
+    return own;
+  }
+  // per rarity and "can have icon" (Extreme difficulty, rules.ts canHaveModifier): version outcomes with probability and first-copy value
+  function versionTable(modOdds, shownOdds) {
+    const m = { ...MOD_ODDS_FALLBACK, ...(modOdds || {}) };
+    const f = (m.foil || 0) / 100, a = (m['full-art'] || 0) / 100, ic = (m.icon || 0) / 100;
+    const out = {}; let est = !modOdds;
+    for (const r of EV_RARITIES) {
+      let ps = SPECIAL_FALLBACK[r] || 0;
+      const sv = shownOdds && shownOdds.versions && shownOdds.versions[r];
+      if (sv) { const tot = Object.values(sv).reduce((t, x) => t + (x || 0), 0); ps = tot > 0 ? (sv.special || 0) / tot : ps; } else est = true;
+      out[r] = [0, 1].map((x) => {
+        const list = [];
+        if (ps > 0) list.push({ mods: ['special'], p: ps });
+        for (const fo of [0, 1]) for (const fa of [0, 1]) for (const io of (x ? [0, 1] : [0])) {
+          const p = (1 - ps) * (fo ? f : 1 - f) * (fa ? a : 1 - a) * (x ? (io ? ic : 1 - ic) : 1);
+          const mods = [fo && 'foil', fa && 'full-art', io && 'icon'].filter(Boolean);
+          list.push({ mods, p });
+        }
+        for (const o of list) { o.vk = verKey(o.mods); o.value = copyScore({ rarity: r, modifiers: o.mods }); }
+        return { list, first: list.reduce((t, o) => t + o.p * o.value, 0) };
+      });
+    }
+    out.estimated = est;
+    return out;
+  }
+  // content: { size, tabs: { rarity: [[key, canIcon(0|1), chancePercent], ...] } }  (chance = per-slot % from /api/packs/:id/cards)
+  function packPointsEV(content, own, vt) {
+    let ev = 0, unknown = 0;
+    for (const r of Object.keys(content.tabs || {})) {
+      const t = vt[r]; const rows = content.tabs[r];
+      if (!t || !(r in BASE)) { unknown += rows.length; continue; }
+      for (const row of rows) {
+        const key = String(row[0]), o = t[row[1] ? 1 : 0];
+        let e;
+        if (!own || !own.cards.has(key)) e = o.first;
+        else { e = 0; for (const v of o.list) e += v.p * marginalGain(own.groups.get(`${key}:${r}:${v.vk}:-`), v.value); }
+        ev += (row[2] / 100) * e;
+      }
+    }
+    return { ev: ev * (content.size || 1), unknown };
+  }
+  // fallback estimate from this browser's own pull history for the pack: mean current marginal value of the cards pulled there
+  function historyEV(hist, size, own) {
+    if (!hist || !hist.length) return null;
+    let t = 0;
+    for (const h of hist) { const c = { key: h[0], rarity: h[1], modifiers: h[2] ? String(h[2]).split('+') : [] }; if (!(c.rarity in BASE)) continue; t += marginalGain(own ? own.groups.get(printKey(c)) : null, copyScore(c)); }
+    return (t / hist.length) * (size || 1);
+  }
+  const packCost = (p) => (PACK_COST && PACK_COST[p.id] > 0 ? PACK_COST[p.id] : p.price);
+  // one row per paid pack: pts per open, pts per orb, and where the number came from (site odds / history estimate / static / unknown)
+  function pointsTable({ packs, contents, own, vt, history, now }) {
+    const rows = [];
+    for (const p of packs || []) {
+      if (p.retired || !(p.price > 0) || (p.until && Date.parse(p.until) <= now) || (p.from && Date.parse(p.from) > now)) continue;
+      const cost = packCost(p); let ev = null, src = 'unknown', note = '';
+      const c = contents && contents[p.id];
+      if (c && c.tabs && Object.keys(c.tabs).length) {
+        const r = packPointsEV({ size: p.size || c.size, tabs: c.tabs }, own, vt); ev = r.ev; src = vt.estimated ? 'odds~' : 'odds';
+        if (r.unknown) note = `${r.unknown} cards with unknown rarity skipped`;
+        if (p.guaranteeChances || p.lastGolden) note = (note ? note + '; ' : '') + 'guarantee/golden slot not modelled';
+      } else {
+        const h = history && history[p.id];
+        if (h && h.length >= HIST_MIN) { ev = historyEV(h, p.size, own); src = 'history~'; note = `estimated from ${h.length} of your pulls`; }
+        else if (PACK_PTS[p.id] != null) { ev = PACK_PTS[p.id] * p.price; src = 'static~'; note = 'pack odds not loaded yet: first-copy static estimate'; }
+      }
+      rows.push({ id: p.id, name: p.name, price: p.price, cost, ev, perOrb: ev == null ? null : ev / cost, src, est: src !== 'odds', note });
+    }
+    return rows;
+  }
+  // highest EV/orb, but keep the current pack unless another beats it by more than SWITCH_MARGIN; flag the floor
+  function choosePointsPack(rows, currentId, { margin = SWITCH_MARGIN, floor = EV_FLOOR, atCap = false } = {}) {
+    const ok = (rows || []).filter((r) => r.perOrb != null && isFinite(r.perOrb));
+    if (!ok.length) return null;
+    const best = ok.reduce((a, b) => (b.perOrb > a.perOrb || (b.perOrb === a.perOrb && b.cost < a.cost) ? b : a));
+    const cur = ok.find((r) => r.id === currentId);
+    let pick = best, reason;
+    if (!cur) reason = `start: best marginal pts/orb`;
+    else if (cur.id === best.id) reason = 'still best';
+    else if (best.perOrb > cur.perOrb * (1 + margin)) reason = `switch: ${cur.name} ${cur.perOrb.toFixed(3)} fell below ${best.name} ${best.perOrb.toFixed(3)} by more than ${Math.round(margin * 100)}%`;
+    else { pick = cur; reason = `hold: ${best.name} ${best.perOrb.toFixed(3)} is within ${Math.round(margin * 100)}% of ${cur.name} ${cur.perOrb.toFixed(3)}`; }
+    const below = best.perOrb < floor;
+    return { id: pick.id, row: pick, best, reason, floorStop: below && !(atCap && EV_FLOOR_IGNORE_AT_CAP), belowFloor: below };
+  }
+  const fmtEvTable = (rows) => rows.map((r) => `${r.name} ${r.perOrb == null ? '?' : r.perOrb.toFixed(3)}${r.est ? '~' : ''}`).join(' · ');
+  // === END v8.9 points EV ===
   // === END v8 pick ===
 
   // ───────────────────────── actions ─────────────────────────
@@ -804,7 +980,7 @@
   const wantsToSell = (c, price, score, n) => {
     if (!(n > 1)) return false;
     if (cfg.sellPolicy === 'all') return true;
-    return price * EM_PTS_PER_ORB > dupMarginal(score, n) + 0.05;
+    return price * (S.ptsChoice?.best?.perOrb || EM_PTS_PER_ORB) > dupMarginal(score, n) + 0.05;
   };
   function queueSell(c, why) {
     if (!cfg.sell || !c.uid || S.queued.has(c.uid) || S.queue.length >= 300) return;
@@ -831,8 +1007,12 @@
   }
   function onCollection(j) {
     if (!j || !Array.isArray(j.cards)) return;
-    S.ownedCards = j.cards.slice(); S.verCount = new Map(); S.colKnown = true;
-    for (const c of j.cards) { const v = versionKey(c); S.verCount.set(v, (S.verCount.get(v) || 0) + 1); }
+    // ?format=split sends per-copy rows plus shared card "bases"; merge them like the site does ({...bases[key], ...copy})
+    const cards = j.bases && typeof j.bases === 'object' ? j.cards.map((e) => (e && j.bases[e.key] ? { ...j.bases[e.key], ...e } : e)) : j.cards;
+    S.ownedCards = cards.slice(); S.verCount = new Map(); S.colKnown = true; S.colAt = Date.now();
+    for (const c of cards) { const v = versionKey(c); S.verCount.set(v, (S.verCount.get(v) || 0) + 1); }
+    S.own = buildOwnership(cards); S.evDirty = true;
+    log(`collection read: ${cards.length} copies in ${S.own.groups.size} prints`);
     if (Array.isArray(j.lastPull)) S.recent = j.lastPull.slice(0, 40);
     S.olderQueued = false;
   }
@@ -1139,6 +1319,113 @@
     } finally { S.selling = false; }
   }
 
+  // ───────────────────────── v8.9: pack odds cache, pull history, collection sync ─────────────────────────
+  const CT_LS = 'gdao:contents:v1', PH_LS = 'gdao:pullhist:v1';
+  function encodeTabs(tabs) {
+    const o = {};
+    for (const r of Object.keys(tabs || {})) {
+      const rows = tabs[r] || [];
+      const u = rows.length && rows.every((x) => x[2] === rows[0][2]) ? rows[0][2] : null;
+      o[r] = { k: rows.map((x) => x[0]), x: rows.map((x) => (x[1] ? '1' : '0')).join(''), ...(u != null ? { u } : { p: rows.map((x) => x[2]) }) };
+    }
+    return o;
+  }
+  function decodeTabs(o) {
+    const t = {};
+    for (const r of Object.keys(o || {})) { const e = o[r] || {}; t[r] = (e.k || []).map((k, i) => [String(k), e.x && e.x[i] === '1' ? 1 : 0, e.u != null ? e.u : (e.p || [])[i]]); }
+    return t;
+  }
+  function loadContents() {
+    try {
+      const j = JSON.parse(localStorage.getItem(CT_LS) || '{}') || {}, out = {};
+      for (const id of Object.keys(j)) out[id] = { at: j[id].at || 0, cardCount: j[id].cardCount, size: j[id].size, tabs: decodeTabs(j[id].tabs) };
+      return out;
+    } catch (_) { return {}; }
+  }
+  function saveContents() {
+    try {
+      const o = {};
+      for (const id of Object.keys(S.contents || {})) { const c = S.contents[id]; o[id] = { at: c.at, cardCount: c.cardCount, size: c.size, tabs: encodeTabs(c.tabs) }; }
+      localStorage.setItem(CT_LS, JSON.stringify(o));
+    } catch (e) { if (!S.ctSaveWarned) { S.ctSaveWarned = true; warn('pack odds cache did not fit in localStorage; keeping it in memory for this tab'); } }
+  }
+  function loadHist() { try { const j = JSON.parse(localStorage.getItem(PH_LS) || '{}'); return j && typeof j === 'object' ? j : {}; } catch (_) { return {}; } }
+  function saveHist() { try { localStorage.setItem(PH_LS, JSON.stringify(S.pullHist || {})); } catch (_) {} }
+  // every pull updates the copy counts right away, so the next pick already sees the new marginals (no extra request)
+  function onPulledForEV(packId, cards) {
+    if (!S.own) S.own = buildOwnership([]);
+    const h = S.pullHist[packId] || (S.pullHist[packId] = []);
+    for (const c of cards || []) {
+      if (!c || !c.key) continue;
+      ownAdd(S.own, c);
+      if (!c.signature) h.push([String(c.key), c.rarity, verKey(c.modifiers)]);
+    }
+    if (h.length > HIST_MAX) h.splice(0, h.length - HIST_MAX);
+    saveHist();
+    S.evDirty = true;
+  }
+  function contentsStale(p, c, now) {
+    if (!c || !c.tabs || !Object.keys(c.tabs).length) return true;
+    const age = now - (c.at || 0);
+    if (age > CONTENTS_MAX_AGE) return true;
+    return p.cardCount != null && c.cardCount != null && c.cardCount !== p.cardCount && age > CONTENTS_RECHECK_AGE;
+  }
+  const crawlPause = () => sleep(cfg.humanPace !== false ? rnd(2500, 6000) : rnd(700, 1400));
+  // reads each paid pack's card list (the same public pages the site's "pack contents" panel uses), one page at a time
+  async function crawlContents() {
+    if (S.crawling || !cfg.running || Date.now() < (S.crawlRetryAt || 0)) return;
+    const todo = paidPacks().filter((p) => contentsStale(p, S.contents[p.id], Date.now()));
+    if (!todo.length) return;
+    S.crawling = true;
+    try {
+      let done = 0;
+      for (const p of todo) {
+        S.crawlNote = `Reading pack odds: ${p.name} (${done + 1}/${todo.length})`;
+        const tabs = {};
+        const first = await apiGet(`/api/packs/${encodeURIComponent(p.id)}/cards?tab=common&page=1&size=200`);
+        const tabList = Array.isArray(first.tabs) && first.tabs.length ? first.tabs.map((t) => t.tab) : [first.tab || 'common'];
+        for (const tab of tabList) {
+          const rows = []; let page = 1, total = Infinity, j = first.tab === tab ? first : null;
+          while ((page - 1) * 200 < total && page <= 80) {
+            if (!j) { await crawlPause(); j = await apiGet(`/api/packs/${encodeURIComponent(p.id)}/cards?tab=${encodeURIComponent(tab)}&page=${page}&size=200`); }
+            const cs = Array.isArray(j.cards) ? j.cards : [];
+            ingestPackChances(p.id, cs);
+            for (const c of cs) if (c && c.key != null && c.chance > 0) rows.push([String(c.key), c.difficulty === 'Extreme' ? 1 : 0, c.chance]);
+            total = typeof j.total === 'number' ? j.total : rows.length;
+            if (!cs.length) break;
+            page++; j = null;
+          }
+          tabs[tab] = rows;
+        }
+        S.contents[p.id] = { at: Date.now(), cardCount: p.cardCount, size: p.size, tabs };
+        saveContents(); S.evDirty = true; done++;
+        log(`pack odds read: ${p.name} — ${Object.values(tabs).reduce((t, r) => t + r.length, 0)} cards`);
+        await crawlPause();
+      }
+      S.crawlNote = '';
+    } catch (err) {
+      warn('pack odds read failed', err?.message || err);
+      S.crawlNote = 'Pack odds read failed — retrying in 10 min (using estimates meanwhile)';
+      S.crawlRetryAt = Date.now() + 10 * 60e3;
+    } finally { S.crawling = false; }
+  }
+  async function maybeSyncCollection() {
+    const now = Date.now();
+    if (S.colFetching || now < (S.colRetryAt || 0) || !onHome() || !signedIn()) return;
+    const need = S.colKnown ? now - (S.colAt || 0) > COLLECTION_RESYNC_MS : now - (S.bootAt || now) > 90e3;
+    if (!need) return;
+    S.colFetching = true;
+    try { const j = await apiGet('/api/collection?format=split'); onCollection(j); }
+    catch (e) { warn('collection read failed', e?.message || e); S.colRetryAt = Date.now() + 10 * 60e3; }
+    finally { S.colFetching = false; }
+  }
+  const ptsFallbackPack = () => packInfo(S.ptsChoice?.id) || packInfo(DEFAULT_PACK);
+  function logDecision(pk, pick, decision) {
+    const rows = S.evRows || [];
+    const why = pk.id === pick.id ? pick.why : `${decision.reason || decision.action} → ${pk.name}`;
+    log(`decision: ${pk.name} · ${pk.price} — ${why} | marginal pts/orb: ${rows.length ? fmtEvTable(rows) : 'n/a'}`);
+  }
+
   // ───────────────────────── main loop (one action at a time) ─────────────────────────
   let wake = null;
   async function step() {
@@ -1166,6 +1453,8 @@
     }
 
     try { await maybeRefreshMarket(); } catch (e) { warn('market refresh', e); }
+    maybeSyncCollection().catch((e) => warn('collection sync', e));
+    crawlContents().catch((e) => warn('pack odds', e));
 
     if (cfg.sell) { const r = await maybeSell(); if (r) return r; }
 
@@ -1190,23 +1479,33 @@
     }
     if (decision.action === 'unreachable') {
       S.saveStartedAt = 0;
-      S.saveSkipNote = `Can't reach ${decision.packName} (${decision.need}) in ${fmtDur(decision.waitMs)} (have ${decision.have}, cap ${S.wallet?.cap ?? '—'}) — back to Easy & Medium`;
+      pk = ptsFallbackPack();
+      S.saveSkipNote = `Can't reach ${decision.packName} (${decision.need}) in ${fmtDur(decision.waitMs)} (have ${decision.have}, cap ${S.wallet?.cap ?? '—'}) — back to ${pk.name}`;
       log(S.saveSkipNote);
-      pk = packInfo(DEFAULT_PACK);
     } else if (decision.action === 'timeout' || decision.action === 'fallback') {
       S.saveStartedAt = 0;
+      pk = ptsFallbackPack();
       S.saveSkipNote = decision.action === 'timeout'
-        ? `Gave up saving for ${decision.packName} after ${fmtDur(decision.waitMs)} — back to Easy & Medium`
+        ? `Gave up saving for ${decision.packName} after ${fmtDur(decision.waitMs)} — back to ${pk.name}`
         : '';
       if (S.saveSkipNote) log(S.saveSkipNote);
-      pk = packInfo(DEFAULT_PACK);
     } else {
       S.saveStartedAt = 0;
       if (decision.reason === 'no-chase' || decision.reason === 'affordable') S.saveSkipNote = '';
     }
+    // signed picks (chase list / ready signed EV) are never held back by the points floor
+    const signedPick = pk.id === pick.id && !pick.pointsPick && !!(pick.chase || (pick.ev && pick.ev.eCount > 0));
+    if (!signedPick && S.ptsChoice && S.ptsChoice.floorStop) {
+      const b = S.ptsChoice.best;
+      const note = `EV floor: best pack ${b.name} ${b.perOrb.toFixed(3)} pts/orb < ${EV_FLOOR} — paid opens paused (free packs still claimed)`;
+      if (S.floorNote !== note) warn(note + ' | ' + fmtEvTable(S.evRows || []));
+      S.floorNote = note;
+      return setStatus(note, 'warn'), rnd(50e3, 70e3);
+    }
+    S.floorNote = '';
     const need = pk.price + (Number(cfg.reserve) || 0);
     if (!packBtn(pk.name)) return setStatus(`${pk.name} isn't in the pack carousel`, 'warn'), 5000;
-    if (bal >= need) { const r = await open(pk); return r === 'ok' ? openPaceDelay(pk) : r === 'failed' ? 1000 : 3000; }
+    if (bal >= need) { logDecision(pk, pick, decision); const r = await open(pk); return r === 'ok' ? openPaceDelay(pk) : r === 'failed' ? 1000 : 3000; }
     const eta = orbEta(need);
     S.nextAt = eta ? Date.now() + eta : 0;
     setStatus(`Waiting for orbs · ${bal}/${need} for ${pk.name}`, 'idle');
@@ -1265,6 +1564,9 @@
 #${HUD_ID} .ttl .badge{display:inline-block;font-weight:700;font-size:9px;letter-spacing:.04em;line-height:1;margin-left:6px;padding:2px 5px;border-radius:4px;vertical-align:middle;position:relative;top:-1px}
 #${HUD_ID} .ttl .badge.live{background:#14532d;color:#86efac}
 #${HUD_ID} .ttl .badge.alone{background:#3f3f46;color:#a1a1aa}
+#${HUD_ID} .ev{margin-top:5px;font-size:10.5px;line-height:1.4;color:#9aa0ae}
+#${HUD_ID} .ev b{color:#e5e7eb}
+#${HUD_ID} .ev .warn{color:#fbbf77}
 #${HUD_ID} .orphan{margin-top:6px;font-size:11px;line-height:1.4;color:#fbbf77}
 #${HUD_ID} .savenote{margin-top:6px;font-size:11px;line-height:1.35;color:#fbbf77}
 #${HUD_ID} .upd{margin:6px 0 0;font-size:11.5px;line-height:1.35;color:#fbbf77}
@@ -1316,6 +1618,7 @@
   <div class="tiers"><span class="r-legendary">Leg <b data-k="legendary">0</b></span><span class="r-mythic">Myth <b data-k="mythic">0</b></span><span class="r-impossible">Supreme <b data-k="impossible">0</b></span><span class="r-signed">Signed <b data-k="signed">0</b></span></div>
   <div class="best" data-best></div>
   <div class="pick" data-pick></div>
+  <div class="ev" data-ev></div>
   <div class="sig" data-signed></div>
   <div class="orphan" data-orphan></div>
   <div class="drop" data-drop></div>
@@ -1421,6 +1724,17 @@
     const pkEl = h.querySelector('[data-pick]');
     const ptxt = pick ? `<b>${esc(pick.name || pick.id)}</b>${pick.price ? ' · ' + pick.price + (pick.id === DEFAULT_PACK ? ' (max pts)' : '') : ''}<br>${esc(pick.why || '')}${cfg.mode === 'hunt' && cfg.huntBudget ? ` · spent ${Math.round(stats.huntSpent || 0)}/${cfg.huntBudget}` : ''}${stats.signed ? ` · signed ${stats.signed} this session` : ''}` : '';
     if (pkEl && pkEl.innerHTML !== ptxt) pkEl.innerHTML = ptxt;
+    const evEl = h.querySelector('[data-ev]');
+    if (evEl) {
+      const rows = (S.evRows || []).filter((r) => r.perOrb != null).sort((a, b) => b.perOrb - a.perOrb).slice(0, 4);
+      const parts = [];
+      if (rows.length) parts.push(`<div>Marginal pts/orb: ${rows.map((r) => { const cur = r.id === S.ptsCurrent; return `${cur ? '<b>' : ''}${esc(r.name.replace(/ Pack$/, ''))} ${r.perOrb.toFixed(3)}${r.est ? '~' : ''}${cur ? '</b>' : ''}`; }).join(' · ')}</div>`);
+      if (!S.colKnown) parts.push('<div>Collection not read yet — values assume no copies owned (~)</div>');
+      if (S.crawlNote) parts.push(`<div>${esc(S.crawlNote)}</div>`);
+      if (S.floorNote) parts.push(`<div class="warn">${esc(S.floorNote)}</div>`);
+      const ehtml = parts.join('');
+      if (evEl.innerHTML !== ehtml) evEl.innerHTML = ehtml;
+    }
     const now = Date.now(), sig = h.querySelector('[data-signed]');
     if (sig) {
       const live = (S.signedList || []).filter((e) => entryLive(e, now));
@@ -1472,6 +1786,7 @@
     if (S.pendingLoaderUpdate) { const ev = S.pendingLoaderUpdate; S.pendingLoaderUpdate = null; onLoaderUpdated(ev); }
     maybeClearUpdateGuard();
     if (typeof window !== 'undefined' && window.__gdLoaderLastCheck) S.lastUpdateCheckAt = window.__gdLoaderLastCheck;
+    try { S.contents = loadContents(); S.pullHist = loadHist(); } catch (e) { warn('cache load', e); }
     buildHud(); setStatus('Starting…', 'work');
     setInterval(paint, 1000);
     log(`ready — daily orbs → Daily/free packs → ${cfg.mode} pack pick (one at a time)`);
@@ -1481,7 +1796,7 @@
     setTimeout(loop, rnd(2500, 4000));
   }
   if (typeof window !== 'undefined' && window.__GDAO_TEST__) {
-    window.__gdao = { SCRIPT_VERSION, VIA_LOADER, cfg, S, stats, verCmp, parseMetaVersion, checkForUpdate, tryReloadNow, isIdle, loadUpd, saveUpd, maybeClearUpdateGuard, updateNotice, UPDATE_URL, UPD_LS, RELOAD_MAX, RELOAD_RETRY_MS, UPDATE_EVERY_MS, SIGNED_POLL_MS, CHANCE_MAX_AGE, inDailyDropWindow, nextSignedDelay, signedPollMinGap, chanceMaxAge, rollChanceEvery, logNormalBetween, openPaceDelay, isSignedPickUrgent, upcomingFromPolls, scheduleFromPolls, maybeRefreshSigned, utcMidnight, nextUtcMidnight, fmtCheckTime, lastCheckTitle, applyRemoteVersion, saveForDecision, orphanReadyText, orphanReadyEntries, maxOrbsInWindow, readyCardOfPick, SAVE_DEFAULT_MS, parseChaseCards, normName, nameMatchesChase, findActiveChase, pickBestPackForTarget, CHASE_ODDS_BAND, pickPaidPackFrom };
+    window.__gdao = { SCRIPT_VERSION, VIA_LOADER, cfg, S, stats, verCmp, parseMetaVersion, checkForUpdate, tryReloadNow, isIdle, loadUpd, saveUpd, maybeClearUpdateGuard, updateNotice, UPDATE_URL, UPD_LS, RELOAD_MAX, RELOAD_RETRY_MS, UPDATE_EVERY_MS, SIGNED_POLL_MS, CHANCE_MAX_AGE, inDailyDropWindow, nextSignedDelay, signedPollMinGap, chanceMaxAge, rollChanceEvery, logNormalBetween, openPaceDelay, isSignedPickUrgent, upcomingFromPolls, scheduleFromPolls, maybeRefreshSigned, utcMidnight, nextUtcMidnight, fmtCheckTime, lastCheckTitle, applyRemoteVersion, saveForDecision, orphanReadyText, orphanReadyEntries, maxOrbsInWindow, readyCardOfPick, SAVE_DEFAULT_MS, parseChaseCards, normName, nameMatchesChase, findActiveChase, pickBestPackForTarget, CHASE_ODDS_BAND, pickPaidPackFrom, versionTable, packPointsEV, buildOwnership, ownAdd, marginalGain, printTotalSorted, pointsTable, choosePointsPack, historyEV, fmtEvTable, currentPoints, onCollection, onPulledForEV, encodeTabs, decodeTabs, contentsStale, crawlContents, maybeSyncCollection, SWITCH_MARGIN, EV_FLOOR, copyScore, printKey };
   }
   document.addEventListener('gd-loader-updated', (e) => { if (S.booted) onLoaderUpdated(e); else S.pendingLoaderUpdate = e; });
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', boot); else boot();
