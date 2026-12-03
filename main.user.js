@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         GD Gacha - Auto Opener (Points + Signed)
 // @namespace    http://tampermonkey.net/
-// @version      8.9
-// @description  Claims daily orbs and free packs, then opens the best paid pack for the mode: Max points (highest expected marginal points per orb for YOUR collection, v8.9), Balanced (default: points plus in-stock signed-card EV, at most ~35% pts/orb loss), or Signed hunt. Optional duplicate selling stays OFF. Built for the Nov 29 balance update and the December signed rotation.
+// @version      9.0
+// @description  v9: chases i n j u r y first, then ready signed cards, then the pack with the best value per orb for YOUR collection — one automatic mix of real points (1/√n per copy group) and new & rare cards you don't own, with duplicates near zero; weights tune themselves as your collection fills. New panel. Optional duplicate selling stays OFF.
 // @match        https://gachagd.com/*
 // @grant        none
 // @run-at       document-start
@@ -63,6 +63,7 @@
   // ───────────────────────── config ─────────────────────────
   // === BEGIN v8.9 tunables (edit these) ===
   const SWITCH_MARGIN = 0.05;          // switch points packs only when another pack's marginal pts/orb is >5% better than the current one
+  const DUPE_WEIGHT = 0.08;            // v9 blend: a print you already own counts this share of its marginal points (near zero = avoid dupes)
   const EV_FLOOR = 0.25;               // pts/orb. If EVERY paid pack is below this, paid opens pause and the HUD alerts (free/daily packs continue).
                                        // 0.25 ≈ Unrated Demons' first-copy value; Easy & Medium starts at ~0.88 and is still ~0.49 after ~1.5M orbs in sims.
   const EV_FLOOR_IGNORE_AT_CAP = true; // with a full wallet, unspent orbs are wasted regen, so keep opening even below the floor
@@ -84,7 +85,7 @@
   const EM_PTS_PER_ORB = 0.8551843;                       // first-copy Easy & Medium EV (still 0.855 after the Nov 29 update). A filled binder earns closer to 0.58/orb.
   // 'ev' (default): sell a duplicate only if sellPrice * 0.855 > copyScore.  'all': every extra copy beyond one per version.
   // sell:false = OFF.  Simulation (sell_policy_sim.py): keeping everything is best for Easy & Medium; 'ev' never loses and 'all' loses points.
-  const cfg = { running: true, freePacks: true, reserve: 0, pack: DEFAULT_PACK, mode: 'auto', stockRule: 'ready', huntTarget: '', huntBudget: 0, favSigned: false, autoReload: true, humanPace: true, saveForSigned: true, saveMaxHours: 6, chaseCards: ['i n j u r y'], sell: false, sellPolicy: 'ev', protectHigh: true, sellOlder: false };
+  const cfg = { running: true, freePacks: true, reserve: 0, pack: DEFAULT_PACK, mode: 'auto', goal: 'auto', stockRule: 'ready', huntTarget: '', huntBudget: 0, favSigned: false, autoReload: true, humanPace: true, saveForSigned: true, saveMaxHours: 6, chaseCards: ['i n j u r y'], sell: false, sellPolicy: 'ev', protectHigh: true, sellOlder: false };
   try { Object.assign(cfg, JSON.parse(localStorage.getItem(LS_KEY) || '{}')); } catch (_) {}
   if (cfg.mode === 'balanced' && cfg.migratedAuto86 !== true) { cfg.mode = 'auto'; cfg.migratedAuto86 = true; }
   if (!['auto', 'points', 'balanced', 'hunt'].includes(cfg.mode)) cfg.mode = 'auto';
@@ -108,7 +109,7 @@
       if (typeof window !== 'undefined' && window.__gdOpenerVersion) return String(window.__gdOpenerVersion);
       if (typeof GM_info !== 'undefined' && GM_info.script && GM_info.script.version) return String(GM_info.script.version);
     } catch (e) {}
-    return '8.9';
+    return '9.0';
   })();
   function fmtCheckTime(ts) {
     try { return new Date(ts).toLocaleTimeString('en-US', { timeZone: 'America/New_York', hour: 'numeric', minute: '2-digit' }); } catch (e) { return ''; }
@@ -175,7 +176,7 @@
     contents: {}, own: null, colAt: 0, colFetching: false, modOdds: null, shownOdds: null, vt: null, evRows: null, evAt: 0, evDirty: true,
     ptsCurrent: '', ptsChoice: null, pullHist: {}, crawling: false, crawlRetryAt: 0, crawlNote: '', floorNote: '', bootAt: Date.now(),
   };
-  const stats = { paid: 0, free: 0, cards: 0, points: 0, tiers: { legendary: 0, mythic: 0, impossible: 0 }, best: [], sold: 0, soldOrbs: 0, soldPts: 0, signed: 0, huntSpent: 0 };
+  const stats = { paid: 0, free: 0, cards: 0, points: 0, newCards: 0, tiers: { legendary: 0, mythic: 0, impossible: 0 }, best: [], sold: 0, soldOrbs: 0, soldPts: 0, signed: 0, huntSpent: 0 };
 
   function siteDown(reason) {
     S.downMs = Math.min(DOWN_MAX_MS, S.downMs ? S.downMs * 2 : DOWN_MIN_MS);
@@ -206,7 +207,7 @@
     if (isOpen) S.inFlight++;
     p.then((res) => {
       if (isOpen) S.inFlight = Math.max(0, S.inFlight - 1);
-      try { observe(path, method, isOpen, res); } catch (e) { warn('observe error', e); }
+      try { observe(path, method, isOpen, res, url); } catch (e) { warn('observe error', e); }
     }, (err) => {
       if (!isOpen) return;
       S.inFlight = Math.max(0, S.inFlight - 1);
@@ -215,7 +216,7 @@
     });
     return p;
   };
-  function observe(path, method, isOpen, res) {
+  function observe(path, method, isOpen, res, url) {
     if (!path.startsWith('/api/')) return;
     if (isOpen && res.status === 401) S.signedOut = true; // other endpoints can 401 harmlessly
     if (isOpen && res.status === 429) slowDown();
@@ -260,6 +261,8 @@
         return;
       } else if (method === 'GET' && path === '/api/collection') {
         onCollection(j);
+      } else if (method === 'GET' && path === '/api/gallery/progress' && !/[?&]player=/.test(url || '')) {
+        onProgress(j);
       } else if (method === 'GET' && path === '/api/status') {
         if (j.sell && j.sell.rarities) S.sellCfg = j.sell;
         if (j.modifiers || j.shownOdds) { S.modOdds = j.modifiers || S.modOdds; S.shownOdds = j.shownOdds || S.shownOdds; S.vt = null; S.evDirty = true; }
@@ -354,14 +357,40 @@
     if (cfg.humanPace === false) return SIGNED_POLL_MS;
     if (inDailyDropWindow(now)) return rnd(20e3, 40e3);
     const winStart = nextUtcMidnight(now) - 30e3;
-    const normal = rnd(120e3, 180e3);
+    const normal = releaseActive(now) ? rnd(45e3, 75e3) : rnd(120e3, 180e3); // v9: copies of a card we want are being released → look more often
     if (winStart > now && winStart - now < normal) return Math.max(0, winStart - now) + rnd(0, 1000);
     return normal;
+  }
+  // v9 release-rate estimate: every signed poll records `left` per run; copies released and pulled show up as left going down
+  function trackReleases(list, now = Date.now()) {
+    const H = S.relHist || (S.relHist = {});
+    for (const e of list || []) {
+      if (!e || !e.card) continue;
+      const k = readyKey(e), a = H[k] || (H[k] = []);
+      if (!a.length || a[a.length - 1].left !== e.left || now - a[a.length - 1].t > 10 * 60e3) a.push({ t: now, left: e.left, ready: e.ready || 0 });
+      while (a.length > 2 && now - a[0].t > 60 * 60e3) a.shift();
+    }
+  }
+  // copies per hour that left the pool over the last hour (≈ releases when ready stays 0)
+  function releaseRate(e, now = Date.now()) {
+    const a = (S.relHist || {})[readyKey(e)]; if (!a || a.length < 2) return 0;
+    const first = a[0], last = a[a.length - 1], dt = (last.t - first.t) / 3600e3;
+    return dt > 0.05 && first.left > last.left ? (first.left - last.left) / dt : 0;
+  }
+  function releaseActive(now = Date.now()) {
+    for (const e of S.signedList || []) {
+      if (!entryLive(e, now) || !(e.left > 0)) continue;
+      const inPack = (S.packs || []).some((p) => !p.retired && S.cardChance[p.id]?.[e.card?.key] > 0);
+      if (!inPack) continue;
+      const a = (S.relHist || {})[readyKey(e)];
+      if (a && a.length >= 2 && a[a.length - 1].left < a[0].left && now - a[a.length - 1].t < 15 * 60e3) return true;
+    }
+    return false;
   }
   function signedPollMinGap(now = Date.now()) {
     if (cfg.humanPace === false) return SIGNED_POLL_MS;
     if (inDailyDropWindow(now)) return 20e3;
-    return 120e3;
+    return releaseActive(now) ? 45e3 : 120e3;
   }
   function rollChanceEvery() {
     S.chanceEvery = rnd(10 * 60e3, 15 * 60e3);
@@ -511,14 +540,14 @@
     const em = (packs || []).find((p) => p.id === DEFAULT_PACK) || { id: DEFAULT_PACK, name: 'Easy & Medium', price: 50, size: 5 };
     const pc = points && points.choice ? points.choice : null;
     const pp = pc ? (packs || []).find((p) => p.id === pc.id) : null;
-    const emPts = pp ? pc.best.perOrb : (ptsOf(em) || EM_PTS_PER_ORB);
+    const emPts = pp ? (pc.row.ptsPerOrb ?? pc.row.perOrb) : (ptsOf(em) || EM_PTS_PER_ORB); // real points of the value pick: what a signed detour gives up
     const stock = (signed || []).filter((e) => entryInStock(e, stockRule, now));
     // points fallback: the live marginal-EV pack (v8.9), or Easy & Medium when no live table is available
     const fb = (oldWhy) => {
       if (!pp) return { id: DEFAULT_PACK, name: em.name, price: em.price, why: oldWhy, ev: packSignedEV(em, stock, chances, ''), stock, pointsPick: true };
       const pre = oldWhy.replace(/ → Easy & Medium · 50 \(max pts\)$/, '').replace(/: Easy & Medium · 50 \(max pts\)$/, '');
       const r = pc.row;
-      return { id: pp.id, name: pp.name, price: pp.price, why: `${pre} → ${pp.name} · ${pp.price} (best marginal ${r.perOrb.toFixed(3)} pts/orb${r.est ? ', estimated' : ''}; ${pc.reason})`, ev: packSignedEV(pp, stock, chances, ''), stock, pointsPick: true, floorStop: !!pc.floorStop, belowFloor: !!pc.belowFloor };
+      return { id: pp.id, name: pp.name, price: pp.price, why: `${pre} → ${pp.name} · ${pp.price} (best value ${r.perOrb.toFixed(3)}/orb, ${(r.ptsPerOrb ?? r.perOrb).toFixed(3)} real pts/orb${r.est ? ', estimated' : ''}; ${pc.reason})`, ev: packSignedEV(pp, stock, chances, ''), stock, pointsPick: true, floorStop: !!pc.floorStop, belowFloor: !!pc.belowFloor };
     };
     const shop = (packs || []).filter((p) => !p.retired && p.price > 0 && (!p.until || Date.parse(p.until) > now) && (!p.from || Date.parse(p.from) <= now));
     const activeChase = findActiveChase(signed, packs, chances, now, stockRule, parseChaseCards(chaseCards));
@@ -569,7 +598,7 @@
     const why = mode === 'hunt'
       ? `Signed hunt: ${p.name} · ${p.price} — best signed EV/orb for ${target ? ev.cards[0]?.name || 'target' : 'any in-stock card'}`
       : mode === 'auto'
-        ? (p.id === DEFAULT_PACK ? 'Auto: Easy & Medium · 50 (max pts)' : `Auto: ${p.name} · ${p.price} — chasing ${who || 'a ready signed card'}`)
+        ? `Auto: ${p.name} · ${p.price} — ready signed: ${who || 'a ready signed card'}`
         : (p.id === DEFAULT_PACK
           ? 'Balanced: Easy & Medium · 50 (max pts)'
           : `Balanced: ${p.name} · ${p.price} — ${who || 'in-stock signed EV'}, still within 35% of E&M points`);
@@ -581,7 +610,9 @@
     if (S.evDirty || !S.evRows || now - (S.evAt || 0) > 60e3) {
       if (!S.own) S.own = buildOwnership([]);
       if (!S.vt) S.vt = versionTable(S.modOdds, S.shownOdds);
-      S.evRows = pointsTable({ packs: S.packs, contents: S.contents, own: S.own, vt: S.vt, history: S.pullHist, now });
+      S.weights = blendWeights(S.own, S.contents, cfg.goal || 'auto');
+      S.evRows = pointsTable({ packs: S.packs, contents: S.contents, own: S.own, vt: S.vt, history: S.pullHist, now, weights: S.weights });
+      S.completion = completionStats(S.contents, S.own, S.catalogTotal);
       if (!S.colKnown) for (const r of S.evRows) { r.est = true; r.note = (r.note ? r.note + '; ' : '') + 'collection not loaded yet: assuming no copies owned'; }
       S.evDirty = false; S.evAt = now;
     }
@@ -590,13 +621,13 @@
     const ch = choosePointsPack(S.evRows, S.ptsCurrent, { atCap });
     if (!ch) return null;
     if (ch.id !== S.ptsCurrent) {
-      log(`points pack → ${ch.row.name} (${ch.reason}) | marginal pts/orb: ${fmtEvTable(S.evRows)}`);
+      log(`value pack → ${ch.row.name} (${ch.reason}) | ${blendWhy(ch.row)} | value/orb: ${fmtEvTable(S.evRows)} | weights: dupes ×${S.weights.dupeW}, rare lean ${S.weights.lean.toFixed(2)} (low-rarity ${Math.round(100 * S.weights.lowDone)}% done)`);
       for (const r of S.evRows) if (r.est && r.note) log(`  estimating ${r.name}: ${r.note}`);
       S.ptsCurrent = ch.id;
     }
     S.ptsChoice = ch;
     const perOrb = {};
-    for (const r of S.evRows) if (r.perOrb != null) perOrb[r.id] = r.perOrb;
+    for (const r of S.evRows) if (r.perOrb != null) perOrb[r.id] = r.ptsPerOrb ?? r.perOrb; // signed-vs-points trade-offs use real points
     return { choice: ch, perOrb, rows: S.evRows };
   }
   function currentMarket() {
@@ -633,6 +664,7 @@
     const bumps = S.signedList.length ? readyIncreases(S.signedList, list) : [];
     S.signedList = list;
     S.signedAt = Date.now();
+    try { trackReleases(list, S.signedAt); } catch (e) { warn('release tracking', e); }
     if (bumps.length) {
       S.readyNotes = [...bumps, ...(S.readyNotes || [])].slice(0, 8);
       for (const b of bumps) log(`ready up: ${b.name} ${b.from}→${b.to} (${b.left}/${b.of} left)`);
@@ -818,47 +850,98 @@
     out.estimated = est;
     return out;
   }
+  // v9 value of one outcome (per print): new print → points × (1 + rarity bonus); a print you already own → DUPE share of its
+  // marginal points (the site still adds 1/√n, but duplicates are steered away from). Weights tune themselves from your collection.
+  const NEW_CARD_BONUS = 0.6;          // extra share for a card you have no copy of at all (completion), scaled by the rare lean
+  const BONUS_BASE = { common: 0, uncommon: 0.05, rare: 0.15, epic: 0.35, legendary: 0.7, mythic: 1.1, impossible: 1.5 };
+  const BONUS_VERSION = { foil: 0.1, 'full-art': 0.1, icon: 0.35, special: 0.6, golden: 0.6 };
+  function bonusOf(r, mods, w) {
+    let b = (BONUS_BASE[r] || 0);
+    for (const m of mods || []) b += BONUS_VERSION[m] || 0;
+    return b * (w ? w.lean : 1) * (w ? w.bonusScale : 1);
+  }
+  // auto weights: as the common/uncommon/rare part of the catalog fills up, lean harder toward rare new cards
+  function blendWeights(own, contents, goal) {
+    const keys = new Map();
+    for (const c of Object.values(contents || {})) for (const r of Object.keys(c.tabs || {})) for (const row of c.tabs[r]) keys.set(String(row[0]) + ':' + r, r);
+    let low = 0, lowOwned = 0;
+    for (const [k, r] of keys) { if (r === 'common' || r === 'uncommon' || r === 'rare') { low++; if (own && own.cards.has(k.slice(0, k.lastIndexOf(':')))) lowOwned++; } }
+    const lowDone = low ? lowOwned / low : 0;
+    const lean = 0.6 + 0.9 * lowDone; // 0.6 (fresh) … 1.5 (low rarities complete)
+    if (goal === 'points') return { goal, dupeW: 1, lean: 0, bonusScale: 0, lowDone };
+    if (goal === 'collector') return { goal, dupeW: 0.02, lean, bonusScale: 2, lowDone };
+    return { goal: 'auto', dupeW: DUPE_WEIGHT, lean, bonusScale: 1, lowDone };
+  }
   // content: { size, tabs: { rarity: [[key, canIcon(0|1), chancePercent], ...] } }  (chance = per-slot % from /api/packs/:id/cards)
-  function packPointsEV(content, own, vt) {
-    let ev = 0, unknown = 0;
+  // returns exact marginal points (ev), blended value (score), its parts, and the chance a slot is a print you don't own
+  function packPointsEV(content, own, vt, w) {
+    let ev = 0, dupe = 0, bonus = 0, newP = 0, newC = 0, slotP = 0, unknown = 0;
+    const W = w || { dupeW: 1, lean: 0, bonusScale: 0 };
     for (const r of Object.keys(content.tabs || {})) {
       const t = vt[r]; const rows = content.tabs[r];
       if (!t || !(r in BASE)) { unknown += rows.length; continue; }
+      const fb = [0, 1].map((x) => t[x].list.reduce((a, o) => a + o.p * o.value * bonusOf(r, o.mods, W), 0));
       for (const row of rows) {
-        const key = String(row[0]), o = t[row[1] ? 1 : 0];
-        let e;
-        if (!own || !own.cards.has(key)) e = o.first;
-        else { e = 0; for (const v of o.list) e += v.p * marginalGain(own.groups.get(`${key}:${r}:${v.vk}:-`), v.value); }
-        ev += (row[2] / 100) * e;
+        const key = String(row[0]), x = row[1] ? 1 : 0, o = t[x], q = row[2] / 100;
+        slotP += q;
+        if (!own || !own.cards.has(key)) { ev += q * o.first; bonus += q * (fb[x] + NEW_CARD_BONUS * W.lean * W.bonusScale * o.first); newP += q; newC += q; continue; }
+        for (const v of o.list) {
+          const vals = own.groups.get(`${key}:${r}:${v.vk}:-`);
+          const g = marginalGain(vals, v.value);
+          ev += q * v.p * g;
+          if (vals && vals.length) dupe += q * v.p * g;
+          else { bonus += q * v.p * v.value * bonusOf(r, v.mods, W); newP += q * v.p; }
+        }
       }
     }
-    return { ev: ev * (content.size || 1), unknown };
+    const size = content.size || 1;
+    const score = (ev - dupe) + W.dupeW * dupe + bonus;
+    return { ev: ev * size, score: score * size, newPts: (ev - dupe) * size, dupePts: W.dupeW * dupe * size, bonus: bonus * size, pNew: slotP ? newP / slotP : 0, newPerOpen: newP * size, newCardsPerOpen: newC * size, unknown };
   }
-  // fallback estimate from this browser's own pull history for the pack: mean current marginal value of the cards pulled there
-  function historyEV(hist, size, own) {
+  // fallback estimate from this browser's own pull history for the pack: mean current value of the cards pulled there
+  function historyEV(hist, size, own, w) {
     if (!hist || !hist.length) return null;
-    let t = 0;
-    for (const h of hist) { const c = { key: h[0], rarity: h[1], modifiers: h[2] ? String(h[2]).split('+') : [] }; if (!(c.rarity in BASE)) continue; t += marginalGain(own ? own.groups.get(printKey(c)) : null, copyScore(c)); }
-    return (t / hist.length) * (size || 1);
+    const W = w || { dupeW: 1, lean: 0, bonusScale: 0 };
+    let t = 0, sc = 0, n = 0;
+    for (const h of hist) {
+      const c = { key: h[0], rarity: h[1], modifiers: h[2] ? String(h[2]).split('+') : [] }; if (!(c.rarity in BASE)) continue;
+      const vals = own ? own.groups.get(printKey(c)) : null, v = copyScore(c), g = marginalGain(vals, v);
+      const fresh = !own || !own.cards.has(String(c.key));
+      t += g; sc += vals && vals.length ? W.dupeW * g : v * (1 + bonusOf(c.rarity, c.modifiers, W) + (fresh ? NEW_CARD_BONUS * W.lean * W.bonusScale : 0)); n++;
+    }
+    if (!n) return null;
+    if (!w) return (t / hist.length) * (size || 1);
+    return { ev: (t / hist.length) * (size || 1), score: (sc / hist.length) * (size || 1) };
+  }
+  // collection completion over the cards the packs can drop (unique card × rarity), overall and per pack
+  function completionStats(contents, own, total) {
+    const all = new Set(), have = new Set(), per = {};
+    for (const [id, c] of Object.entries(contents || {})) {
+      let n = 0, h = 0;
+      for (const r of Object.keys(c.tabs || {})) for (const row of c.tabs[r]) { const k = String(row[0]); n++; all.add(k); if (own && own.cards.has(k)) { h++; have.add(k); } }
+      per[id] = n ? h / n : null;
+    }
+    const denom = total && total >= all.size ? total : all.size;
+    return { overall: denom ? (own ? Math.min(own.cards.size, denom) : 0) / denom : null, inPacks: all.size ? have.size / all.size : null, per, catalog: denom };
   }
   const packCost = (p) => (PACK_COST && PACK_COST[p.id] > 0 ? PACK_COST[p.id] : p.price);
   // one row per paid pack: pts per open, pts per orb, and where the number came from (site odds / history estimate / static / unknown)
-  function pointsTable({ packs, contents, own, vt, history, now }) {
+  function pointsTable({ packs, contents, own, vt, history, now, weights }) {
     const rows = [];
     for (const p of packs || []) {
       if (p.retired || !(p.price > 0) || (p.until && Date.parse(p.until) <= now) || (p.from && Date.parse(p.from) > now)) continue;
-      const cost = packCost(p); let ev = null, src = 'unknown', note = '';
+      const cost = packCost(p); let ev = null, score = null, src = 'unknown', note = '', parts = null;
       const c = contents && contents[p.id];
       if (c && c.tabs && Object.keys(c.tabs).length) {
-        const r = packPointsEV({ size: p.size || c.size, tabs: c.tabs }, own, vt); ev = r.ev; src = vt.estimated ? 'odds~' : 'odds';
+        const r = packPointsEV({ size: p.size || c.size, tabs: c.tabs }, own, vt, weights); ev = r.ev; score = weights ? r.score : r.ev; parts = r; src = vt.estimated ? 'odds~' : 'odds';
         if (r.unknown) note = `${r.unknown} cards with unknown rarity skipped`;
         if (p.guaranteeChances || p.lastGolden) note = (note ? note + '; ' : '') + 'guarantee/golden slot not modelled';
       } else {
         const h = history && history[p.id];
-        if (h && h.length >= HIST_MIN) { ev = historyEV(h, p.size, own); src = 'history~'; note = `estimated from ${h.length} of your pulls`; }
-        else if (PACK_PTS[p.id] != null) { ev = PACK_PTS[p.id] * p.price; src = 'static~'; note = 'pack odds not loaded yet: first-copy static estimate'; }
+        if (h && h.length >= HIST_MIN) { const r = historyEV(h, p.size, own, weights || { dupeW: 1, lean: 0, bonusScale: 0 }); ev = r.ev; score = weights ? r.score : r.ev; src = 'history~'; note = `estimated from ${h.length} of your pulls`; }
+        else if (PACK_PTS[p.id] != null) { ev = PACK_PTS[p.id] * p.price; score = ev; src = 'static~'; note = 'pack odds not loaded yet: first-copy static estimate'; }
       }
-      rows.push({ id: p.id, name: p.name, price: p.price, cost, ev, perOrb: ev == null ? null : ev / cost, src, est: src !== 'odds', note });
+      rows.push({ id: p.id, name: p.name, price: p.price, cost, ev, score, ptsPerOrb: ev == null ? null : ev / cost, perOrb: score == null ? null : score / cost, parts, src, est: src !== 'odds', note });
     }
     return rows;
   }
@@ -869,12 +952,20 @@
     const best = ok.reduce((a, b) => (b.perOrb > a.perOrb || (b.perOrb === a.perOrb && b.cost < a.cost) ? b : a));
     const cur = ok.find((r) => r.id === currentId);
     let pick = best, reason;
-    if (!cur) reason = `start: best marginal pts/orb`;
+    if (!cur) reason = `start: best value/orb`;
     else if (cur.id === best.id) reason = 'still best';
     else if (best.perOrb > cur.perOrb * (1 + margin)) reason = `switch: ${cur.name} ${cur.perOrb.toFixed(3)} fell below ${best.name} ${best.perOrb.toFixed(3)} by more than ${Math.round(margin * 100)}%`;
     else { pick = cur; reason = `hold: ${best.name} ${best.perOrb.toFixed(3)} is within ${Math.round(margin * 100)}% of ${cur.name} ${cur.perOrb.toFixed(3)}`; }
-    const below = best.perOrb < floor;
-    return { id: pick.id, row: pick, best, reason, floorStop: below && !(atCap && EV_FLOOR_IGNORE_AT_CAP), belowFloor: below };
+    // floor is on real points (the blend discounts dupes, but they still add points, so a full collection must not stall opening)
+    const bestPts = Math.max(...ok.map((r) => (r.ptsPerOrb != null && isFinite(r.ptsPerOrb) ? r.ptsPerOrb : r.perOrb)));
+    const below = bestPts < floor;
+    return { id: pick.id, row: pick, best, bestPts, reason, floorStop: below && !(atCap && EV_FLOOR_IGNORE_AT_CAP), belowFloor: below };
+  }
+  // plain-words split of why a pack scores what it does: new-card points vs rare-card bonus vs duplicates
+  function blendWhy(row) {
+    const p = row && row.parts; if (!p || !(p.score > 0)) return row && row.src !== 'odds' ? 'estimated value' : '';
+    const pct = (x) => Math.round((100 * x) / p.score);
+    return `${pct(p.newPts)}% new-print points · ${pct(p.bonus)}% new/rare bonus · ${pct(p.dupePts)}% dupes · ${(100 * p.pNew).toFixed(0)}% of pulls new`;
   }
   const fmtEvTable = (rows) => rows.map((r) => `${r.name} ${r.perOrb == null ? '?' : r.perOrb.toFixed(3)}${r.est ? '~' : ''}`).join(' · ');
   // === END v8.9 points EV ===
@@ -980,7 +1071,7 @@
   const wantsToSell = (c, price, score, n) => {
     if (!(n > 1)) return false;
     if (cfg.sellPolicy === 'all') return true;
-    return price * (S.ptsChoice?.best?.perOrb || EM_PTS_PER_ORB) > dupMarginal(score, n) + 0.05;
+    return price * (S.ptsChoice?.bestPts || EM_PTS_PER_ORB) > dupMarginal(score, n) + 0.05;
   };
   function queueSell(c, why) {
     if (!cfg.sell || !c.uid || S.queued.has(c.uid) || S.queue.length >= 300) return;
@@ -1004,6 +1095,13 @@
       queueSell(c, 'opened');
     }
     S.recent = [...cards.map((c) => c.uid).filter(Boolean), ...S.recent].slice(0, 40);
+  }
+  // the site's own collection chips (Easy 2,904 / 3,042 …): /api/gallery/progress → { levels, sets: {Easy:{owned,total}}, packs: [{id, owned, total}] }
+  function onProgress(j) {
+    if (!j || typeof j !== 'object' || !j.sets) return;
+    S.progress = { sets: j.sets, packs: Array.isArray(j.packs) ? j.packs : [], levels: j.levels || null, at: Date.now() };
+    if (j.levels && j.levels.total) S.catalogTotal = j.levels.total;
+    S.evDirty = true;
   }
   function onCollection(j) {
     if (!j || !Array.isArray(j.cards)) return;
@@ -1357,6 +1455,7 @@
     const h = S.pullHist[packId] || (S.pullHist[packId] = []);
     for (const c of cards || []) {
       if (!c || !c.key) continue;
+      if (S.colKnown && !S.own.cards.has(String(c.key))) stats.newCards++;
       ownAdd(S.own, c);
       if (!c.signature) h.push([String(c.key), c.rarity, verKey(c.modifiers)]);
     }
@@ -1418,12 +1517,16 @@
     try { const j = await apiGet('/api/collection?format=split'); onCollection(j); }
     catch (e) { warn('collection read failed', e?.message || e); S.colRetryAt = Date.now() + 10 * 60e3; }
     finally { S.colFetching = false; }
+    if (!S.progress || Date.now() - S.progress.at > COLLECTION_RESYNC_MS) {
+      await sleep(rnd(800, 2500));
+      try { onProgress(await apiGet('/api/gallery/progress')); } catch (e) { warn('collection progress read failed', e?.message || e); S.progress = S.progress || null; }
+    }
   }
   const ptsFallbackPack = () => packInfo(S.ptsChoice?.id) || packInfo(DEFAULT_PACK);
   function logDecision(pk, pick, decision) {
     const rows = S.evRows || [];
     const why = pk.id === pick.id ? pick.why : `${decision.reason || decision.action} → ${pk.name}`;
-    log(`decision: ${pk.name} · ${pk.price} — ${why} | marginal pts/orb: ${rows.length ? fmtEvTable(rows) : 'n/a'}`);
+    log(`decision: ${pk.name} · ${pk.price} — ${why} | value/orb: ${rows.length ? fmtEvTable(rows) : "n/a"}`);
   }
 
   // ───────────────────────── main loop (one action at a time) ─────────────────────────
@@ -1466,6 +1569,7 @@
       saveMaxMs: (Number(cfg.saveMaxHours) || 6) * 3600e3, saveStartedAt: S.saveStartedAt,
       pick, bal, reserve: cfg.reserve, wallet: S.wallet, now: Date.now(),
     });
+    S.decision = decision;
     let pk = packInfo(pick.id) || packInfo(DEFAULT_PACK);
     if (decision.action === 'save') {
       S.saveStartedAt = decision.startedAt;
@@ -1497,7 +1601,7 @@
     const signedPick = pk.id === pick.id && !pick.pointsPick && !!(pick.chase || (pick.ev && pick.ev.eCount > 0));
     if (!signedPick && S.ptsChoice && S.ptsChoice.floorStop) {
       const b = S.ptsChoice.best;
-      const note = `EV floor: best pack ${b.name} ${b.perOrb.toFixed(3)} pts/orb < ${EV_FLOOR} — paid opens paused (free packs still claimed)`;
+      const note = `EV floor: best real ${(S.ptsChoice.bestPts ?? b.perOrb).toFixed(3)} pts/orb < ${EV_FLOOR} — paid opens paused (free packs still claimed)`;
       if (S.floorNote !== note) warn(note + ' | ' + fmtEvTable(S.evRows || []));
       S.floorNote = note;
       return setStatus(note, 'warn'), rnd(50e3, 70e3);
@@ -1544,131 +1648,178 @@
     if (sel.innerHTML !== html) sel.innerHTML = html;
     sel.value = cfg.huntTarget;
   }
+  // ───────────────────────── v9 panel ─────────────────────────
+  const DIFF_ORDER = ['Easy', 'Medium', 'Hard', 'Insane', 'Extreme', 'Unrated', 'Impossible'];
+  const DIFF_COLOR = { Easy: '#3fb6ff', Medium: '#5ad19a', Hard: '#ff8a2b', Insane: '#ff5a8a', Extreme: '#b48cff', Unrated: '#7aa2ff', Impossible: '#f6c343' };
+  const POS_LS = 'gdao:hudpos';
   function buildHud() {
     if (hud || !document.body) return hud;
     hud = document.createElement('div');
     hud.id = HUD_ID;
     hud.innerHTML = `
 <style>
-#${HUD_ID}{position:fixed;right:16px;bottom:16px;z-index:2147483646;width:280px;color:#eceef3;
-  font:12.5px/1.4 Poppins,ui-sans-serif,system-ui,Segoe UI,sans-serif;background:rgba(16,17,23,.95);
-  border:1px solid rgba(255,255,255,.08);border-radius:14px;box-shadow:0 12px 32px rgba(0,0,0,.5);
-  backdrop-filter:blur(10px);user-select:none;overflow:hidden}
-#${HUD_ID} .hd{display:flex;align-items:center;gap:8px;padding:10px 12px;cursor:grab;border-bottom:1px solid rgba(255,255,255,.06)}
-#${HUD_ID} .dot{width:8px;height:8px;border-radius:50%;background:#6b7280;flex:none}
-#${HUD_ID} .dot.work{background:#f6c343;box-shadow:0 0 8px #f6c343}
-#${HUD_ID} .dot.warn{background:#fb923c}
-#${HUD_ID} .dot.bad{background:#f87171;box-shadow:0 0 8px #f87171}
-#${HUD_ID} .ttl{font-weight:700;letter-spacing:.02em;flex:1}
-#${HUD_ID} .ttl .ver{font-weight:500;font-size:10.5px;opacity:.6;margin-left:4px}
-#${HUD_ID} .ttl .badge{display:inline-block;font-weight:700;font-size:9px;letter-spacing:.04em;line-height:1;margin-left:6px;padding:2px 5px;border-radius:4px;vertical-align:middle;position:relative;top:-1px}
-#${HUD_ID} .ttl .badge.live{background:#14532d;color:#86efac}
-#${HUD_ID} .ttl .badge.alone{background:#3f3f46;color:#a1a1aa}
-#${HUD_ID} .ev{margin-top:5px;font-size:10.5px;line-height:1.4;color:#9aa0ae}
-#${HUD_ID} .ev b{color:#e5e7eb}
-#${HUD_ID} .ev .warn{color:#fbbf77}
-#${HUD_ID} .orphan{margin-top:6px;font-size:11px;line-height:1.4;color:#fbbf77}
-#${HUD_ID} .savenote{margin-top:6px;font-size:11px;line-height:1.35;color:#fbbf77}
-#${HUD_ID} .upd{margin:6px 0 0;font-size:11.5px;line-height:1.35;color:#fbbf77}
-#${HUD_ID} .upd:empty{display:none}
-#${HUD_ID} .min{background:none;border:0;color:#9ca3af;cursor:pointer;font-size:14px;padding:0 2px}
-#${HUD_ID} .bd{padding:10px 12px 12px}
-#${HUD_ID}.mini .bd{display:none}
-#${HUD_ID} .st{font-size:12px;color:#d1d5db;min-height:17px;margin-bottom:8px;word-break:break-word}
-#${HUD_ID} .grid{display:grid;grid-template-columns:1fr 1fr;gap:6px}
-#${HUD_ID} .c{background:rgba(255,255,255,.04);border-radius:9px;padding:6px 8px}
-#${HUD_ID} .c small{display:block;font-size:10px;text-transform:uppercase;letter-spacing:.06em;color:#8b8f9c}
-#${HUD_ID} .c b{font-size:15px;font-variant-numeric:tabular-nums}
-#${HUD_ID} .tiers{display:flex;gap:10px;margin-top:8px;font-size:11.5px;font-variant-numeric:tabular-nums}
-#${HUD_ID} .best{margin-top:6px;font-size:11px;color:#c8ccd6;max-height:72px;overflow:auto}
-#${HUD_ID} .best div{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-#${HUD_ID} .r-legendary{color:#f6c343}#${HUD_ID} .r-mythic{color:#ff6b8a}#${HUD_ID} .r-impossible{color:#c084fc}
-#${HUD_ID} .r-signed{color:#f0abfc;font-weight:600}
-#${HUD_ID} .pick{margin-top:8px;font-size:11px;line-height:1.4;color:#d1d5db;background:rgba(255,255,255,.04);border-radius:9px;padding:6px 8px}
-#${HUD_ID} .pick b{color:#f6c343}
-#${HUD_ID} .sig{margin-top:8px;font-size:10.5px;line-height:1.4;color:#c4b5fd;max-height:88px;overflow:auto}
+#${HUD_ID}{--bg:rgba(14,15,20,.94);--line:rgba(255,255,255,.07);--card:rgba(255,255,255,.035);--mut:#8b90a0;--txt:#eceef3;--acc:#f6c343;--good:#5ad19a;--warn:#fbbf77;--bad:#f87171;
+  position:fixed;right:14px;bottom:14px;z-index:2147483646;width:316px;max-height:calc(100vh - 28px);display:flex;flex-direction:column;color:var(--txt);
+  font:12px/1.42 Poppins,ui-sans-serif,system-ui,"Segoe UI",sans-serif;background:var(--bg);border:1px solid var(--line);border-radius:16px;
+  box-shadow:0 18px 44px rgba(0,0,0,.55),inset 0 1px 0 rgba(255,255,255,.04);backdrop-filter:blur(12px);user-select:none;overflow:hidden}
+#${HUD_ID} *{box-sizing:border-box}
+#${HUD_ID} .hd{display:flex;align-items:center;gap:8px;padding:9px 10px 9px 12px;cursor:grab;border-bottom:1px solid var(--line);flex:none}
+#${HUD_ID} .dot{width:9px;height:9px;border-radius:50%;background:#6b7280;flex:none}
+#${HUD_ID} .dot.work{background:var(--acc);box-shadow:0 0 10px var(--acc);animation:gdp 1.6s infinite}
+#${HUD_ID} .dot.warn{background:#fb923c}#${HUD_ID} .dot.bad{background:var(--bad);box-shadow:0 0 8px var(--bad)}
+@keyframes gdp{50%{opacity:.45}}
+#${HUD_ID} .ttl{font-weight:700;letter-spacing:.01em;flex:1;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+#${HUD_ID} .ttl .ver{font-weight:500;font-size:10.5px;opacity:.55;margin-left:4px}
+#${HUD_ID} .ttl .badge{display:inline-block;font-weight:700;font-size:8.5px;letter-spacing:.05em;line-height:1;margin-left:6px;padding:2px 5px;border-radius:4px;vertical-align:middle;position:relative;top:-1px}
+#${HUD_ID} .ttl .badge.live{background:#14532d;color:#86efac}#${HUD_ID} .ttl .badge.alone{background:#3f3f46;color:#a1a1aa}
+#${HUD_ID} .mini-sum{display:none;font-size:11px;color:var(--mut);font-variant-numeric:tabular-nums;white-space:nowrap}
+#${HUD_ID}.mini .mini-sum{display:inline}#${HUD_ID}.mini .ttl{flex:none}#${HUD_ID}.mini .ttl .badge{display:none}
+#${HUD_ID} .ib{background:none;border:0;color:#9ca3af;cursor:pointer;font-size:15px;line-height:1;padding:2px 5px;border-radius:6px}
+#${HUD_ID} .ib:hover{background:rgba(255,255,255,.08);color:#fff}
+#${HUD_ID} .bd{padding:10px 12px 12px;overflow:auto;scrollbar-width:thin}
+#${HUD_ID}.mini .bd{display:none}#${HUD_ID}.mini{width:auto;max-width:316px}
+#${HUD_ID} .now{background:linear-gradient(135deg,rgba(246,195,67,.10),rgba(246,195,67,.02));border:1px solid rgba(246,195,67,.18);border-radius:12px;padding:8px 10px}
+#${HUD_ID} .now small,#${HUD_ID} h4{display:block;font-size:9.5px;font-weight:700;text-transform:uppercase;letter-spacing:.08em;color:var(--mut);margin:0 0 3px}
+#${HUD_ID} .st{font-size:12.5px;font-weight:600;color:#fff;word-break:break-word;min-height:18px}
+#${HUD_ID} .why{margin-top:3px;font-size:11px;color:#c9cdd8}
+#${HUD_ID} .upd{margin:6px 0 0;font-size:11px;color:var(--warn)}#${HUD_ID} .upd:empty{display:none}
+#${HUD_ID} .orbs{display:flex;align-items:baseline;gap:8px;margin-top:10px}
+#${HUD_ID} .orbs b{font-size:22px;font-weight:700;font-variant-numeric:tabular-nums;letter-spacing:-.01em}
+#${HUD_ID} .orbs span{font-size:11px;color:var(--mut)}
+#${HUD_ID} .orbs .nx{margin-left:auto;text-align:right}#${HUD_ID} .orbs .nx b{font-size:13px}
+#${HUD_ID} .bar{height:6px;border-radius:4px;background:rgba(255,255,255,.07);overflow:hidden;margin-top:5px;display:flex}
+#${HUD_ID} .bar i{display:block;height:100%;background:var(--acc);transition:width .4s}
+#${HUD_ID} .tgt{font-size:10.5px;color:var(--mut);margin-top:3px;display:flex;justify-content:space-between}
+#${HUD_ID} section{margin-top:11px;padding-top:9px;border-top:1px solid var(--line)}
+#${HUD_ID} .pick{font-size:11px;color:#d1d5db}
+#${HUD_ID} .pick .pn{font-size:13px;font-weight:700;color:var(--acc)}
+#${HUD_ID} .mix{height:8px;border-radius:5px;overflow:hidden;display:flex;margin:6px 0 3px;background:rgba(255,255,255,.06)}
+#${HUD_ID} .mix i{display:block;height:100%}
+#${HUD_ID} .lg{display:flex;flex-wrap:wrap;gap:2px 10px;font-size:10.5px;color:var(--mut)}
+#${HUD_ID} .lg em{font-style:normal;display:inline-block;width:8px;height:8px;border-radius:2px;margin-right:4px;vertical-align:-1px}
+#${HUD_ID} .ev{margin-top:6px;font-size:10.5px;color:var(--mut)}
+#${HUD_ID} .ev table{width:100%;border-collapse:collapse;font-variant-numeric:tabular-nums}
+#${HUD_ID} .ev td{padding:1.5px 0;white-space:nowrap}#${HUD_ID} .ev td:first-child{overflow:hidden;text-overflow:ellipsis;max-width:110px}
+#${HUD_ID} .ev td.n{text-align:right;padding-left:6px;color:#c9cdd8}
+#${HUD_ID} .ev tr.cur td{color:#fff;font-weight:600}#${HUD_ID} .ev .warn{color:var(--warn)}
+#${HUD_ID} .ev .mb{height:4px;border-radius:3px;background:var(--acc);opacity:.7}
+#${HUD_ID} .col{display:grid;grid-template-columns:1fr 1fr;gap:5px 10px}
+#${HUD_ID} .col div{font-size:10.5px;color:#c9cdd8}
+#${HUD_ID} .col div span{float:right;color:var(--mut);font-variant-numeric:tabular-nums}
+#${HUD_ID} .col .bar{height:4px;margin-top:2px}
+#${HUD_ID} .sig{font-size:11px;color:#ddd6fe;max-height:110px;overflow:auto}
+#${HUD_ID} .sig div{display:flex;gap:6px;align-items:baseline;padding:1px 0}
+#${HUD_ID} .sig .rd{margin-left:auto;font-variant-numeric:tabular-nums;color:var(--good);font-weight:600}
+#${HUD_ID} .sig .rd.z{color:var(--mut);font-weight:400}
 #${HUD_ID} .sig .go-live{color:#86efac}
-#${HUD_ID} .drop{margin-top:4px;font-size:10.5px;color:#9aa0ae}
-#${HUD_ID} .huntbox{margin-top:6px}
+#${HUD_ID} .sig .empty{color:var(--mut)}
+#${HUD_ID} .orphan{margin-top:5px;font-size:10.5px;color:var(--warn)}#${HUD_ID} .orphan:empty{display:none}
+#${HUD_ID} .drop{margin-top:5px;font-size:10.5px;color:var(--mut)}#${HUD_ID} .drop:empty{display:none}
+#${HUD_ID} .grid{display:grid;grid-template-columns:repeat(3,1fr);gap:5px}
+#${HUD_ID} .c{background:var(--card);border-radius:9px;padding:5px 7px}
+#${HUD_ID} .c small{display:block;font-size:9px;text-transform:uppercase;letter-spacing:.07em;color:var(--mut)}
+#${HUD_ID} .c b{font-size:13px;font-variant-numeric:tabular-nums}
+#${HUD_ID} .tiers{display:flex;gap:10px;margin-top:6px;font-size:11px;font-variant-numeric:tabular-nums}
+#${HUD_ID} .best{margin-top:5px;font-size:10.5px;color:#c8ccd6;max-height:64px;overflow:auto}
+#${HUD_ID} .best div{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+#${HUD_ID} .r-legendary{color:#f6c343}#${HUD_ID} .r-mythic{color:#ff6b8a}#${HUD_ID} .r-impossible{color:#c084fc}#${HUD_ID} .r-signed{color:#f0abfc;font-weight:600}
+#${HUD_ID} details{margin-top:10px;border-top:1px solid var(--line);padding-top:8px}
+#${HUD_ID} summary{cursor:pointer;font-size:10px;font-weight:700;text-transform:uppercase;letter-spacing:.08em;color:var(--mut);list-style:none}
+#${HUD_ID} summary::before{content:'▸ ';}#${HUD_ID} details[open]>summary::before{content:'▾ ';}
+#${HUD_ID} details details{margin-top:8px}
+#${HUD_ID} .row{display:flex;align-items:center;gap:8px;margin-top:8px;flex-wrap:wrap}
+#${HUD_ID} .sub{display:flex;flex-wrap:wrap;gap:5px 12px;margin-top:8px}
+#${HUD_ID} label{display:flex;align-items:center;gap:5px;color:#b3b8c5;font-size:11px;cursor:pointer}
+#${HUD_ID} .fl{display:block;width:100%;font-size:10.5px;color:var(--mut)}
+#${HUD_ID} .fl select,#${HUD_ID} .fl input[type=text]{display:block;width:100%;margin-top:2px}
+#${HUD_ID} select,#${HUD_ID} input[type=number],#${HUD_ID} input[type=text]{background:#0b0c10;color:#eee;border:1px solid #2b2e38;border-radius:7px;padding:3px 6px;font:11.5px ui-sans-serif,system-ui}
+#${HUD_ID} input[type=number]{width:64px}
 #${HUD_ID} .huntbox.off{display:none}
-#${HUD_ID} .row{display:flex;align-items:center;gap:8px;margin-top:10px}
-#${HUD_ID} label{display:flex;align-items:center;gap:5px;color:#a3a8b5;font-size:11.5px;cursor:pointer}
-#${HUD_ID} select,#${HUD_ID} input[type=number]{background:#0b0c10;color:#eee;border:1px solid #2b2e38;border-radius:7px;padding:3px 5px;font:12px ui-sans-serif,system-ui}
-#${HUD_ID} select{width:100%}
-#${HUD_ID} input[type=number]{width:58px}
-#${HUD_ID} .go{margin-left:auto;border:0;border-radius:9px;padding:6px 14px;font-weight:700;cursor:pointer;background:#f6c343;color:#1a1200}
-#${HUD_ID} .go.paused{background:#34d399;color:#04210f}
-#${HUD_ID} .sell{margin-top:10px;padding-top:8px;border-top:1px solid rgba(255,255,255,.07)}
-#${HUD_ID} .sell .sub{display:flex;flex-wrap:wrap;gap:4px 10px;margin-top:6px}
-#${HUD_ID} .sell .note{margin-top:6px;font-size:10.5px;line-height:1.35;color:#9aa0ae}
-#${HUD_ID} .sell .note.warn{color:#fbbf77}
-#${HUD_ID} .sell .cnt{margin-top:6px;font-size:11.5px;font-variant-numeric:tabular-nums;color:#d1d5db}
+#${HUD_ID} .sell .note{margin-top:5px;font-size:10px;color:var(--mut)}#${HUD_ID} .sell .note.warn{color:var(--warn)}
+#${HUD_ID} .sell .cnt{margin-top:5px;font-size:11px;font-variant-numeric:tabular-nums;color:#d1d5db}#${HUD_ID} .sell .cnt:empty{display:none}
 #${HUD_ID} .sell.off .sub,#${HUD_ID} .sell.off select{opacity:.45}
+#${HUD_ID} .ft{display:flex;align-items:center;gap:8px;padding:9px 12px;border-top:1px solid var(--line);flex:none}
+#${HUD_ID}.mini .ft{display:none}
+#${HUD_ID} .risk{flex:1;font-size:9.5px;color:#6b7080;line-height:1.3}
+#${HUD_ID} .go{border:0;border-radius:10px;padding:7px 16px;font-weight:700;cursor:pointer;background:var(--acc);color:#1a1200}
+#${HUD_ID} .go.paused{background:#34d399;color:#04210f}
 </style>
-<div class="hd"><span class="dot" data-dot></span><span class="ttl">Auto Opener <span class="ver" title="Script version">v${SCRIPT_VERSION}</span><span class="badge ${VIA_LOADER ? 'live' : 'alone'}" data-build title="">${VIA_LOADER ? 'LIVE UPDATE' : 'standalone'}</span></span><button class="min" data-act="min" title="Minimise">–</button></div>
+<div class="hd"><span class="dot" data-dot></span><span class="ttl">Auto Opener <span class="ver" title="Script version">v${SCRIPT_VERSION}</span><span class="badge ${VIA_LOADER ? 'live' : 'alone'}" data-build title="">${VIA_LOADER ? 'LIVE UPDATE' : 'standalone'}</span></span><span class="mini-sum" data-mini></span><button class="ib min" data-act="min" title="Minimise">–</button></div>
 <div class="bd">
-  <div class="st" data-st></div>
-  <div class="upd" data-upd></div>
-  <div class="grid">
-    <div class="c"><small>Orbs</small><b data-k="orbs">–</b></div>
-    <div class="c"><small>Next open</small><b data-k="next">–</b></div>
-    <div class="c"><small>Packs</small><b data-k="packs">0</b></div>
-    <div class="c"><small>Session pts</small><b data-k="pts">+0</b></div>
-  </div>
-  <div class="tiers"><span class="r-legendary">Leg <b data-k="legendary">0</b></span><span class="r-mythic">Myth <b data-k="mythic">0</b></span><span class="r-impossible">Supreme <b data-k="impossible">0</b></span><span class="r-signed">Signed <b data-k="signed">0</b></span></div>
-  <div class="best" data-best></div>
-  <div class="pick" data-pick></div>
-  <div class="ev" data-ev></div>
-  <div class="sig" data-signed></div>
-  <div class="orphan" data-orphan></div>
-  <div class="drop" data-drop></div>
-  <div class="row"><select data-c="mode" title="How to pick the paid pack">
-    <option value="auto">Auto (default)</option>
-    <option value="points">Max points</option>
-    <option value="balanced">Balanced (~35% cap)</option>
-    <option value="hunt">Signed hunt</option>
-  </select></div>
-  <div class="huntbox" data-huntbox>
-    <div class="row" style="margin-top:6px"><select data-c="huntTarget" title="Which signed card to chase"></select></div>
-    <div class="row" style="margin-top:6px"><label title="Stop the hunt after this many paid orbs this session, then go back to Easy & Medium. 0 = no cap.">Budget <input type="number" min="0" step="100" data-c="huntBudget"></label></div>
-  </div>
-  <div class="sub" style="margin-top:6px;display:flex;flex-wrap:wrap;gap:4px 10px">
-    <label title="Default: only signed cards with ready&gt;0 are treated as droppable. Turn this on to also chase copies that still have left&gt;0 but ready 0 (inferred, not confirmed)."><input type="checkbox" data-c="stockLeft"> Count left&gt;0</label>
-    <label title="After a signed pull, click the site's Favorite button on that card. Off by default."><input type="checkbox" data-c="favSigned"> Favourite signed</label>
-    <label title="When a newer script is on GitHub, finish the current pack and refresh this tab so Tampermonkey can load it. Off: you'll need to refresh yourself."><input type="checkbox" data-c="autoReload"> Auto-reload on update</label>
-    <label title="Slightly slower, less regular requests so the account looks more like a person. Signed-card checks stay quicker around the daily drop, and long breaks are skipped when a signed card is ready in the current pack. Off restores the old timings."><input type="checkbox" data-c="humanPace"> Human pacing</label>
-    <label title="When a pullable signed card is ready and the pack costs more than your balance, stop opening paid packs and save orbs (free packs and daily orbs still run). Off: keep opening Easy & Medium instead."><input type="checkbox" data-c="saveForSigned"> Save orbs for signed</label>
-    <label title="Give up saving and go back to Easy & Medium after this many hours, or sooner if the card's ready hits 0. If the pack costs more than you could earn in this window, it is skipped immediately. Chase cards (below) ignore this skip and keep saving.">Max wait (h) <input type="number" min="1" max="48" step="1" data-c="saveMaxHours"></label>
-  </div>
-  <div class="row" style="margin-top:6px"><label title="Comma-separated signed card names. When a listed card has ready&gt;0 and is in a pack, it is picked first (best odds, then points if odds are close). Default: i n j u r y. Names match case-insensitively with spaces normalised. A chase card that is not in any pack is listed as an orphan and does not change the pick.">Chase cards <input type="text" data-c="chaseCards" placeholder="i n j u r y" style="width:14em"></label></div>
-  <div class="sell" data-sellbox>
-    <label title="Sells duplicate copies through the site's own card viewer. Never the last copy of a version. OFF by default."><input type="checkbox" data-c="sell"> <b>Sell duplicates</b></label>
-    <div class="row" style="margin-top:6px"><select data-c="sellPolicy" title="Which duplicates to sell">
-      <option value="ev">Only +EV (marginal)</option><option value="all">All extras (costs points)</option></select></div>
-    <div class="sub">
-      <label title="Keep Mythic and Supreme copies"><input type="checkbox" data-c="protectHigh"> Keep Mythic/Supreme</label>
-      <label title="Also sell duplicates still listed under Recent pulls from earlier sessions (oldest copy of each is kept)"><input type="checkbox" data-c="sellOlder"> Older recent pulls</label>
+  <div class="now"><small>Now</small><div class="st" data-st></div><div class="why" data-why></div><div class="upd" data-upd></div></div>
+  <div class="orbs"><b data-k="orbs">–</b><span>orbs</span><div class="nx"><span>next open</span><br><b data-k="next">–</b></div></div>
+  <div class="bar" title="Progress to the next pack you are paying for"><i data-tgtbar style="width:0"></i></div>
+  <div class="tgt"><span data-tgt></span><span data-tgteta></span></div>
+  <section><h4>Pack choice</h4>
+    <div class="pick" data-pick></div>
+    <div class="mix" data-mix title="What the chosen pack's value is made of"></div>
+    <div class="lg"><span><em style="background:#5ad19a"></em>new prints</span><span><em style="background:#b48cff"></em>new &amp; rare bonus</span><span><em style="background:#6b7280"></em>dupes</span></div>
+    <div class="ev" data-ev></div>
+  </section>
+  <section><h4>Collection</h4><div class="col" data-col></div></section>
+  <section><h4>Signed cards</h4><div class="sig" data-signed></div><div class="orphan" data-orphan></div><div class="drop" data-drop></div></section>
+  <section><h4>This session</h4>
+    <div class="grid">
+      <div class="c"><small>Packs</small><b data-k="packs">0</b></div>
+      <div class="c"><small>Points</small><b data-k="pts">+0</b></div>
+      <div class="c"><small>New cards</small><b data-k="newc">0</b></div>
     </div>
-    <div class="cnt" data-sellcnt></div>
-    <div class="note" data-sellnote></div>
-  </div>
-  <div class="row">
-    <label title="Orbs to keep unspent">Reserve <input type="number" min="0" step="50" data-c="reserve"></label>
-    <label title="Claim daily orbs and open Daily / free packs first"><input type="checkbox" data-c="freePacks"> Free</label>
-    <button class="go" data-act="toggle"></button>
-  </div>
-</div>`;
+    <div class="tiers"><span class="r-legendary">Leg <b data-k="legendary">0</b></span><span class="r-mythic">Myth <b data-k="mythic">0</b></span><span class="r-impossible">Supreme <b data-k="impossible">0</b></span><span class="r-signed">Signed <b data-k="signed">0</b></span></div>
+    <div class="best" data-best></div>
+  </section>
+  <details data-set><summary>Settings</summary>
+    <div class="row">
+      <label title="Orbs to keep unspent">Keep in reserve <input type="number" min="0" step="50" data-c="reserve"></label>
+      <label title="Claim daily orbs and open Daily / free packs first"><input type="checkbox" data-c="freePacks"> Claim free packs</label>
+    </div>
+    <div class="row"><label class="fl" title="Comma-separated signed card names, chased before everything else. Default: i n j u r y.">Chase cards (first priority)<input type="text" data-c="chaseCards" placeholder="i n j u r y"></label></div>
+    <div class="sub">
+      <label title="When a pullable signed card is ready and its pack costs more than your balance, stop paid opens and save orbs (free packs and daily orbs still run)."><input type="checkbox" data-c="saveForSigned"> Save orbs for signed</label>
+      <label title="Give up saving after this many hours, or sooner if ready hits 0. Chase cards keep saving.">Max wait (h) <input type="number" min="1" max="48" step="1" data-c="saveMaxHours"></label>
+      <label title="Slightly slower, less regular requests so the account looks more like a person."><input type="checkbox" data-c="humanPace"> Human pacing</label>
+      <label title="When a newer script is on GitHub, finish the current pack and refresh this tab so Tampermonkey can load it."><input type="checkbox" data-c="autoReload"> Auto-reload on update</label>
+    </div>
+    <details data-adv><summary>Advanced overrides</summary>
+      <div class="row"><label class="fl" title="Auto mixes points with new and rare cards and tunes itself from your collection. Only change this to force one side.">Pack value<select data-c="goal">
+        <option value="auto">Auto mix (recommended)</option><option value="points">Points only</option><option value="collector">New &amp; rare cards first</option></select></label></div>
+      <div class="row"><label class="fl" title="How signed cards are weighed against the pack value. Auto is recommended.">Signed policy<select data-c="mode">
+        <option value="auto">Auto (recommended)</option><option value="points">Ignore signed</option><option value="balanced">Balanced (~35% cap)</option><option value="hunt">Signed hunt</option></select></label></div>
+      <div class="huntbox" data-huntbox>
+        <div class="row"><select data-c="huntTarget" title="Which signed card to chase"></select></div>
+        <div class="row"><label title="Stop the hunt after this many paid orbs this session. 0 = no cap.">Budget <input type="number" min="0" step="100" data-c="huntBudget"></label></div>
+      </div>
+      <div class="sub">
+        <label title="Also treat signed copies with left&gt;0 but ready 0 as droppable (not confirmed; usually wastes orbs)."><input type="checkbox" data-c="stockLeft"> Count left&gt;0</label>
+        <label title="After a signed pull, click the site's Favorite button on that card."><input type="checkbox" data-c="favSigned"> Favourite signed</label>
+      </div>
+      <div class="sell" data-sellbox>
+        <div class="sub"><label title="Sells duplicate copies through the site's own card viewer. Never the last copy of a version, never signed. OFF by default."><input type="checkbox" data-c="sell"> <b>Sell duplicates</b></label></div>
+        <div class="row"><select data-c="sellPolicy" title="Which duplicates to sell"><option value="ev">Only +EV (marginal)</option><option value="all">All extras (costs points)</option></select></div>
+        <div class="sub">
+          <label title="Keep Mythic and Supreme copies"><input type="checkbox" data-c="protectHigh"> Keep Mythic/Supreme</label>
+          <label title="Also sell duplicates still listed under Recent pulls from earlier sessions"><input type="checkbox" data-c="sellOlder"> Older recent pulls</label>
+        </div>
+        <div class="cnt" data-sellcnt></div><div class="note" data-sellnote></div>
+      </div>
+    </details>
+  </details>
+</div>
+<div class="ft"><span class="risk">Automation is against gachagd's rules; your account could be banned.</span><button class="go" data-act="toggle"></button></div>`;
     document.body.appendChild(hud);
-    const res = hud.querySelector('[data-c="reserve"]'), fp = hud.querySelector('[data-c="freePacks"]');
+    try { const p = JSON.parse(localStorage.getItem(POS_LS) || 'null'); if (p && p.mini) { hud.classList.add('mini'); hud.querySelector('[data-act="min"]').textContent = '+'; } if (p && p.left != null) Object.assign(hud.style, { right: 'auto', bottom: 'auto', left: Math.min(p.left, innerWidth - 80) + 'px', top: Math.min(p.top, innerHeight - 40) + 'px' }); } catch (_) {}
+    const savePos = () => { try { localStorage.setItem(POS_LS, JSON.stringify({ mini: hud.classList.contains('mini'), left: hud.style.left ? hud.offsetLeft : null, top: hud.style.top ? hud.offsetTop : null })); } catch (_) {} };
+    const q = (k) => hud.querySelector(`[data-c="${k}"]`);
+    const res = q('reserve'), fp = q('freePacks');
     res.value = cfg.reserve; fp.checked = cfg.freePacks !== false; fillHuntTargets();
     res.addEventListener('change', () => { cfg.reserve = Math.max(0, Math.round(Number(res.value) || 0)); res.value = cfg.reserve; save(); wake?.(); });
     fp.addEventListener('change', () => { cfg.freePacks = fp.checked; save(); });
-    const md = hud.querySelector('[data-c="mode"]'), ht = hud.querySelector('[data-c="huntTarget"]'), hb = hud.querySelector('[data-c="huntBudget"]');
-    const sl = hud.querySelector('[data-c="stockLeft"]'), fs = hud.querySelector('[data-c="favSigned"]'), ar = hud.querySelector('[data-c="autoReload"]'), hp = hud.querySelector('[data-c="humanPace"]');
-    const sv = hud.querySelector('[data-c="saveForSigned"]'), shrs = hud.querySelector('[data-c="saveMaxHours"]'), chs = hud.querySelector('[data-c="chaseCards"]');
-    md.value = cfg.mode; hb.value = cfg.huntBudget; sl.checked = cfg.stockRule === 'left'; fs.checked = !!cfg.favSigned; ar.checked = cfg.autoReload !== false; hp.checked = cfg.humanPace !== false;
+    const md = q('mode'), gl = q('goal'), ht = q('huntTarget'), hb = q('huntBudget');
+    const sl = q('stockLeft'), fs = q('favSigned'), ar = q('autoReload'), hp = q('humanPace');
+    const sv = q('saveForSigned'), shrs = q('saveMaxHours'), chs = q('chaseCards');
+    md.value = cfg.mode; gl.value = cfg.goal || 'auto'; hb.value = cfg.huntBudget; sl.checked = cfg.stockRule === 'left'; fs.checked = !!cfg.favSigned; ar.checked = cfg.autoReload !== false; hp.checked = cfg.humanPace !== false;
     sv.checked = cfg.saveForSigned !== false; shrs.value = cfg.saveMaxHours; chs.value = (cfg.chaseCards || []).join(', ');
-    md.addEventListener('change', () => { cfg.mode = md.value; save(); log('mode →', cfg.mode); refreshPick(); paint(); wake?.(); });
+    md.addEventListener('change', () => { cfg.mode = md.value; save(); log('signed policy →', cfg.mode); refreshPick(); paint(); wake?.(); });
+    gl.addEventListener('change', () => { cfg.goal = gl.value; S.evDirty = true; S.ptsCurrent = null; save(); log('pack value →', cfg.goal); refreshPick(); paint(); wake?.(); });
     ht.addEventListener('change', () => { cfg.huntTarget = ht.value; save(); log('hunt target →', cfg.huntTarget || 'any'); refreshPick(); paint(); wake?.(); });
     hb.addEventListener('change', () => { cfg.huntBudget = Math.max(0, Math.round(Number(hb.value) || 0)); hb.value = cfg.huntBudget; save(); refreshPick(); paint(); wake?.(); });
     sl.addEventListener('change', () => { cfg.stockRule = sl.checked ? 'left' : 'ready'; save(); log('stock rule →', cfg.stockRule); refreshPick(); paint(); wake?.(); });
@@ -1678,7 +1829,7 @@
     sv.addEventListener('change', () => { cfg.saveForSigned = sv.checked; if (!cfg.saveForSigned) S.saveStartedAt = 0; save(); log('save orbs for signed →', cfg.saveForSigned ? 'ON' : 'OFF'); paint(); wake?.(); });
     shrs.addEventListener('change', () => { cfg.saveMaxHours = Math.min(48, Math.max(1, Math.round(Number(shrs.value) || 6))); shrs.value = cfg.saveMaxHours; save(); paint(); wake?.(); });
     chs.addEventListener('change', () => { cfg.chaseCards = parseChaseCards(chs.value); chs.value = cfg.chaseCards.join(', '); save(); log('chase cards →', cfg.chaseCards.join(', ') || '(none)'); refreshPick(); paint(); wake?.(); });
-    const sc = hud.querySelector('[data-c="sell"]'), sp = hud.querySelector('[data-c="sellPolicy"]'), sh = hud.querySelector('[data-c="protectHigh"]'), so = hud.querySelector('[data-c="sellOlder"]');
+    const sc = q('sell'), sp = q('sellPolicy'), sh = q('protectHigh'), so = q('sellOlder');
     sc.checked = !!cfg.sell; sp.value = cfg.sellPolicy === 'all' ? 'all' : 'ev'; sh.checked = cfg.protectHigh !== false; so.checked = !!cfg.sellOlder;
     sc.addEventListener('change', () => { cfg.sell = sc.checked; if (!cfg.sell) { S.queue = []; S.queued.clear(); S.olderQueued = false; } else { S.sellFails = 0; S.sellPausedUntil = 0; } save(); log('sell duplicates →', cfg.sell ? 'ON (' + cfg.sellPolicy + ')' : 'OFF'); paint(); wake?.(); });
     sp.addEventListener('change', () => { cfg.sellPolicy = sp.value; S.queue = []; S.queued.clear(); S.olderQueued = false; save(); log('sell policy →', cfg.sellPolicy); paint(); });
@@ -1690,96 +1841,130 @@
         cfg.running = !cfg.running;
         if (cfg.running) { S.signedOut = false; S.fails = 0; S.downUntil = 0; S.slowUntil = 0; }
         save(); log(cfg.running ? 'started' : 'paused'); paint(); wake?.();
-      } else if (a === 'min') { hud.classList.toggle('mini'); e.target.textContent = hud.classList.contains('mini') ? '+' : '–'; }
+      } else if (a === 'min') { hud.classList.toggle('mini'); e.target.textContent = hud.classList.contains('mini') ? '+' : '–'; savePos(); paint(); }
     });
     for (const ev of ['keydown', 'pointerdown', 'click']) hud.addEventListener(ev, (e) => e.stopPropagation()); // keep keys/clicks away from the site
     let drag = null;
     hud.querySelector('.hd').addEventListener('pointerdown', (e) => { if (e.target.closest('button')) return; drag = { x: e.clientX, y: e.clientY, l: hud.offsetLeft, t: hud.offsetTop }; e.preventDefault(); });
-    addEventListener('pointermove', (e) => { if (!drag) return; Object.assign(hud.style, { right: 'auto', bottom: 'auto', left: Math.max(4, drag.l + e.clientX - drag.x) + 'px', top: Math.max(4, drag.t + e.clientY - drag.y) + 'px' }); });
-    addEventListener('pointerup', () => { drag = null; });
+    addEventListener('pointermove', (e) => { if (!drag) return; Object.assign(hud.style, { right: 'auto', bottom: 'auto', left: Math.min(innerWidth - 60, Math.max(4, drag.l + e.clientX - drag.x)) + 'px', top: Math.min(innerHeight - 30, Math.max(4, drag.t + e.clientY - drag.y)) + 'px' }); });
+    addEventListener('pointerup', () => { if (drag) savePos(); drag = null; });
     return hud;
+  }
+  // plain-words reason for the current pick
+  function pickWhyText(pick) {
+    if (!pick) return '';
+    const d = S.decision;
+    if (d && d.action === 'save') return d.chase ? `Saving orbs: chase card ${d.card?.name} is ready in ${d.packName}.` : `Saving orbs for ${d.packName}: ${d.card?.name} has copies ready.`;
+    if (pick.chase) return `Chase card ${pick.chase.card?.name || ''} has copies ready, so it comes first.`;
+    if (!pick.pointsPick && pick.ev && pick.ev.eCount > 0) {
+      const names = pick.ev.cards.slice(0, 2).map((c) => `${c.name} (${c.ready} ready)`).join(', ');
+      const vr = S.ptsChoice?.row && S.ptsChoice.row.id !== pick.id ? ` Without it, ${S.ptsChoice.row.name} would be the value pick.` : '';
+      return `Signed first: ${names} can drop here, about one per ${Math.round(pick.ev.orbsPer).toLocaleString()} orbs.${vr}`;
+    }
+    const r = S.ptsChoice?.row;
+    if (!r) return pick.why || '';
+    const p = r.parts;
+    if (!p || !(p.score > 0)) return `Best value per orb (${r.src === 'odds' ? 'from pack odds' : 'estimated'}). No signed card is ready.`;
+    const rareShare = (p.bonus) / p.score, side = rareShare > 0.6 ? 'mostly for new & rare cards' : rareShare < 0.3 ? 'mostly for points' : 'a mix of points and new & rare cards';
+    return `No signed card is ready. ${r.name} gives the best value per orb, ${side}; about ${p.newCardsPerOpen.toFixed(1)} cards you don't own per open.`;
   }
   function paint() {
     const h = buildHud(); if (!h) return;
     if (!h.isConnected) document.body.appendChild(h); // React may re-render <body> children
     const set = (k, v) => { const n = h.querySelector(`[data-k="${k}"]`); if (n && n.textContent !== v) n.textContent = v; };
-    h.querySelector('[data-st]').textContent = S.status;
+    const html = (sel, v) => { const n = h.querySelector(sel); if (n && n.innerHTML !== v) n.innerHTML = v; return n; };
+    const text = (sel, v) => { const n = h.querySelector(sel); if (n && n.textContent !== v) n.textContent = v; return n; };
+    text('[data-st]', S.status || '');
     const badge = h.querySelector('[data-build]'); if (badge) { const tt = lastCheckTitle(); if (badge.getAttribute('title') !== tt) badge.setAttribute('title', tt); }
-    const un = h.querySelector('[data-upd]');
-    if (un) { const ut = updateNotice(); if (un.textContent !== ut) un.textContent = ut; }
+    text('[data-upd]', updateNotice());
     h.querySelector('[data-dot]').className = 'dot ' + (cfg.running ? S.tone : 'idle');
-    const bal = balance();
+    const now = Date.now(), bal = balance();
     set('orbs', bal == null ? '–' : bal.toLocaleString());
-    set('next', !cfg.running ? 'paused' : S.nextAt > Date.now() ? fmtDur(S.nextAt - Date.now()) : S.tone === 'work' ? 'now' : '–');
-    set('packs', stats.free ? `${stats.paid} + ${stats.free} free` : String(stats.paid));
+    set('next', !cfg.running ? 'paused' : S.nextAt > now ? fmtDur(S.nextAt - now) : S.tone === 'work' ? 'now' : '–');
+    set('packs', stats.free ? `${stats.paid}+${stats.free}` : String(stats.paid));
     set('pts', '+' + Math.round(stats.points).toLocaleString());
+    set('newc', String(stats.newCards || 0));
     for (const k of Object.keys(stats.tiers)) set(k, String(stats.tiers[k]));
-    const b = h.querySelector('[data-best]');
-    const html = stats.best.map((c) => c.signed
-      ? `<div class="r-signed">★ SIGNED ${esc(c.name)} ${c.number}/${c.of} · ${Math.round(c.pts).toLocaleString()} pts</div>`
-      : `<div class="r-${c.rarity}">★ ${esc(c.name)} · ${RLABEL[c.rarity] || c.rarity} · ${Math.round(c.pts).toLocaleString()} pts</div>`).join('');
-    if (b.innerHTML !== html) b.innerHTML = html;
     set('signed', String(stats.signed || 0));
+    html('[data-best]', stats.best.map((c) => c.signed
+      ? `<div class="r-signed">★ SIGNED ${esc(c.name)} ${c.number}/${c.of} · ${Math.round(c.pts).toLocaleString()} pts</div>`
+      : `<div class="r-${c.rarity}">★ ${esc(c.name)} · ${RLABEL[c.rarity] || c.rarity} · ${Math.round(c.pts).toLocaleString()} pts</div>`).join(''));
     const pick = S.pick || refreshPick();
-    const pkEl = h.querySelector('[data-pick]');
-    const ptxt = pick ? `<b>${esc(pick.name || pick.id)}</b>${pick.price ? ' · ' + pick.price + (pick.id === DEFAULT_PACK ? ' (max pts)' : '') : ''}<br>${esc(pick.why || '')}${cfg.mode === 'hunt' && cfg.huntBudget ? ` · spent ${Math.round(stats.huntSpent || 0)}/${cfg.huntBudget}` : ''}${stats.signed ? ` · signed ${stats.signed} this session` : ''}` : '';
-    if (pkEl && pkEl.innerHTML !== ptxt) pkEl.innerHTML = ptxt;
+    // target bar: saving target, else next paid pack + reserve
+    const d = S.decision, pk = pick ? packInfo(pick.id) : null;
+    const need = d && d.action === 'save' ? d.need : pk && pk.price ? pk.price + (Number(cfg.reserve) || 0) : 0;
+    const frac = need && bal != null ? Math.min(1, bal / need) : 0;
+    const tb = h.querySelector('[data-tgtbar]'); if (tb) { const w = Math.round(frac * 100) + '%'; if (tb.style.width !== w) tb.style.width = w; tb.style.background = d && d.action === 'save' ? '#c084fc' : ''; }
+    text('[data-tgt]', need ? `${d && d.action === 'save' ? 'Saving for' : 'Next'}: ${(d && d.action === 'save' ? d.packName : pk?.name) || ''} · ${need.toLocaleString()}` : '');
+    const eta = need && bal != null && bal < need ? orbEta(need) : 0;
+    text('[data-tgteta]', eta ? `~${fmtDur(eta)}` : need && bal != null && bal >= need ? 'ready' : '');
+    text('[data-why]', pickWhyText(pick));
+    const r = S.ptsChoice?.row;
+    const pp = r && r.parts;
+    html('[data-pick]', pick ? `<span class="pn">${esc(pick.name || pick.id)}</span>${pick.price ? ` · ${pick.price} orbs` : ''}${r && r.id === pick.id && r.perOrb != null ? ` · value ${r.perOrb.toFixed(2)}/orb · ${r.ptsPerOrb != null ? r.ptsPerOrb.toFixed(2) + ' pts/orb' : ''}` : ''}${cfg.mode === 'hunt' && cfg.huntBudget ? ` · spent ${Math.round(stats.huntSpent || 0)}/${cfg.huntBudget}` : ''}` : '');
+    const mixRow = (S.evRows || []).find((x) => x.id === pick?.id) || r;
+    const mp = mixRow && mixRow.parts;
+    html('[data-mix]', mp && mp.score > 0 ? `<i style="width:${(100 * mp.newPts / mp.score).toFixed(1)}%;background:#5ad19a" title="new prints: points from prints you don't own"></i><i style="width:${(100 * mp.bonus / mp.score).toFixed(1)}%;background:#b48cff" title="bonus for new and rare cards"></i><i style="width:${(100 * mp.dupePts / mp.score).toFixed(1)}%;background:#6b7280" title="duplicates (counted at ${Math.round(100 * (S.weights?.dupeW ?? DUPE_WEIGHT))}%)"></i>` : '');
     const evEl = h.querySelector('[data-ev]');
     if (evEl) {
-      const rows = (S.evRows || []).filter((r) => r.perOrb != null).sort((a, b) => b.perOrb - a.perOrb).slice(0, 4);
+      const rows = (S.evRows || []).filter((x) => x.perOrb != null).sort((a, b) => b.perOrb - a.perOrb).slice(0, 5);
+      const top = rows.length ? rows[0].perOrb : 1;
       const parts = [];
-      if (rows.length) parts.push(`<div>Marginal pts/orb: ${rows.map((r) => { const cur = r.id === S.ptsCurrent; return `${cur ? '<b>' : ''}${esc(r.name.replace(/ Pack$/, ''))} ${r.perOrb.toFixed(3)}${r.est ? '~' : ''}${cur ? '</b>' : ''}`; }).join(' · ')}</div>`);
-      if (!S.colKnown) parts.push('<div>Collection not read yet — values assume no copies owned (~)</div>');
+      if (mp && mp.score > 0) parts.push(`<div>${blendWhy(mixRow)}</div>`);
+      if (rows.length) parts.push(`<table><tr><td>Pack</td><td class="n" title="real leaderboard points per orb (1/√n per copy group)">pts/orb</td><td class="n" title="cards you have no copy of, per pack opened">new/open</td><td class="n" style="width:60px" title="the blended score the pick uses">Value/orb</td></tr>${rows.map((x) => `<tr class="${x.id === S.ptsCurrent ? 'cur' : ''}"><td>${esc(x.name.replace(/ Pack$/, ''))}${x.est ? '~' : ''}</td><td class="n">${x.ptsPerOrb != null ? x.ptsPerOrb.toFixed(2) : '–'}</td><td class="n">${x.parts ? x.parts.newCardsPerOpen.toFixed(1) : '–'}</td><td><div class="mb" title="${x.perOrb.toFixed(3)}" style="width:${Math.max(4, Math.round(54 * x.perOrb / top))}px;margin-left:auto"></div></td></tr>`).join('')}</table>`);
+      if (S.weights) parts.push(`<div>Auto mix: dupes count ${Math.round(100 * S.weights.dupeW)}% · rare lean ×${S.weights.lean.toFixed(2)} (commons–rares ${Math.round(100 * S.weights.lowDone)}% collected)${S.weights.goal !== 'auto' ? ` · <span class="warn">override: ${esc(S.weights.goal)}</span>` : ''}</div>`);
+      if (!S.colKnown) parts.push('<div class="warn">Collection not read yet — values assume no copies owned (~)</div>');
       if (S.crawlNote) parts.push(`<div>${esc(S.crawlNote)}</div>`);
       if (S.floorNote) parts.push(`<div class="warn">${esc(S.floorNote)}</div>`);
       const ehtml = parts.join('');
       if (evEl.innerHTML !== ehtml) evEl.innerHTML = ehtml;
     }
-    const now = Date.now(), sig = h.querySelector('[data-signed]');
+    // collection: site progress (per difficulty owned/total), else our own estimate
+    const sets = S.progress && S.progress.sets;
+    let chtml = '';
+    if (sets) chtml = DIFF_ORDER.filter((k) => sets[k] && sets[k].total).map((k) => { const s = sets[k], f = s.owned / s.total; return `<div title="${s.owned.toLocaleString()} of ${s.total.toLocaleString()} ${k} cards">${k}<span>${(100 * f).toFixed(f > 0.995 && f < 1 ? 1 : 0)}%</span><div class="bar"><i style="width:${(100 * f).toFixed(1)}%;background:${DIFF_COLOR[k] || '#888'}"></i></div></div>`; }).join('');
+    else if (S.completion && S.completion.inPacks != null) chtml = `<div>Cards in packs<span>${(100 * S.completion.inPacks).toFixed(0)}%</span><div class="bar"><i style="width:${(100 * S.completion.inPacks).toFixed(1)}%"></i></div></div>`;
+    else chtml = '<div>Reading your collection…</div>';
+    html('[data-col]', chtml);
+    // signed: ready list first, then live-but-not-ready
+    const sig = h.querySelector('[data-signed]');
     if (sig) {
-      const live = (S.signedList || []).filter((e) => entryLive(e, now));
-      const lines = live.length ? live.map((e) => {
-        const stock = entryInStock(e, cfg.stockRule, now);
-        const packs = (S.packs || []).filter((p) => !p.retired && S.cardChance[p.id]?.[e.card.key] > 0).map((p) => p.name.replace(/ Pack$/, ''));
+      const live = (S.signedList || []).filter((e) => entryLive(e, now)).sort((a, b) => (b.ready || 0) - (a.ready || 0));
+      const lines = live.slice(0, 12).map((e) => {
+        const packs = (S.packs || []).filter((p) => !p.retired && S.cardChance[p.id]?.[e.card.key] > 0).map((p) => p.name.replace(/ Pack$/, '').replace('Easy & Medium', 'E&M').replace('Hard & Insane', 'H&I'));
         const star = nameMatchesChase(e.card?.name, cfg.chaseCards) ? '★ ' : '';
-        return `${stock ? '●' : '○'} ${star}${esc(e.card.name)} · ${e.left}/${e.of} left · ready ${e.ready || 0}${packs.length ? ' · ' + packs.join(', ') : ''}`;
-      }) : ['No live signed cards with copies left.'];
-      const notes = (S.readyNotes || []).slice(0, 4).map((b) => `<div class="go-live">ready up: ${esc(b.name)} ${b.from}→${b.to}</div>`);
-      const shtml = notes.concat(lines.map((t) => `<div>${t}</div>`)).join('');
+        const rr = releaseRate(e, now);
+        return `<div title="${esc(`${e.left}/${e.of} left${packs.length ? ' · in ' + packs.join(', ') : ' · not in any pack yet'}${rr ? ` · ~${rr >= 1 ? rr.toFixed(0) : rr.toFixed(1)} copies/h leaving the pool` : ''}`)}"><span>${star}${esc(e.card.name)}</span><span style="color:#8b90a0">${packs.length ? esc(packs.slice(0, 2).join(', ')) : '—'}</span><span class="rd ${e.ready ? '' : 'z'}">${e.ready ? e.ready + ' ready' : '0 ready'}</span></div>`;
+      });
+      if (live.length > 12) lines.push(`<div class="empty">+${live.length - 12} more live</div>`);
+      const notes = (S.readyNotes || []).slice(0, 3).map((b) => `<div class="go-live">ready up: ${esc(b.name)} ${b.from}→${b.to}</div>`);
+      const shtml = notes.concat(lines.length ? lines : ['<div class="empty">No live signed cards with copies left.</div>']).join('');
       if (sig.innerHTML !== shtml) sig.innerHTML = shtml;
     }
-    const oEl = h.querySelector('[data-orphan]');
-    if (oEl) {
-      const lines = orphanReadyText(S.signedList, S.packs, S.cardChance, now);
-      const skip = S.saveSkipNote ? [S.saveSkipNote] : [];
-      const otxt = skip.concat(lines).map((t) => `<div>${esc(t)}</div>`).join('');
-      if (oEl.innerHTML !== otxt) oEl.innerHTML = otxt;
+    const lines = orphanReadyText(S.signedList, S.packs, S.cardChance, now);
+    html('[data-orphan]', (S.saveSkipNote ? [S.saveSkipNote] : []).concat(lines).map((t) => `<div>${esc(t)}</div>`).join(''));
+    const dropAt = nextSignedDrop(now);
+    let dtxt = '';
+    if (dropAt) {
+      const at = (S.signedList || []).filter((e) => e.from && Date.parse(e.from) === dropAt);
+      dtxt = `Next unlock in ${fmtDur(dropAt - now)}${at[0]?.card?.name ? ' · ' + at[0].card.name + (at.length > 1 ? ' +' + (at.length - 1) : '') : ''}`;
     }
-    const dropAt = nextSignedDrop(now), dEl = h.querySelector('[data-drop]');
-    if (dEl) {
-      let dtxt = '';
-      if (dropAt) {
-        const sample = (S.signedList || []).find((e) => e.from && Date.parse(e.from) === dropAt);
-        const n = (S.signedList || []).filter((e) => e.from && Date.parse(e.from) === dropAt).length;
-        dtxt = `Next drop in ${fmtDur(dropAt - now)}${sample?.card?.name ? ' · ' + sample.card.name + (n > 1 ? ' +' + (n - 1) : '') : ''}`;
-      }
-      if (dEl.textContent !== dtxt) dEl.textContent = dtxt;
-    }
+    text('[data-drop]', dtxt);
     const hb = h.querySelector('[data-huntbox]'); if (hb) hb.classList.toggle('off', cfg.mode !== 'hunt');
     fillHuntTargets();
     const sbox = h.querySelector('[data-sellbox]'); sbox.classList.toggle('off', !cfg.sell);
     const net = -stats.soldPts + EM_PTS_PER_ORB * stats.soldOrbs;
-    const cnt = h.querySelector('[data-sellcnt]');
-    const ct = cfg.sell || stats.sold ? `Sold ${stats.sold} · +${Math.round(stats.soldOrbs).toLocaleString()} orbs · Δpts ${net >= 0 ? '+' : '−'}${Math.abs(net).toFixed(1)}${S.queue.length ? ` · queue ${S.queue.length}` : ''}` : '';
-    if (cnt.textContent !== ct) cnt.textContent = ct;
+    text('[data-sellcnt]', cfg.sell || stats.sold ? `Sold ${stats.sold} · +${Math.round(stats.soldOrbs).toLocaleString()} orbs · Δpts ${net >= 0 ? '+' : '−'}${Math.abs(net).toFixed(1)}${S.queue.length ? ` · queue ${S.queue.length}` : ''}` : '');
     const nt = h.querySelector('[data-sellnote]'), warnAll = cfg.sellPolicy === 'all';
-    const ntxt = warnAll ? `⚠ The k-th extra copy still adds 1/√k of its points (10 copies ≈ 5×, not 10×). Selling every extra is a net loss in sims (about 15–57k pts/week). Mythic/Supreme, signed, vintage, favourites never sold; one copy always kept.` : 'Sells a duplicate only when its orbs beat the points that copy still adds (score / √n). Easy & Medium: 3rd+ rares, 4th+ epics, 6th+ commons. Leave off if your binder is already full — extra packs then earn ~0.58/orb, and this rule can oversell.';
+    const ntxt = warnAll ? `⚠ The k-th extra copy still adds 1/√k of its points. Selling every extra is a net loss in sims. Mythic/Supreme, signed, vintage, favourites never sold; one copy always kept.` : 'Sells a duplicate only when its orbs beat the points that copy still adds (score / √n).';
     if (nt.textContent !== ntxt) { nt.textContent = ntxt; nt.classList.toggle('warn', warnAll); }
+    text('[data-mini]', `${bal == null ? '–' : bal.toLocaleString()} orbs · ${pick ? (pick.name || pick.id).replace(' Pack', '') : '–'}`);
     const go = h.querySelector('[data-act="toggle"]');
     go.textContent = cfg.running ? 'Pause' : 'Start';
     go.classList.toggle('paused', !cfg.running);
     tryReloadNow();
   }
+
 
   function boot() {
     S.booted = true;
@@ -1796,7 +1981,7 @@
     setTimeout(loop, rnd(2500, 4000));
   }
   if (typeof window !== 'undefined' && window.__GDAO_TEST__) {
-    window.__gdao = { SCRIPT_VERSION, VIA_LOADER, cfg, S, stats, verCmp, parseMetaVersion, checkForUpdate, tryReloadNow, isIdle, loadUpd, saveUpd, maybeClearUpdateGuard, updateNotice, UPDATE_URL, UPD_LS, RELOAD_MAX, RELOAD_RETRY_MS, UPDATE_EVERY_MS, SIGNED_POLL_MS, CHANCE_MAX_AGE, inDailyDropWindow, nextSignedDelay, signedPollMinGap, chanceMaxAge, rollChanceEvery, logNormalBetween, openPaceDelay, isSignedPickUrgent, upcomingFromPolls, scheduleFromPolls, maybeRefreshSigned, utcMidnight, nextUtcMidnight, fmtCheckTime, lastCheckTitle, applyRemoteVersion, saveForDecision, orphanReadyText, orphanReadyEntries, maxOrbsInWindow, readyCardOfPick, SAVE_DEFAULT_MS, parseChaseCards, normName, nameMatchesChase, findActiveChase, pickBestPackForTarget, CHASE_ODDS_BAND, pickPaidPackFrom, versionTable, packPointsEV, buildOwnership, ownAdd, marginalGain, printTotalSorted, pointsTable, choosePointsPack, historyEV, fmtEvTable, currentPoints, onCollection, onPulledForEV, encodeTabs, decodeTabs, contentsStale, crawlContents, maybeSyncCollection, SWITCH_MARGIN, EV_FLOOR, copyScore, printKey };
+    window.__gdao = { SCRIPT_VERSION, VIA_LOADER, cfg, S, stats, verCmp, parseMetaVersion, checkForUpdate, tryReloadNow, isIdle, loadUpd, saveUpd, maybeClearUpdateGuard, updateNotice, UPDATE_URL, UPD_LS, RELOAD_MAX, RELOAD_RETRY_MS, UPDATE_EVERY_MS, SIGNED_POLL_MS, CHANCE_MAX_AGE, inDailyDropWindow, nextSignedDelay, signedPollMinGap, trackReleases, releaseRate, releaseActive, chanceMaxAge, rollChanceEvery, logNormalBetween, openPaceDelay, isSignedPickUrgent, upcomingFromPolls, scheduleFromPolls, maybeRefreshSigned, utcMidnight, nextUtcMidnight, fmtCheckTime, lastCheckTitle, applyRemoteVersion, saveForDecision, orphanReadyText, orphanReadyEntries, maxOrbsInWindow, readyCardOfPick, SAVE_DEFAULT_MS, parseChaseCards, normName, nameMatchesChase, findActiveChase, pickBestPackForTarget, CHASE_ODDS_BAND, pickPaidPackFrom, versionTable, packPointsEV, buildOwnership, ownAdd, marginalGain, printTotalSorted, pointsTable, choosePointsPack, historyEV, fmtEvTable, blendWeights, completionStats, blendWhy, bonusOf, onProgress, pickWhyText, DUPE_WEIGHT, NEW_CARD_BONUS, currentPoints, onCollection, onPulledForEV, encodeTabs, decodeTabs, contentsStale, crawlContents, maybeSyncCollection, SWITCH_MARGIN, EV_FLOOR, copyScore, printKey };
   }
   document.addEventListener('gd-loader-updated', (e) => { if (S.booted) onLoaderUpdated(e); else S.pendingLoaderUpdate = e; });
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', boot); else boot();
