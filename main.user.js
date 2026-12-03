@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         GD Gacha - Auto Opener (Points + Signed)
 // @namespace    http://tampermonkey.net/
-// @version      9.0
-// @description  v9: chases i n j u r y first, then ready signed cards, then the pack with the best value per orb for YOUR collection — one automatic mix of real points (1/√n per copy group) and new & rare cards you don't own, with duplicates near zero; weights tune themselves as your collection fills. New panel. Optional duplicate selling stays OFF.
+// @version      9.1
+// @description  v9.1: opens the pack with the highest real leaderboard points per orb for YOUR collection (score.ts 1/√n per copy group, including ready signed cards at their marginal value). No signed-card or i n j u r y priority unless you turn it on under Advanced. New/rare-card mix is also an advanced override, off by default. New panel. Optional duplicate selling stays OFF.
 // @match        https://gachagd.com/*
 // @grant        none
 // @run-at       document-start
@@ -50,7 +50,7 @@
    load (or one quiet fetch if the page didn't load it), and every pull updates the counts, so the table is recomputed after each pack. The points pack only
    changes when another pack beats the current one by more than SWITCH_MARGIN (5%). If every pack is below EV_FLOOR pts/orb, paid opens pause with a HUD alert
    (free/daily packs keep going; ignored while the wallet is full, so regen is never wasted). Missing pack odds → estimate from your own pull history
-   (localStorage), then the old static first-copy table; estimates are marked ~ in the HUD and console. Signed priority is unchanged: chase list > other ready
+   (localStorage), then the old static first-copy table; estimates are marked ~ in the HUD and console. Default is points only: ready signed cards are folded into points/orb at their marginal value (no chase priority unless you turn it on). Chase list > other ready
    signed cards > points; marginal points replace the static pts/orb everywhere (chase 10% band, Auto λ score, Balanced floor, fallbacks). */
 
 
@@ -73,6 +73,8 @@
   const CONTENTS_MAX_AGE = 24 * 3600e3;    // re-read a pack's card list (odds) after this long
   const CONTENTS_RECHECK_AGE = 6 * 3600e3; // …or sooner, once this old, if the pack's card count changed (nightly signed drops)
   const COLLECTION_RESYNC_MS = 6 * 3600e3; // quiet re-read of your collection (pulls are also counted live)
+  const PAID_COL_MAX_AGE = 30 * 60e3;        // before a paid open, re-read the collection if older than this
+  const PAID_SIGNED_MAX_AGE = 3 * 60e3;     // and the signed list, so ready signed points are current
   // === END v8.9 tunables ===
   const DEFAULT_PACK = 'easy-medium';
   const KNOWN = { 'easy-medium': { name: 'Easy & Medium', price: 50 } };
@@ -85,10 +87,13 @@
   const EM_PTS_PER_ORB = 0.8551843;                       // first-copy Easy & Medium EV (still 0.855 after the Nov 29 update). A filled binder earns closer to 0.58/orb.
   // 'ev' (default): sell a duplicate only if sellPrice * 0.855 > copyScore.  'all': every extra copy beyond one per version.
   // sell:false = OFF.  Simulation (sell_policy_sim.py): keeping everything is best for Easy & Medium; 'ev' never loses and 'all' loses points.
-  const cfg = { running: true, freePacks: true, reserve: 0, pack: DEFAULT_PACK, mode: 'auto', goal: 'auto', stockRule: 'ready', huntTarget: '', huntBudget: 0, favSigned: false, autoReload: true, humanPace: true, saveForSigned: true, saveMaxHours: 6, chaseCards: ['i n j u r y'], sell: false, sellPolicy: 'ev', protectHigh: true, sellOlder: false };
+  const cfg = { running: true, freePacks: true, reserve: 0, pack: DEFAULT_PACK, mode: 'points', goal: 'points', stockRule: 'ready', huntTarget: '', huntBudget: 0, favSigned: false, autoReload: true, humanPace: true, saveForSigned: true, saveMaxHours: 6, chaseCards: ['i n j u r y'], sell: false, sellPolicy: 'ev', protectHigh: true, sellOlder: false };
   try { Object.assign(cfg, JSON.parse(localStorage.getItem(LS_KEY) || '{}')); } catch (_) {}
   if (cfg.mode === 'balanced' && cfg.migratedAuto86 !== true) { cfg.mode = 'auto'; cfg.migratedAuto86 = true; }
-  if (!['auto', 'points', 'balanced', 'hunt'].includes(cfg.mode)) cfg.mode = 'auto';
+  // v9.1: points over everything. One-time switch off signed priority and the new/rare mix; both stay available under Advanced.
+  if (cfg.migratedPoints91 !== true) { cfg.mode = 'points'; cfg.goal = 'points'; cfg.migratedPoints91 = true; }
+  if (!['auto', 'points', 'balanced', 'hunt'].includes(cfg.mode)) cfg.mode = 'points';
+  if (!['auto', 'points', 'collector'].includes(cfg.goal || '')) cfg.goal = 'points';
   cfg.saveForSigned = cfg.saveForSigned !== false;
   cfg.saveMaxHours = Math.min(48, Math.max(1, Number(cfg.saveMaxHours) || 6));
   cfg.chaseCards = parseChaseCards(cfg.chaseCards);
@@ -109,7 +114,7 @@
       if (typeof window !== 'undefined' && window.__gdOpenerVersion) return String(window.__gdOpenerVersion);
       if (typeof GM_info !== 'undefined' && GM_info.script && GM_info.script.version) return String(GM_info.script.version);
     } catch (e) {}
-    return '9.0';
+    return '9.1';
   })();
   function fmtCheckTime(ts) {
     try { return new Date(ts).toLocaleTimeString('en-US', { timeZone: 'America/New_York', hour: 'numeric', minute: '2-digit' }); } catch (e) { return ''; }
@@ -535,24 +540,29 @@
     band.sort((a, b) => (b.pts - a.pts) || ((a.pack.price || 0) - (b.pack.price || 0)) || (b.odds - a.odds));
     return band[0];
   }
-  function pickPaidPackFrom({ mode, stockRule, huntTarget, huntBudget, huntSpent, signed, packs, chances, now, chaseCards, points }) {
+  function pickPaidPackFrom({ mode, stockRule, huntTarget, huntBudget, huntSpent, signed, packs, chances, now, chaseCards, points, own }) {
     PTS_LIVE = points && points.perOrb ? points.perOrb : null;
     const em = (packs || []).find((p) => p.id === DEFAULT_PACK) || { id: DEFAULT_PACK, name: 'Easy & Medium', price: 50, size: 5 };
     const pc = points && points.choice ? points.choice : null;
     const pp = pc ? (packs || []).find((p) => p.id === pc.id) : null;
     const emPts = pp ? (pc.row.ptsPerOrb ?? pc.row.perOrb) : (ptsOf(em) || EM_PTS_PER_ORB); // real points of the value pick: what a signed detour gives up
-    const stock = (signed || []).filter((e) => entryInStock(e, stockRule, now));
+    const { unowned, owned } = splitReadySigned(signed, own, stockRule, now);
+    const stock = unowned; // owned ready signed cards are not given priority; their marginal value is already folded into `points`
     // points fallback: the live marginal-EV pack (v8.9), or Easy & Medium when no live table is available
     const fb = (oldWhy) => {
-      if (!pp) return { id: DEFAULT_PACK, name: em.name, price: em.price, why: oldWhy, ev: packSignedEV(em, stock, chances, ''), stock, pointsPick: true };
+      const skip = owned.length ? owned : undefined;
+      if (!pp) return { id: DEFAULT_PACK, name: em.name, price: em.price, why: oldWhy, ev: packSignedEV(em, stock, chances, ''), stock, pointsPick: true, signedSkip: skip };
       const pre = oldWhy.replace(/ → Easy & Medium · 50 \(max pts\)$/, '').replace(/: Easy & Medium · 50 \(max pts\)$/, '');
       const r = pc.row;
-      return { id: pp.id, name: pp.name, price: pp.price, why: `${pre} → ${pp.name} · ${pp.price} (best value ${r.perOrb.toFixed(3)}/orb, ${(r.ptsPerOrb ?? r.perOrb).toFixed(3)} real pts/orb${r.est ? ', estimated' : ''}; ${pc.reason})`, ev: packSignedEV(pp, stock, chances, ''), stock, pointsPick: true, floorStop: !!pc.floorStop, belowFloor: !!pc.belowFloor };
+      return { id: pp.id, name: pp.name, price: pp.price, why: `${pre} → ${pp.name} · ${pp.price} (best value ${r.perOrb.toFixed(3)}/orb, ${(r.ptsPerOrb ?? r.perOrb).toFixed(3)} real pts/orb${r.est ? ', estimated' : ''}; ${pc.reason})`, ev: packSignedEV(pp, stock, chances, ''), stock, pointsPick: true, floorStop: !!pc.floorStop, belowFloor: !!pc.belowFloor, signedSkip: skip };
     };
     const shop = (packs || []).filter((p) => !p.retired && p.price > 0 && (!p.until || Date.parse(p.until) > now) && (!p.from || Date.parse(p.from) <= now));
+    if (mode === 'points') return fb('Max points: Easy & Medium · 50 (max pts)');
     const activeChase = findActiveChase(signed, packs, chances, now, stockRule, parseChaseCards(chaseCards));
     if (activeChase) {
-      const best = pickBestPackForTarget(shop, stock, chances, activeChase.entry.card.key);
+      // chase list (i n j u r y) is always first, even if a copy of that run is already owned
+      const chaseStock = (signed || []).filter((e) => entryInStock(e, stockRule, now));
+      const best = pickBestPackForTarget(shop, chaseStock, chances, activeChase.entry.card.key);
       if (best) {
         const p = best.pack, ev = best.ev;
         const nm = activeChase.entry.card.name;
@@ -570,12 +580,13 @@
     if (chase) {
       cands = shop.filter((p) => packSignedEV(p, stock, chances, target).eCount > 0);
       if (!cands.length) {
+        const skip = owned.length ? `skipped ${owned.map((e) => `${e.card.name} (owned ×${e.owned})`).join(', ')} — a second copy only wins if it beats the value pack` : '';
         const why = mode === 'auto'
-          ? (stock.length ? 'Auto: no pullable signed card in a pack → Easy & Medium · 50 (max pts)' : 'Auto: no signed cards ready → Easy & Medium · 50 (max pts)')
+          ? (stock.length ? 'Auto: no pullable signed card in a pack → Easy & Medium · 50 (max pts)' : (skip ? `Auto: ${skip} → Easy & Medium · 50 (max pts)` : 'Auto: no signed cards ready → Easy & Medium · 50 (max pts)'))
           : (stock.length
             ? (target ? 'Target is not in a paid pack, or chances have not loaded yet → Easy & Medium · 50 (max pts)' : 'No in-stock signed card has a known pack chance yet → Easy & Medium · 50 (max pts)')
-            : 'No signed cards in stock → Easy & Medium · 50 (max pts)');
-        return fb(why);
+            : (skip ? `No new signed cards in stock (${skip}) → Easy & Medium · 50 (max pts)` : 'No signed cards in stock → Easy & Medium · 50 (max pts)'));
+        const r0 = fb(why); r0.signedSkip = owned; return r0;
       }
     }
     let best = null;
@@ -602,7 +613,9 @@
         : (p.id === DEFAULT_PACK
           ? 'Balanced: Easy & Medium · 50 (max pts)'
           : `Balanced: ${p.name} · ${p.price} — ${who || 'in-stock signed EV'}, still within 35% of E&M points`);
-    return { id: p.id, name: p.name, price: p.price, why, ev, stock, score: best.score };
+    const out = { id: p.id, name: p.name, price: p.price, why, ev, stock, score: best.score };
+    if (owned.length) out.signedSkip = owned;
+    return out;
   }
   function currentPoints() {
     const now = Date.now();
@@ -610,15 +623,19 @@
     if (S.evDirty || !S.evRows || now - (S.evAt || 0) > 60e3) {
       if (!S.own) S.own = buildOwnership([]);
       if (!S.vt) S.vt = versionTable(S.modOdds, S.shownOdds);
-      S.weights = blendWeights(S.own, S.contents, cfg.goal || 'auto');
-      S.evRows = pointsTable({ packs: S.packs, contents: S.contents, own: S.own, vt: S.vt, history: S.pullHist, now, weights: S.weights });
+      S.weights = blendWeights(S.own, S.contents, cfg.goal || 'points');
+      S.evBase = pointsTable({ packs: S.packs, contents: S.contents, own: S.own, vt: S.vt, history: S.pullHist, now, weights: S.weights });
       S.completion = completionStats(S.contents, S.own, S.catalogTotal);
-      if (!S.colKnown) for (const r of S.evRows) { r.est = true; r.note = (r.note ? r.note + '; ' : '') + 'collection not loaded yet: assuming no copies owned'; }
+      if (!S.colKnown) for (const r of S.evBase) { r.est = true; r.note = (r.note ? r.note + '; ' : '') + 'collection not loaded yet: assuming no copies owned'; }
       S.evDirty = false; S.evAt = now;
     }
+    const adj = applyReadySignedValue(S.evBase, { packs: S.packs, signed: S.signedList, chances: S.cardChance, own: S.own, stockRule: cfg.stockRule, now });
+    S.evRows = adj.rows; S.signedSkip = adj.skipped;
     const bal = balance();
     const atCap = !!(S.wallet && S.wallet.cap != null && bal != null && bal >= S.wallet.cap);
-    const ch = choosePointsPack(S.evRows, S.ptsCurrent, { atCap });
+    const ch = (cfg.goal === 'points' || !cfg.goal)
+      ? chooseBestPointsPack(S.evRows, { atCap })
+      : choosePointsPack(S.evRows, S.ptsCurrent, { atCap });
     if (!ch) return null;
     if (ch.id !== S.ptsCurrent) {
       log(`value pack → ${ch.row.name} (${ch.reason}) | ${blendWhy(ch.row)} | value/orb: ${fmtEvTable(S.evRows)} | weights: dupes ×${S.weights.dupeW}, rare lean ${S.weights.lean.toFixed(2)} (low-rarity ${Math.round(100 * S.weights.lowDone)}% done)`);
@@ -631,7 +648,7 @@
     return { choice: ch, perOrb, rows: S.evRows };
   }
   function currentMarket() {
-    return { mode: cfg.mode, stockRule: cfg.stockRule, huntTarget: cfg.huntTarget, huntBudget: Number(cfg.huntBudget) || 0, huntSpent: stats.huntSpent || 0, signed: S.signedList, packs: S.packs || [], chances: S.cardChance, now: Date.now(), chaseCards: cfg.chaseCards, points: (() => { try { return currentPoints(); } catch (e) { warn('points EV error', e); return null; } })() };
+    return { mode: cfg.mode, stockRule: cfg.stockRule, huntTarget: cfg.huntTarget, huntBudget: Number(cfg.huntBudget) || 0, huntSpent: stats.huntSpent || 0, signed: S.signedList, packs: S.packs || [], chances: S.cardChance, now: Date.now(), chaseCards: cfg.chaseCards, own: S.own, colKnown: S.colKnown, points: (() => { try { return currentPoints(); } catch (e) { warn('points EV error', e); return null; } })() };
   }
   function refreshPick() {
     const pick = pickPaidPackFrom(currentMarket());
@@ -664,6 +681,7 @@
     const bumps = S.signedList.length ? readyIncreases(S.signedList, list) : [];
     S.signedList = list;
     S.signedAt = Date.now();
+    S.evDirty = true;
     try { trackReleases(list, S.signedAt); } catch (e) { warn('release tracking', e); }
     if (bumps.length) {
       S.readyNotes = [...bumps, ...(S.readyNotes || [])].slice(0, 8);
@@ -687,6 +705,7 @@
     if (!e) return;
     if (e.left > 0) e.left--;
     if (e.ready > 0) e.ready--;
+    S.evDirty = true;
     refreshPick();
   }
   async function apiGet(path) {
@@ -815,17 +834,84 @@
     return g;
   }
   function ownAdd(own, c) {
-    if (!c || !c.key || !c.rarity) return;
+    if (!c || !c.key) return;
+    if (c.signature && c.signature.of != null && c.signature.number !== 0) {
+      if (!own.signed) own.signed = new Map();
+      const sk = `${c.key}:${c.signature.of}`;
+      own.signed.set(sk, (own.signed.get(sk) || 0) + 1);
+    }
+    if (!c.rarity) return;
     const v = copyScore(c); if (!(v > 0)) return;
     const k = printKey(c);
     const a = own.groups.get(k) || []; let i = 0; while (i < a.length && a[i] >= v) i++; a.splice(i, 0, v);
     own.groups.set(k, a); own.cards.add(String(c.key)); own.n++;
   }
   function buildOwnership(cards) {
-    const own = { groups: new Map(), cards: new Set(), n: 0 };
+    const own = { groups: new Map(), cards: new Set(), n: 0, signed: new Map() };
     for (const c of cards || []) ownAdd(own, c);
     return own;
   }
+  // copies you already own of a signed run (same card key + run size `of`). Unsigned copies of the same card do not count.
+  function signedOwnedCount(own, key, of) {
+    if (!own || !own.signed || key == null || of == null || of === '') return 0;
+    return own.signed.get(`${key}:${of}`) || 0;
+  }
+  // the print a pull of this signed entry would join, and its exact marginal points (1/√(n+1) when values are equal)
+  function signedPullCard(e) {
+    if (!e || !e.card) return null;
+    return { key: e.card.key, rarity: e.card.rarity, modifiers: [], signature: { number: 1, of: e.of } };
+  }
+  function signedMarginalForEntry(e, own) {
+    const c = signedPullCard(e); if (!c || !c.rarity) return 0;
+    return marginalGain(own && own.groups.get(printKey(c)), copyScore(c));
+  }
+  // the unsigned print of the same card already counted in packPointsEV; used so we add only the extra signed points
+  function unsignedMarginalForEntry(e, own) {
+    if (!e || !e.card || !e.card.rarity) return 0;
+    const c = { key: e.card.key, rarity: e.card.rarity, modifiers: [] };
+    return marginalGain(own && own.groups.get(printKey(c)), copyScore(c));
+  }
+  // ready signed cards split by whether this collection already has a copy of that run
+  function splitReadySigned(signed, own, stockRule, now) {
+    const stock = (signed || []).filter((e) => entryInStock(e, stockRule, now));
+    const unowned = [], owned = [];
+    for (const e of stock) {
+      const n = signedOwnedCount(own, e.card && e.card.key, e.of);
+      if (n > 0) owned.push({ ...e, owned: n }); else unowned.push(e);
+    }
+    return { unowned, owned };
+  }
+  // extra real pts/orb if a ready signed copy drops instead of the unsigned print already in the pack EV (1st copy = full signed score, 2nd ≈ 71%, …)
+  function readySignedPerOrb(pack, readyEntries, chances, own) {
+    if (!pack || !(pack.price > 0) || pack.retired) return 0;
+    let ev = 0;
+    for (const e of readyEntries || []) {
+      const key = e.card && e.card.key; if (!key) continue;
+      const ch = chances && chances[pack.id] && chances[pack.id][key];
+      if (!(ch > 0)) continue;
+      const extra = signedMarginalForEntry(e, own) - unsignedMarginalForEntry(e, own);
+      if (extra > 0) ev += (pack.size || 1) * (ch / 100) * extra;
+    }
+    return ev / pack.price;
+  }
+  function applyReadySignedValue(rows, { packs, signed, chances, own, stockRule, now } = {}) {
+    const { unowned, owned } = splitReadySigned(signed, own, stockRule, now);
+    const ready = unowned.concat(owned);
+    if (!ready.length) return { rows: rows || [], skipped: owned, ready: [] };
+    return {
+      skipped: owned,
+      ready,
+      rows: (rows || []).map((r) => {
+        const pack = (packs || []).find((p) => p.id === r.id);
+        const add = pack ? readySignedPerOrb(pack, ready, chances, own) : 0;
+        if (!(add > 0) || r.perOrb == null) return { ...r, signedAdd: 0 };
+        return { ...r, ev: r.ev + add * r.cost, score: (r.score != null ? r.score : r.ev) + add * r.cost, ptsPerOrb: (r.ptsPerOrb != null ? r.ptsPerOrb : r.perOrb) + add, perOrb: r.perOrb + add, signedAdd: add };
+      }),
+    };
+  }
+  const applyOwnedSignedValue = applyReadySignedValue; // alias kept for tests
+  const ownedSignedPerOrb = (pack, entries, chances, own) => readySignedPerOrb(pack, entries, chances, own);
+
   // per rarity and "can have icon" (Extreme difficulty, rules.ts canHaveModifier): version outcomes with probability and first-copy value
   function versionTable(modOdds, shownOdds) {
     const m = { ...MOD_ODDS_FALLBACK, ...(modOdds || {}) };
@@ -960,6 +1046,29 @@
     const bestPts = Math.max(...ok.map((r) => (r.ptsPerOrb != null && isFinite(r.ptsPerOrb) ? r.ptsPerOrb : r.perOrb)));
     const below = bestPts < floor;
     return { id: pick.id, row: pick, best, bestPts, reason, floorStop: below && !(atCap && EV_FLOOR_IGNORE_AT_CAP), belowFloor: below };
+  }
+  // strict argmax of real leaderboard pts/orb (no hysteresis). Ties go to the cheaper pack.
+  function chooseBestPointsPack(rows, { floor = EV_FLOOR, atCap = false } = {}) {
+    const ok = (rows || []).filter((r) => r.ptsPerOrb != null && isFinite(r.ptsPerOrb));
+    if (!ok.length) return null;
+    const best = ok.reduce((a, b) => (b.ptsPerOrb > a.ptsPerOrb || (b.ptsPerOrb === a.ptsPerOrb && b.cost < a.cost) ? b : a));
+    const below = best.ptsPerOrb < floor;
+    return { id: best.id, row: best, best, bestPts: best.ptsPerOrb, reason: 'best pts/orb', floorStop: below && !(atCap && EV_FLOOR_IGNORE_AT_CAP), belowFloor: below };
+  }
+  // leftover orbs: if the best pack costs more than you have, open the best affordable pack only when its pts/orb is within SWITCH_MARGIN of the best; otherwise wait.
+  function chooseAffordablePack(rows, have, reserve = 0, { margin = SWITCH_MARGIN } = {}) {
+    const ok = (rows || []).filter((r) => r.ptsPerOrb != null && isFinite(r.ptsPerOrb) && r.cost > 0);
+    if (!ok.length) return null;
+    const best = ok.reduce((a, b) => (b.ptsPerOrb > a.ptsPerOrb || (b.ptsPerOrb === a.ptsPerOrb && b.cost < a.cost) ? b : a));
+    const needOf = (r) => r.cost + (Number(reserve) || 0);
+    if (have >= needOf(best)) return { action: 'open', row: best, best, need: needOf(best), reason: 'best' };
+    const afford = ok.filter((r) => have >= needOf(r));
+    if (!afford.length) return { action: 'wait', row: best, best, need: needOf(best), reason: 'unaffordable' };
+    const alt = afford.reduce((a, b) => (b.ptsPerOrb > a.ptsPerOrb || (b.ptsPerOrb === a.ptsPerOrb && b.cost < a.cost) ? b : a));
+    if (alt.ptsPerOrb + 1e-12 >= best.ptsPerOrb * (1 - margin)) {
+      return { action: 'open', row: alt, best, need: needOf(alt), reason: `affordable: ${alt.name} ${alt.ptsPerOrb.toFixed(3)} is within ${Math.round(margin * 100)}% of ${best.name} ${best.ptsPerOrb.toFixed(3)}` };
+    }
+    return { action: 'wait', row: best, best, alt, need: needOf(best), reason: 'below-margin' };
   }
   // plain-words split of why a pack scores what it does: new-card points vs rare-card bonus vs duplicates
   function blendWhy(row) {
@@ -1522,6 +1631,23 @@
       try { onProgress(await apiGet('/api/gallery/progress')); } catch (e) { warn('collection progress read failed', e?.message || e); S.progress = S.progress || null; }
     }
   }
+  async function ensureFreshForOpen() {
+    if (!onHome() || !signedIn()) return;
+    const now = Date.now();
+    if (!S.colKnown || now - (S.colAt || 0) > PAID_COL_MAX_AGE) {
+      if (!S.colFetching && now >= (S.colRetryAt || 0)) {
+        S.colFetching = true;
+        try { onCollection(await apiGet('/api/collection?format=split')); }
+        catch (e) { warn('collection refresh before open', e && e.message || e); S.colRetryAt = Date.now() + 10 * 60e3; }
+        finally { S.colFetching = false; }
+      }
+    }
+    try { await crawlContents(); } catch (e) { warn('pack odds refresh before open', e); }
+    if (now - (S.signedAt || 0) > PAID_SIGNED_MAX_AGE) {
+      try { await maybeRefreshSigned(true); } catch (e) { warn('signed refresh before open', e); }
+    }
+    S.evDirty = true;
+  }
   const ptsFallbackPack = () => packInfo(S.ptsChoice?.id) || packInfo(DEFAULT_PACK);
   function logDecision(pk, pick, decision) {
     const rows = S.evRows || [];
@@ -1546,7 +1672,7 @@
     if (otherDialog()) return setStatus('Waiting — a site window is open', 'idle'), 1500;
     if (S.fails >= 3 && !S.downUntil) { siteDown(`${S.fails} failed opens in a row`); return 1000; }
 
-    if (cfg.freePacks) {
+    if (cfg.freePacks !== false || cfg.mode === 'points') {
       if (await claimOrbs()) return rnd(1200, 2000);
       for (const p of freePacks()) {
         if (!packBtn(p.name)) continue;
@@ -1556,8 +1682,8 @@
     }
 
     try { await maybeRefreshMarket(); } catch (e) { warn('market refresh', e); }
-    maybeSyncCollection().catch((e) => warn('collection sync', e));
-    crawlContents().catch((e) => warn('pack odds', e));
+    try { await ensureFreshForOpen(); } catch (e) { warn('freshness check', e); }
+    try { await maybeSyncCollection(); } catch (e) { warn('collection sync', e); }
 
     if (cfg.sell) { const r = await maybeSell(); if (r) return r; }
 
@@ -1565,7 +1691,7 @@
     const bal = balance();
     if (bal == null) return setStatus('Reading wallet…', 'idle'), 2000;
     const decision = saveForDecision({
-      mode: cfg.mode, saveForSigned: cfg.saveForSigned !== false,
+      mode: cfg.mode, saveForSigned: cfg.mode === 'points' ? false : cfg.saveForSigned !== false,
       saveMaxMs: (Number(cfg.saveMaxHours) || 6) * 3600e3, saveStartedAt: S.saveStartedAt,
       pick, bal, reserve: cfg.reserve, wallet: S.wallet, now: Date.now(),
     });
@@ -1607,6 +1733,17 @@
       return setStatus(note, 'warn'), rnd(50e3, 70e3);
     }
     S.floorNote = '';
+    // points mode (and any pointsPick): never open a worse-ratio pack just because it fits; wait if the leftover pack is too far below the best
+    if ((cfg.mode === 'points' || pick.pointsPick) && !signedPick) {
+      const spend = chooseAffordablePack(S.evRows, bal, Number(cfg.reserve) || 0);
+      if (spend && spend.action === 'wait') {
+        S.nextAt = spend.need && orbEta(spend.need) ? Date.now() + orbEta(spend.need) : 0;
+        const eta = S.nextAt ? S.nextAt - Date.now() : 0;
+        setStatus(`Waiting for orbs · ${bal}/${spend.need} for ${spend.best.name} (${spend.best.ptsPerOrb.toFixed(3)} pts/orb); cheaper packs are more than ${Math.round(SWITCH_MARGIN * 100)}% worse`, 'idle');
+        return eta ? Math.max(3000, Math.min(eta / 3, 60e3)) + rnd(0, 2000) : rnd(8000, 12000);
+      }
+      if (spend && spend.row) pk = packInfo(spend.row.id) || pk;
+    }
     const need = pk.price + (Number(cfg.reserve) || 0);
     if (!packBtn(pk.name)) return setStatus(`${pk.name} isn't in the pack carousel`, 'warn'), 5000;
     if (bal >= need) { logDecision(pk, pick, decision); const r = await open(pk); return r === 'ok' ? openPaceDelay(pk) : r === 'failed' ? 1000 : 3000; }
@@ -1710,7 +1847,7 @@
 #${HUD_ID} .sig{font-size:11px;color:#ddd6fe;max-height:110px;overflow:auto}
 #${HUD_ID} .sig div{display:flex;gap:6px;align-items:baseline;padding:1px 0}
 #${HUD_ID} .sig .rd{margin-left:auto;font-variant-numeric:tabular-nums;color:var(--good);font-weight:600}
-#${HUD_ID} .sig .rd.z{color:var(--mut);font-weight:400}
+#${HUD_ID} .sig .rd.z{color:var(--mut);font-weight:400}#${HUD_ID} .sig .own{color:var(--warn);font-weight:600;margin-left:6px;flex:none}
 #${HUD_ID} .sig .go-live{color:#86efac}
 #${HUD_ID} .sig .empty{color:var(--mut)}
 #${HUD_ID} .orphan{margin-top:5px;font-size:10.5px;color:var(--warn)}#${HUD_ID} .orphan:empty{display:none}
@@ -1774,16 +1911,16 @@
     </div>
     <div class="row"><label class="fl" title="Comma-separated signed card names, chased before everything else. Default: i n j u r y.">Chase cards (first priority)<input type="text" data-c="chaseCards" placeholder="i n j u r y"></label></div>
     <div class="sub">
-      <label title="When a pullable signed card is ready and its pack costs more than your balance, stop paid opens and save orbs (free packs and daily orbs still run)."><input type="checkbox" data-c="saveForSigned"> Save orbs for signed</label>
+      <label title="Only used if Signed policy is not Off. In points mode the script never saves for signed cards: leftover orbs go to the best affordable points pack, or it waits."><input type="checkbox" data-c="saveForSigned"> Save orbs for signed</label>
       <label title="Give up saving after this many hours, or sooner if ready hits 0. Chase cards keep saving.">Max wait (h) <input type="number" min="1" max="48" step="1" data-c="saveMaxHours"></label>
       <label title="Slightly slower, less regular requests so the account looks more like a person."><input type="checkbox" data-c="humanPace"> Human pacing</label>
       <label title="When a newer script is on GitHub, finish the current pack and refresh this tab so Tampermonkey can load it."><input type="checkbox" data-c="autoReload"> Auto-reload on update</label>
     </div>
     <details data-adv><summary>Advanced overrides</summary>
-      <div class="row"><label class="fl" title="Auto mixes points with new and rare cards and tunes itself from your collection. Only change this to force one side.">Pack value<select data-c="goal">
-        <option value="auto">Auto mix (recommended)</option><option value="points">Points only</option><option value="collector">New &amp; rare cards first</option></select></label></div>
-      <div class="row"><label class="fl" title="How signed cards are weighed against the pack value. Auto is recommended.">Signed policy<select data-c="mode">
-        <option value="auto">Auto (recommended)</option><option value="points">Ignore signed</option><option value="balanced">Balanced (~35% cap)</option><option value="hunt">Signed hunt</option></select></label></div>
+      <div class="row"><label class="fl" title="Default: real leaderboard points per orb only. Auto mix adds a bonus for new and rare cards you don't own. This does not change signed-card priority.">Pack value<select data-c="goal">
+        <option value="points">Points only (recommended)</option><option value="auto">Auto mix (points + new/rare)</option><option value="collector">New &amp; rare cards first</option></select></label></div>
+      <div class="row"><label class="fl" title="Default is off: signed cards only count for their real points, and never jump the queue. Auto restores injury-then-ready-signed priority. Hunt and Balanced are the older signed-first policies.">Signed policy<select data-c="mode">
+        <option value="points">Off — points only (default)</option><option value="auto">Signed first (injury, then ready signed)</option><option value="balanced">Balanced (~35% cap)</option><option value="hunt">Signed hunt</option></select></label></div>
       <div class="huntbox" data-huntbox>
         <div class="row"><select data-c="huntTarget" title="Which signed card to chase"></select></div>
         <div class="row"><label title="Stop the hunt after this many paid orbs this session. 0 = no cap.">Budget <input type="number" min="0" step="100" data-c="huntBudget"></label></div>
@@ -1816,7 +1953,7 @@
     const md = q('mode'), gl = q('goal'), ht = q('huntTarget'), hb = q('huntBudget');
     const sl = q('stockLeft'), fs = q('favSigned'), ar = q('autoReload'), hp = q('humanPace');
     const sv = q('saveForSigned'), shrs = q('saveMaxHours'), chs = q('chaseCards');
-    md.value = cfg.mode; gl.value = cfg.goal || 'auto'; hb.value = cfg.huntBudget; sl.checked = cfg.stockRule === 'left'; fs.checked = !!cfg.favSigned; ar.checked = cfg.autoReload !== false; hp.checked = cfg.humanPace !== false;
+    md.value = cfg.mode; gl.value = cfg.goal || 'points'; hb.value = cfg.huntBudget; sl.checked = cfg.stockRule === 'left'; fs.checked = !!cfg.favSigned; ar.checked = cfg.autoReload !== false; hp.checked = cfg.humanPace !== false;
     sv.checked = cfg.saveForSigned !== false; shrs.value = cfg.saveMaxHours; chs.value = (cfg.chaseCards || []).join(', ');
     md.addEventListener('change', () => { cfg.mode = md.value; save(); log('signed policy →', cfg.mode); refreshPick(); paint(); wake?.(); });
     gl.addEventListener('change', () => { cfg.goal = gl.value; S.evDirty = true; S.ptsCurrent = null; save(); log('pack value →', cfg.goal); refreshPick(); paint(); wake?.(); });
@@ -1859,14 +1996,28 @@
     if (!pick.pointsPick && pick.ev && pick.ev.eCount > 0) {
       const names = pick.ev.cards.slice(0, 2).map((c) => `${c.name} (${c.ready} ready)`).join(', ');
       const vr = S.ptsChoice?.row && S.ptsChoice.row.id !== pick.id ? ` Without it, ${S.ptsChoice.row.name} would be the value pick.` : '';
-      return `Signed first: ${names} can drop here, about one per ${Math.round(pick.ev.orbsPer).toLocaleString()} orbs.${vr}`;
+      const skip = (pick.signedSkip || S.signedSkip || []).filter((e) => !pick.ev.cards.some((c) => c.key === e.card.key && c.of === e.of));
+      const skipped = skip.length ? ` Skipping ${skip.map((e) => `${e.card.name} (owned ×${e.owned})`).join(', ')} — a second copy only wins if it beats the value pack.` : '';
+      return `Signed first: ${names} can drop here, about one per ${Math.round(pick.ev.orbsPer).toLocaleString()} orbs.${vr}${skipped}`;
     }
     const r = S.ptsChoice?.row;
     if (!r) return pick.why || '';
+    const readyNote = r.signedAdd > 0
+      ? ` Ready signed cards add ${r.signedAdd.toFixed(3)} pts/orb here and are already included.`
+      : ((S.signedList || []).some((e) => (e.ready || 0) > 0) ? ' Ready signed cards are included at their real points, with no extra priority.' : '');
+    if (cfg.goal === 'points' || !cfg.goal) {
+      return `${r.name} has the best leaderboard points per orb for your collection (${(r.ptsPerOrb ?? r.perOrb).toFixed(3)} pts/orb).${readyNote}`;
+    }
+    const skipped = (pick.signedSkip || S.signedSkip || []);
+    if (skipped.length && cfg.mode !== 'points') {
+      const s = skipped.map((e) => `${e.card.name} (owned ×${e.owned})`).join(', ');
+      if (r.signedAdd > 0) return `A second copy of ${s} raises ${r.name} by ${r.signedAdd.toFixed(3)} pts/orb, enough to beat the next-best pack.`;
+      return `Skipping ${s} — a second copy only counts if it beats the value pack, and it does not. ${r.name} is still the best value per orb.`;
+    }
     const p = r.parts;
-    if (!p || !(p.score > 0)) return `Best value per orb (${r.src === 'odds' ? 'from pack odds' : 'estimated'}). No signed card is ready.`;
+    if (!p || !(p.score > 0)) return `Best value per orb (${r.src === 'odds' ? 'from pack odds' : 'estimated'}).`;
     const rareShare = (p.bonus) / p.score, side = rareShare > 0.6 ? 'mostly for new & rare cards' : rareShare < 0.3 ? 'mostly for points' : 'a mix of points and new & rare cards';
-    return `No signed card is ready. ${r.name} gives the best value per orb, ${side}; about ${p.newCardsPerOpen.toFixed(1)} cards you don't own per open.`;
+    return `${r.name} gives the best value per orb, ${side}; about ${p.newCardsPerOpen.toFixed(1)} cards you don't own per open.${readyNote}`;
   }
   function paint() {
     const h = buildHud(); if (!h) return;
@@ -1911,6 +2062,9 @@
       const top = rows.length ? rows[0].perOrb : 1;
       const parts = [];
       if (mp && mp.score > 0) parts.push(`<div>${blendWhy(mixRow)}</div>`);
+      if (mixRow && mixRow.signedAdd > 0) parts.push(`<div>+${mixRow.signedAdd.toFixed(3)} pts/orb from ready signed cards (included in pts/orb)</div>`);
+      if (cfg.mode === 'points') parts.push('<div>Points only: signed cards do not jump the queue.</div>');
+      if (cfg.mode !== 'points' && (S.signedSkip || []).length && !(mixRow && mixRow.signedAdd > 0)) parts.push(`<div>Skipped ${S.signedSkip.map((e) => `${esc(e.card.name)} (owned ×${e.owned})`).join(', ')} — a second copy does not beat the value pack</div>`);
       if (rows.length) parts.push(`<table><tr><td>Pack</td><td class="n" title="real leaderboard points per orb (1/√n per copy group)">pts/orb</td><td class="n" title="cards you have no copy of, per pack opened">new/open</td><td class="n" style="width:60px" title="the blended score the pick uses">Value/orb</td></tr>${rows.map((x) => `<tr class="${x.id === S.ptsCurrent ? 'cur' : ''}"><td>${esc(x.name.replace(/ Pack$/, ''))}${x.est ? '~' : ''}</td><td class="n">${x.ptsPerOrb != null ? x.ptsPerOrb.toFixed(2) : '–'}</td><td class="n">${x.parts ? x.parts.newCardsPerOpen.toFixed(1) : '–'}</td><td><div class="mb" title="${x.perOrb.toFixed(3)}" style="width:${Math.max(4, Math.round(54 * x.perOrb / top))}px;margin-left:auto"></div></td></tr>`).join('')}</table>`);
       if (S.weights) parts.push(`<div>Auto mix: dupes count ${Math.round(100 * S.weights.dupeW)}% · rare lean ×${S.weights.lean.toFixed(2)} (commons–rares ${Math.round(100 * S.weights.lowDone)}% collected)${S.weights.goal !== 'auto' ? ` · <span class="warn">override: ${esc(S.weights.goal)}</span>` : ''}</div>`);
       if (!S.colKnown) parts.push('<div class="warn">Collection not read yet — values assume no copies owned (~)</div>');
@@ -1934,7 +2088,8 @@
         const packs = (S.packs || []).filter((p) => !p.retired && S.cardChance[p.id]?.[e.card.key] > 0).map((p) => p.name.replace(/ Pack$/, '').replace('Easy & Medium', 'E&M').replace('Hard & Insane', 'H&I'));
         const star = nameMatchesChase(e.card?.name, cfg.chaseCards) ? '★ ' : '';
         const rr = releaseRate(e, now);
-        return `<div title="${esc(`${e.left}/${e.of} left${packs.length ? ' · in ' + packs.join(', ') : ' · not in any pack yet'}${rr ? ` · ~${rr >= 1 ? rr.toFixed(0) : rr.toFixed(1)} copies/h leaving the pool` : ''}`)}"><span>${star}${esc(e.card.name)}</span><span style="color:#8b90a0">${packs.length ? esc(packs.slice(0, 2).join(', ')) : '—'}</span><span class="rd ${e.ready ? '' : 'z'}">${e.ready ? e.ready + ' ready' : '0 ready'}</span></div>`;
+        const ownedN = signedOwnedCount(S.own, e.card && e.card.key, e.of);
+        return `<div title="${esc(`${e.left}/${e.of} left${packs.length ? ' · in ' + packs.join(', ') : ' · not in any pack yet'}${rr ? ` · ~${rr >= 1 ? rr.toFixed(0) : rr.toFixed(1)} copies/h leaving the pool` : ''}${ownedN ? ` · you own ${ownedN}` : ''}`)}"><span>${star}${esc(e.card.name)}</span><span style="color:#8b90a0">${packs.length ? esc(packs.slice(0, 2).join(', ')) : '—'}</span><span class="rd ${e.ready ? '' : 'z'}">${e.ready ? e.ready + ' ready' : '0 ready'}</span>${ownedN ? `<span class="own">owned ×${ownedN}</span>` : ''}</div>`;
       });
       if (live.length > 12) lines.push(`<div class="empty">+${live.length - 12} more live</div>`);
       const notes = (S.readyNotes || []).slice(0, 3).map((b) => `<div class="go-live">ready up: ${esc(b.name)} ${b.from}→${b.to}</div>`);
@@ -1981,7 +2136,7 @@
     setTimeout(loop, rnd(2500, 4000));
   }
   if (typeof window !== 'undefined' && window.__GDAO_TEST__) {
-    window.__gdao = { SCRIPT_VERSION, VIA_LOADER, cfg, S, stats, verCmp, parseMetaVersion, checkForUpdate, tryReloadNow, isIdle, loadUpd, saveUpd, maybeClearUpdateGuard, updateNotice, UPDATE_URL, UPD_LS, RELOAD_MAX, RELOAD_RETRY_MS, UPDATE_EVERY_MS, SIGNED_POLL_MS, CHANCE_MAX_AGE, inDailyDropWindow, nextSignedDelay, signedPollMinGap, trackReleases, releaseRate, releaseActive, chanceMaxAge, rollChanceEvery, logNormalBetween, openPaceDelay, isSignedPickUrgent, upcomingFromPolls, scheduleFromPolls, maybeRefreshSigned, utcMidnight, nextUtcMidnight, fmtCheckTime, lastCheckTitle, applyRemoteVersion, saveForDecision, orphanReadyText, orphanReadyEntries, maxOrbsInWindow, readyCardOfPick, SAVE_DEFAULT_MS, parseChaseCards, normName, nameMatchesChase, findActiveChase, pickBestPackForTarget, CHASE_ODDS_BAND, pickPaidPackFrom, versionTable, packPointsEV, buildOwnership, ownAdd, marginalGain, printTotalSorted, pointsTable, choosePointsPack, historyEV, fmtEvTable, blendWeights, completionStats, blendWhy, bonusOf, onProgress, pickWhyText, DUPE_WEIGHT, NEW_CARD_BONUS, currentPoints, onCollection, onPulledForEV, encodeTabs, decodeTabs, contentsStale, crawlContents, maybeSyncCollection, SWITCH_MARGIN, EV_FLOOR, copyScore, printKey };
+    window.__gdao = { SCRIPT_VERSION, VIA_LOADER, cfg, S, stats, verCmp, parseMetaVersion, checkForUpdate, tryReloadNow, isIdle, loadUpd, saveUpd, maybeClearUpdateGuard, updateNotice, UPDATE_URL, UPD_LS, RELOAD_MAX, RELOAD_RETRY_MS, UPDATE_EVERY_MS, SIGNED_POLL_MS, CHANCE_MAX_AGE, inDailyDropWindow, nextSignedDelay, signedPollMinGap, trackReleases, releaseRate, releaseActive, chanceMaxAge, rollChanceEvery, logNormalBetween, openPaceDelay, isSignedPickUrgent, upcomingFromPolls, scheduleFromPolls, maybeRefreshSigned, utcMidnight, nextUtcMidnight, fmtCheckTime, lastCheckTitle, applyRemoteVersion, saveForDecision, orphanReadyText, orphanReadyEntries, maxOrbsInWindow, readyCardOfPick, SAVE_DEFAULT_MS, parseChaseCards, normName, nameMatchesChase, findActiveChase, pickBestPackForTarget, CHASE_ODDS_BAND, pickPaidPackFrom, versionTable, packPointsEV, buildOwnership, ownAdd, marginalGain, printTotalSorted, pointsTable, choosePointsPack, chooseBestPointsPack, chooseAffordablePack, historyEV, fmtEvTable, blendWeights, completionStats, blendWhy, bonusOf, onProgress, pickWhyText, signedOwnedCount, signedPullCard, signedMarginalForEntry, unsignedMarginalForEntry, splitReadySigned, readySignedPerOrb, ownedSignedPerOrb, applyReadySignedValue, applyOwnedSignedValue, DUPE_WEIGHT, NEW_CARD_BONUS, currentPoints, onCollection, onPulledForEV, encodeTabs, decodeTabs, contentsStale, crawlContents, maybeSyncCollection, ensureFreshForOpen, PAID_COL_MAX_AGE, PAID_SIGNED_MAX_AGE, SWITCH_MARGIN, EV_FLOOR, copyScore, printKey };
   }
   document.addEventListener('gd-loader-updated', (e) => { if (S.booted) onLoaderUpdated(e); else S.pendingLoaderUpdate = e; });
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', boot); else boot();
