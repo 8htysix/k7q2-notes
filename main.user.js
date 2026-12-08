@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         GD Gacha - Auto Opener (Points + Signed)
 // @namespace    http://tampermonkey.net/
-// @version      9.1
-// @description  v9.1: opens the pack with the highest real leaderboard points per orb for YOUR collection (score.ts 1/√n per copy group, including ready signed cards at their marginal value). No signed-card or i n j u r y priority unless you turn it on under Advanced. New/rare-card mix is also an advanced override, off by default. New panel. Optional duplicate selling stays OFF.
+// @version      9.2
+// @description  v9.2 (collection re-read hourly): opens the pack with the highest real leaderboard points per orb for YOUR collection (score.ts 1/√n per copy group, including ready signed cards at their marginal value). No signed-card or i n j u r y priority unless you turn it on under Advanced. New/rare-card mix is also an advanced override, off by default. New panel. Optional duplicate selling stays OFF.
 // @match        https://gachagd.com/*
 // @grant        none
 // @run-at       document-start
@@ -51,7 +51,8 @@
    changes when another pack beats the current one by more than SWITCH_MARGIN (5%). If every pack is below EV_FLOOR pts/orb, paid opens pause with a HUD alert
    (free/daily packs keep going; ignored while the wallet is full, so regen is never wasted). Missing pack odds → estimate from your own pull history
    (localStorage), then the old static first-copy table; estimates are marked ~ in the HUD and console. Default is points only: ready signed cards are folded into points/orb at their marginal value (no chase priority unless you turn it on). Chase list > other ready
-   signed cards > points; marginal points replace the static pts/orb everywhere (chase 10% band, Auto λ score, Balanced floor, fallbacks). */
+   signed cards > points; marginal points replace the static pts/orb everywhere (chase 10% band, Auto λ score, Balanced floor, fallbacks).
+   v9.2: your collection is re-read from /api/collection every hour (was 6h), plus the existing 30-min refresh before paid opens. No other change. */
 
 
 (function () {
@@ -72,7 +73,7 @@
   const HIST_MAX = 400;                // pulls kept per pack in localStorage for those estimates
   const CONTENTS_MAX_AGE = 24 * 3600e3;    // re-read a pack's card list (odds) after this long
   const CONTENTS_RECHECK_AGE = 6 * 3600e3; // …or sooner, once this old, if the pack's card count changed (nightly signed drops)
-  const COLLECTION_RESYNC_MS = 6 * 3600e3; // quiet re-read of your collection (pulls are also counted live)
+  const COLLECTION_RESYNC_MS = 3600e3;     // v9.2: re-read your collection every hour (pulls are also counted live)
   const PAID_COL_MAX_AGE = 30 * 60e3;        // before a paid open, re-read the collection if older than this
   const PAID_SIGNED_MAX_AGE = 3 * 60e3;     // and the signed list, so ready signed points are current
   // === END v8.9 tunables ===
@@ -114,7 +115,7 @@
       if (typeof window !== 'undefined' && window.__gdOpenerVersion) return String(window.__gdOpenerVersion);
       if (typeof GM_info !== 'undefined' && GM_info.script && GM_info.script.version) return String(GM_info.script.version);
     } catch (e) {}
-    return '9.1';
+    return '9.2';
   })();
   function fmtCheckTime(ts) {
     try { return new Date(ts).toLocaleTimeString('en-US', { timeZone: 'America/New_York', hour: 'numeric', minute: '2-digit' }); } catch (e) { return ''; }
