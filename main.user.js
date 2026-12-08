@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         GD Gacha - Auto Opener (Points + Signed)
 // @namespace    http://tampermonkey.net/
-// @version      9.2
-// @description  v9.2 (collection re-read hourly): opens the pack with the highest real leaderboard points per orb for YOUR collection (score.ts 1/√n per copy group, including ready signed cards at their marginal value). No signed-card or i n j u r y priority unless you turn it on under Advanced. New/rare-card mix is also an advanced override, off by default. New panel. Optional duplicate selling stays OFF.
+// @version      9.3
+// @description  v9.3 (per-pack open counts this session): opens the pack with the highest real leaderboard points per orb for YOUR collection (score.ts 1/√n per copy group, including ready signed cards at their marginal value). No signed-card or i n j u r y priority unless you turn it on under Advanced. New/rare-card mix is also an advanced override, off by default. New panel. Optional duplicate selling stays OFF.
 // @match        https://gachagd.com/*
 // @grant        none
 // @run-at       document-start
@@ -52,7 +52,8 @@
    (free/daily packs keep going; ignored while the wallet is full, so regen is never wasted). Missing pack odds → estimate from your own pull history
    (localStorage), then the old static first-copy table; estimates are marked ~ in the HUD and console. Default is points only: ready signed cards are folded into points/orb at their marginal value (no chase priority unless you turn it on). Chase list > other ready
    signed cards > points; marginal points replace the static pts/orb everywhere (chase 10% band, Auto λ score, Balanced floor, fallbacks).
-   v9.2: your collection is re-read from /api/collection every hour (was 6h), plus the existing 30-min refresh before paid opens. No other change. */
+   v9.2: your collection is re-read from /api/collection every hour (was 6h), plus the existing 30-min refresh before paid opens. No other change.
+   v9.3: the panel's "This session" section lists how many times each pack was opened this tab session (free + paid, successful opens only, kept in sessionStorage), with the total and orbs spent. Logic polish after re-reading the live site data: one packLive() rule (not retired, past `from`, before `until`) now also gates the chase / signed pack lookups and the pack crawl, so a pack that has passed its until time but is not flagged retired yet is never counted as holding a card; a free pack the site is not offering (already claimed or on cooldown) is skipped for a few minutes after two skips instead of paging the carousel to it every cycle. Pack ranking is unchanged. */
 
 
 (function () {
@@ -115,7 +116,7 @@
       if (typeof window !== 'undefined' && window.__gdOpenerVersion) return String(window.__gdOpenerVersion);
       if (typeof GM_info !== 'undefined' && GM_info.script && GM_info.script.version) return String(GM_info.script.version);
     } catch (e) {}
-    return '9.2';
+    return '9.3';
   })();
   function fmtCheckTime(ts) {
     try { return new Date(ts).toLocaleTimeString('en-US', { timeZone: 'America/New_York', hour: 'numeric', minute: '2-digit' }); } catch (e) { return ''; }
@@ -180,9 +181,50 @@
     chanceEvery: 0, opensUntilBreak: null, signedPollTimer: 0, saveStartedAt: 0, saveSkipNote: '',
     // v8.9 points EV
     contents: {}, own: null, colAt: 0, colFetching: false, modOdds: null, shownOdds: null, vt: null, evRows: null, evAt: 0, evDirty: true,
+    freeSkips: {}, freeBackoff: {},
     ptsCurrent: '', ptsChoice: null, pullHist: {}, crawling: false, crawlRetryAt: 0, crawlNote: '', floorNote: '', bootAt: Date.now(),
   };
   const stats = { paid: 0, free: 0, cards: 0, points: 0, newCards: 0, tiers: { legendary: 0, mythic: 0, impossible: 0 }, best: [], sold: 0, soldOrbs: 0, soldPts: 0, signed: 0, huntSpent: 0 };
+
+  // === BEGIN v9.3 session pack counts ===
+  // Per-pack open counter for this tab session. Counts only opens whose response carried cards (the open really went through).
+  // Kept in sessionStorage so a soft re-render or an auto-reload for an update does not reset it; a new tab starts at zero.
+  const SESS_KEY = 'gdao:sess93';
+  const sessMem = { t0: Date.now(), packs: {} };
+  function sessLoad() {
+    try {
+      const o = JSON.parse(sessionStorage.getItem(SESS_KEY) || 'null');
+      if (o && typeof o === 'object' && o.packs && typeof o.packs === 'object') return o;
+    } catch (_) {}
+    return sessMem;
+  }
+  function sessRecord(id, name, orbs, opens) {   // orbs = total orbs charged (0 for free/daily); opens = packs in this response (default 1)
+    const o = sessLoad();
+    const e = o.packs[id] || (o.packs[id] = { name: name || id, n: 0, free: 0, orbs: 0 });
+    const c = Math.max(0, Math.round(Number(orbs) || 0)), k = Math.max(1, Math.round(Number(opens) || 1));
+    if (name) e.name = name;
+    e.n += k; if (c === 0) e.free += k; e.orbs += c;
+    if (!o.t0) o.t0 = Date.now();
+    try { sessionStorage.setItem(SESS_KEY, JSON.stringify(o)); } catch (_) { if (o !== sessMem) Object.assign(sessMem, o); }
+    return o;
+  }
+  function sessSummary(o) {   // rows sorted by count desc (then name); totals across all packs
+    o = o || sessLoad();
+    const rows = Object.keys(o.packs || {}).map((id) => ({ id, ...o.packs[id] }))
+      .sort((a, b) => b.n - a.n || String(a.name).localeCompare(String(b.name)));
+    return { rows, total: rows.reduce((t, r) => t + r.n, 0), free: rows.reduce((t, r) => t + r.free, 0), orbs: rows.reduce((t, r) => t + r.orbs, 0) };
+  }
+  function openCount(nCards, pk) {   // a response with 2x or more of the pack size means a bulk open
+    const size = pk && pk.size > 0 ? pk.size : 0;
+    return size && nCards >= 2 * size ? Math.round(nCards / size) : 1;
+  }
+  // orbs per pack: the price the page put on the open request (?price=…), else the pack's listed price
+  function openPrice(url, pk) {
+    const m = /[?&]price=(\d+(?:\.\d+)?)(?:&|$)/.exec(url || '');
+    if (m) return Number(m[1]);
+    return pk && pk.price > 0 ? pk.price : 0;
+  }
+  // === END v9.3 session pack counts ===
 
   function siteDown(reason) {
     S.downMs = Math.min(DOWN_MAX_MS, S.downMs ? S.downMs * 2 : DOWN_MIN_MS);
@@ -238,7 +280,10 @@
         siteHealthy();
         const id = decodeURIComponent(path.split('/')[3]);
         const pk = packInfo(id);
-        if (pk && pk.price) stats.paid++; else stats.free++;
+        const nOpen = openCount(cards.length, pk);   // 1 for a normal open; more only if the site ever answers a bulk open
+        const orbCost = openPrice(url, pk) * nOpen;
+        if (orbCost > 0) stats.paid++; else stats.free++;
+        try { sessRecord(id, pk && pk.name, orbCost, nOpen); } catch (e) { warn('session count error', e); }
         const pts = cards.reduce((t, c) => t + copyScore(c), 0);
         stats.cards += cards.length; stats.points += pts;
         for (const c of cards) {
@@ -323,9 +368,11 @@
       .filter((p) => !p.retired && !p.price && (p.daily || p.once) && (!p.from || Date.parse(p.from) <= now) && (!p.until || Date.parse(p.until) > now))
       .sort((a, b) => Number(!!b.once) - Number(!!a.once));
   }
-  const paidPacks = () => (S.packs || []).filter((p) => !p.retired && p.price > 0 && (!p.until || Date.parse(p.until) > Date.now()));
+  const paidPacks = () => (S.packs || []).filter((p) => p.price > 0 && packLive(p));
 
   // === BEGIN v8 pick ===
+  // v9.3: one definition of "this pack can be opened right now": not retired, started (from) and not past its until time.
+  function packLive(p, now = Date.now()) { return !!p && !p.retired && (!p.until || Date.parse(p.until) > now) && (!p.from || Date.parse(p.from) <= now); }
   const SIGNED_LAMBDA = 5;                 // pack score = pts/orb + λ × signed EV/orb (official first-copy score)
   const BALANCED_FLOOR = 0.65;             // Balanced: at most ~35% pts/orb loss vs Easy & Medium
   const PACK_PTS = { 'easy-medium': 0.8551843, 'hard-insane': 0.5701634, 'demon': 0.5522629, 'extreme': 0.3507347, 'list': 0.3333069, 'udl': 0.2602153, 'top10': 0.0922014 };
@@ -386,7 +433,7 @@
   function releaseActive(now = Date.now()) {
     for (const e of S.signedList || []) {
       if (!entryLive(e, now) || !(e.left > 0)) continue;
-      const inPack = (S.packs || []).some((p) => !p.retired && S.cardChance[p.id]?.[e.card?.key] > 0);
+      const inPack = (S.packs || []).some((p) => packLive(p, now) && S.cardChance[p.id]?.[e.card?.key] > 0);
       if (!inPack) continue;
       const a = (S.relHist || {})[readyKey(e)];
       if (a && a.length >= 2 && a[a.length - 1].left < a[0].left && now - a[a.length - 1].t < 15 * 60e3) return true;
@@ -520,7 +567,7 @@
       for (const e of signed || []) {
         if (!nameMatchesChase(e.card?.name, [label])) continue;
         if (!entryInStock(e, stockRule, now)) continue;
-        if (!e.card?.key || !packsHolding(e.card.key, packs, chances).length) continue;
+        if (!e.card?.key || !packsHolding(e.card.key, packs, chances, now).length) continue;
         return { entry: e, label: e.card.name };
       }
     }
@@ -750,7 +797,7 @@
         if (Array.isArray(j)) S.packs = j;
       }
       const want = (S.signedList || []).filter((e) => entryLive(e, Date.now()));
-      const shop = (S.packs || []).filter((p) => !p.retired && (!p.until || Date.parse(p.until) > Date.now()));
+      const shop = (S.packs || []).filter((p) => packLive(p));
       for (const e of want) {
         const key = e.card?.key, tab = e.card?.rarity; if (!key || !tab) continue;
         for (const pk of shop) {
@@ -778,11 +825,11 @@
   }
 
   const SAVE_DEFAULT_MS = 6 * 3600e3;
-  function packsHolding(key, packs, chances) {
-    return (packs || []).filter((p) => !p.retired && p.price > 0 && chances && chances[p.id] && chances[p.id][key] > 0);
+  function packsHolding(key, packs, chances, now = Date.now()) {
+    return (packs || []).filter((p) => p.price > 0 && packLive(p, now) && chances && chances[p.id] && chances[p.id][key] > 0);
   }
   function orphanReadyEntries(signed, packs, chances, now) {
-    return (signed || []).filter((e) => (e.ready || 0) > 0 && entryLive(e, now) && e.card?.key && !packsHolding(e.card.key, packs, chances).length);
+    return (signed || []).filter((e) => (e.ready || 0) > 0 && entryLive(e, now) && e.card?.key && !packsHolding(e.card.key, packs, chances, now).length);
   }
   function orphanReadyText(signed, packs, chances, now) {
     return orphanReadyEntries(signed, packs, chances, now).map((e) => `${e.card.name}: ${e.ready} ready (not in any pack)`);
@@ -1677,8 +1724,14 @@
       if (await claimOrbs()) return rnd(1200, 2000);
       for (const p of freePacks()) {
         if (!packBtn(p.name)) continue;
+        if ((S.freeBackoff[p.id] || 0) > Date.now()) continue;   // v9.3: claimed / cooling down — don't keep paging the carousel to it every cycle
         const r = await open(p);
-        if (r !== 'skipped') return r === 'ok' ? openPaceDelay(p, { free: true }) : 1000;
+        if (r !== 'skipped') { delete S.freeSkips[p.id]; delete S.freeBackoff[p.id]; return r === 'ok' ? openPaceDelay(p, { free: true }) : 1000; }
+        if (!S.inFlight && (S.freeSkips[p.id] = (S.freeSkips[p.id] || 0) + 1) >= 2) {   // two skips in a row = the site isn't offering it right now (already claimed, or on cooldown)
+          delete S.freeSkips[p.id];
+          S.freeBackoff[p.id] = Date.now() + (p.once ? 15 * 60e3 : 4 * 60e3) + rnd(0, 60e3);
+          log(`${p.name} isn't open-able right now — checking again in ${fmtDur(S.freeBackoff[p.id] - Date.now())}`);
+        }
       }
     }
 
@@ -1857,6 +1910,12 @@
 #${HUD_ID} .c{background:var(--card);border-radius:9px;padding:5px 7px}
 #${HUD_ID} .c small{display:block;font-size:9px;text-transform:uppercase;letter-spacing:.07em;color:var(--mut)}
 #${HUD_ID} .c b{font-size:13px;font-variant-numeric:tabular-nums}
+#${HUD_ID} .ses{margin-top:6px;font-size:11px;font-variant-numeric:tabular-nums;max-height:96px;overflow:auto;scrollbar-width:thin}
+#${HUD_ID} .ses div{display:flex;gap:6px;align-items:baseline;padding:1px 0;color:#c9cdd8}
+#${HUD_ID} .ses .pn{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1;min-width:0}
+#${HUD_ID} .ses b{font-weight:600;color:#fff}#${HUD_ID} .ses i{font-style:normal;font-size:9.5px;color:var(--mut)}
+#${HUD_ID} .ses .sh{color:var(--mut);border-bottom:1px solid var(--line);padding-bottom:2px;margin-bottom:1px}
+#${HUD_ID} .ses .sh .o{margin-left:auto;font-size:10px}
 #${HUD_ID} .tiers{display:flex;gap:10px;margin-top:6px;font-size:11px;font-variant-numeric:tabular-nums}
 #${HUD_ID} .best{margin-top:5px;font-size:10.5px;color:#c8ccd6;max-height:64px;overflow:auto}
 #${HUD_ID} .best div{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
@@ -1902,6 +1961,7 @@
       <div class="c"><small>Points</small><b data-k="pts">+0</b></div>
       <div class="c"><small>New cards</small><b data-k="newc">0</b></div>
     </div>
+    <div class="ses" data-ses title="Successful opens in this tab session, per pack (free and paid)"></div>
     <div class="tiers"><span class="r-legendary">Leg <b data-k="legendary">0</b></span><span class="r-mythic">Myth <b data-k="mythic">0</b></span><span class="r-impossible">Supreme <b data-k="impossible">0</b></span><span class="r-signed">Signed <b data-k="signed">0</b></span></div>
     <div class="best" data-best></div>
   </section>
@@ -2038,6 +2098,8 @@
     set('newc', String(stats.newCards || 0));
     for (const k of Object.keys(stats.tiers)) set(k, String(stats.tiers[k]));
     set('signed', String(stats.signed || 0));
+    { const ss = sessSummary();
+      html('[data-ses]', ss.total ? `<div class="sh"><span>Opened</span><b>${ss.total}</b><span class="o">${ss.orbs.toLocaleString()} orbs spent</span></div>` + ss.rows.map((r) => `<div title="${esc(r.name)}: ${r.n} opened${r.free ? ` (${r.free} free)` : ''} · ${r.orbs.toLocaleString()} orbs"><span class="pn">${esc(String(r.name).replace(/ Pack$/, ''))}</span><b>${r.n}</b>${r.free && r.free < r.n ? `<i>${r.free} free</i>` : r.free ? '<i>free</i>' : ''}</div>`).join('') : '<div class="sh"><span>Opened</span><b>0</b></div>'); }
     html('[data-best]', stats.best.map((c) => c.signed
       ? `<div class="r-signed">★ SIGNED ${esc(c.name)} ${c.number}/${c.of} · ${Math.round(c.pts).toLocaleString()} pts</div>`
       : `<div class="r-${c.rarity}">★ ${esc(c.name)} · ${RLABEL[c.rarity] || c.rarity} · ${Math.round(c.pts).toLocaleString()} pts</div>`).join(''));
