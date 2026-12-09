@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         GD Gacha - Auto Opener (Points + Signed)
 // @namespace    http://tampermonkey.net/
-// @version      9.3
-// @description  v9.3 (per-pack open counts this session): opens the pack with the highest real leaderboard points per orb for YOUR collection (score.ts 1/√n per copy group, including ready signed cards at their marginal value). No signed-card or i n j u r y priority unless you turn it on under Advanced. New/rare-card mix is also an advanced override, off by default. New panel. Optional duplicate selling stays OFF.
+// @version      9.4
+// @description  v9.4 (reveal: Flip all → Done): opens the pack with the highest real leaderboard points per orb for YOUR collection (score.ts 1/√n per copy group, including ready signed cards at their marginal value). No signed-card or i n j u r y priority unless you turn it on under Advanced. New/rare-card mix is also an advanced override, off by default. New panel. Optional duplicate selling stays OFF.
 // @match        https://gachagd.com/*
 // @grant        none
 // @run-at       document-start
@@ -53,7 +53,13 @@
    (localStorage), then the old static first-copy table; estimates are marked ~ in the HUD and console. Default is points only: ready signed cards are folded into points/orb at their marginal value (no chase priority unless you turn it on). Chase list > other ready
    signed cards > points; marginal points replace the static pts/orb everywhere (chase 10% band, Auto λ score, Balanced floor, fallbacks).
    v9.2: your collection is re-read from /api/collection every hour (was 6h), plus the existing 30-min refresh before paid opens. No other change.
-   v9.3: the panel's "This session" section lists how many times each pack was opened this tab session (free + paid, successful opens only, kept in sessionStorage), with the total and orbs spent. Logic polish after re-reading the live site data: one packLive() rule (not retired, past `from`, before `until`) now also gates the chase / signed pack lookups and the pack crawl, so a pack that has passed its until time but is not flagged retired yet is never counted as holding a card; a free pack the site is not offering (already claimed or on cooldown) is skipped for a few minutes after two skips instead of paging the carousel to it every cycle. Pack ranking is unchanged. */
+   v9.3: the panel's "This session" section lists how many times each pack was opened this tab session (free + paid, successful opens only, kept in sessionStorage), with the total and orbs spent. Logic polish after re-reading the live site data: one packLive() rule (not retired, past `from`, before `until`) now also gates the chase / signed pack lookups and the pack crawl, so a pack that has passed its until time but is not flagged retired yet is never counted as holding a card; a free pack the site is not offering (already claimed or on cooldown) is skipped for a few minutes after two skips instead of paging the carousel to it every cycle. Pack ranking is unchanged.
+   v9.4: site redeploy Dec 9 2026. On the multi-card reveal (bulk / multi-pack opens, and the box summary) the action button now says "Flip all" until the cards are flipped and only
+   then "Done", and the site ignores a click on it for 600 ms after the reveal appears and after "Flip all" is clicked. The reveal step now clicks "Flip all"
+   after a short human-like pause when neither Done nor Skip is shown, then clicks Done once it appears (waiting out the 600 ms guard, re-checking the label
+   right before the click). packDialog() also recognises a pack window by its "Flip all" button, and the close-window fallback tries "Flip all" before Escape.
+   No pack-selection change, no new requests.
+*/
 
 
 (function () {
@@ -116,7 +122,7 @@
       if (typeof window !== 'undefined' && window.__gdOpenerVersion) return String(window.__gdOpenerVersion);
       if (typeof GM_info !== 'undefined' && GM_info.script && GM_info.script.version) return String(GM_info.script.version);
     } catch (e) {}
-    return '9.3';
+    return '9.4';
   })();
   function fmtCheckTime(ts) {
     try { return new Date(ts).toLocaleTimeString('en-US', { timeZone: 'America/New_York', hour: 'numeric', minute: '2-digit' }); } catch (e) { return ''; }
@@ -335,7 +341,7 @@
   const onHome = () => location.pathname === '/' && !!carousel();
   const signedIn = () => !!$('[data-wallet]');
   const signedOutUi = () => !$('[data-wallet]') && !!$('a[href="/auth"]');
-  const packDialog = () => $$('[role="dialog"][aria-modal="true"]').find((d) => (S.packs || []).some((p) => p.name === d.getAttribute('aria-label')) || $('[aria-label^="Tear open"]', d) || byText(d, 'button', /^(Skip|Done)$/));
+  const packDialog = () => $$('[role="dialog"][aria-modal="true"]').find((d) => (S.packs || []).some((p) => p.name === d.getAttribute('aria-label')) || $('[aria-label^="Tear open"]', d) || byText(d, 'button', /^(Skip|Done|Flip all)$/));   // v9.4: the new multi-card reveal shows only "Flip all" until the cards are flipped
   const otherDialog = () => $$('[role="dialog"]').some((d) => d !== packDialog() && shown(d) && !d.closest('#' + HUD_ID));
   const toast = () => txt($('[role="alert"]') || $('[class*="_toast_"]'));
   const packBtn = (name) => $$('button[aria-label]', carousel() || document).find((b) => b.getAttribute('aria-label') === name);
@@ -1135,26 +1141,43 @@
     if (!ok) log(`can't select ${p.name} (selected: "${selectedName()}")`);
     return !!ok;
   }
+  // v9.4: site redeploy Dec 9 2026 (index-…tcd.js). The multi-card reveal (bs: bulk / multi-pack opens, and the box summary after "Skip all") now has ONE action button:
+  // "Flip all" until the cards are flipped, then "Done". The site also ignores a click on that button for 600 ms after the reveal
+  // appears and for 600 ms after "Flip all" is clicked, so a click just after the flip can do nothing. The button is re-found
+  // right before each click, so a stale "Done" is never clicked while it still says "Flip all".
+  const FLIP_ALL_RE = /^Flip all$/;
+  const REVEAL_GUARD_MS = 600;
   async function closeDialog(why) {
     if (why) warn('closing the pack window:', why);
     for (let i = 0; i < 5; i++) {
       const d = packDialog(); if (!d) return;
-      const done = byText(d, 'button', /^Done$/), skip = byText(d, 'button', /^Skip$/);
-      if (usable(done)) { await pause(700, 1200); done.click(); }
+      const done = byText(d, 'button', /^Done$/), skip = byText(d, 'button', /^Skip$/), flip = byText(d, 'button', FLIP_ALL_RE);
+      if (usable(done)) { await pause(700, 1200); if (packDialog()) done.click(); }
       else if (usable(skip)) { await pause(300, 600); skip.click(); }
+      else if (usable(flip)) { await pause(400, 800); flip.click(); }   // v9.4: flip first; the next pass finds Done
       else document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
       await sleep(rnd(600, 900));
     }
   }
   async function reveal() {
     const t0 = Date.now();
+    let flippedAt = 0;
     while (packDialog()) {
       if (Date.now() - t0 > 60e3) { await closeDialog('reveal took over 60s'); break; }
       const d = packDialog();
       const done = byText(d, 'button', /^Done$/);
-      if (usable(done)) { await pause(900, 1500); if (packDialog()) done.click(); await sleep(rnd(500, 800)); continue; }
+      if (usable(done)) {
+        await pause(900, 1500);
+        if (flippedAt && Date.now() - flippedAt < REVEAL_GUARD_MS + 250) await sleep(REVEAL_GUARD_MS + 250 - (Date.now() - flippedAt));
+        const d2 = packDialog(); if (!d2) break;
+        const done2 = byText(d2, 'button', /^Done$/);
+        if (usable(done2)) done2.click();
+        await sleep(rnd(500, 800)); continue;
+      }
       const skip = byText(d, 'button', /^Skip$/);
       if (usable(skip)) { await pause(400, 800); skip.click(); await sleep(rnd(400, 700)); continue; }
+      const flip = byText(d, 'button', FLIP_ALL_RE);
+      if (usable(flip)) { await pause(500, 1100); if (packDialog() && usable(flip)) { flip.click(); flippedAt = Date.now(); } await sleep(rnd(300, 600)); continue; }
       await sleep(200);
     }
   }
@@ -2199,7 +2222,7 @@
     setTimeout(loop, rnd(2500, 4000));
   }
   if (typeof window !== 'undefined' && window.__GDAO_TEST__) {
-    window.__gdao = { SCRIPT_VERSION, VIA_LOADER, cfg, S, stats, verCmp, parseMetaVersion, checkForUpdate, tryReloadNow, isIdle, loadUpd, saveUpd, maybeClearUpdateGuard, updateNotice, UPDATE_URL, UPD_LS, RELOAD_MAX, RELOAD_RETRY_MS, UPDATE_EVERY_MS, SIGNED_POLL_MS, CHANCE_MAX_AGE, inDailyDropWindow, nextSignedDelay, signedPollMinGap, trackReleases, releaseRate, releaseActive, chanceMaxAge, rollChanceEvery, logNormalBetween, openPaceDelay, isSignedPickUrgent, upcomingFromPolls, scheduleFromPolls, maybeRefreshSigned, utcMidnight, nextUtcMidnight, fmtCheckTime, lastCheckTitle, applyRemoteVersion, saveForDecision, orphanReadyText, orphanReadyEntries, maxOrbsInWindow, readyCardOfPick, SAVE_DEFAULT_MS, parseChaseCards, normName, nameMatchesChase, findActiveChase, pickBestPackForTarget, CHASE_ODDS_BAND, pickPaidPackFrom, versionTable, packPointsEV, buildOwnership, ownAdd, marginalGain, printTotalSorted, pointsTable, choosePointsPack, chooseBestPointsPack, chooseAffordablePack, historyEV, fmtEvTable, blendWeights, completionStats, blendWhy, bonusOf, onProgress, pickWhyText, signedOwnedCount, signedPullCard, signedMarginalForEntry, unsignedMarginalForEntry, splitReadySigned, readySignedPerOrb, ownedSignedPerOrb, applyReadySignedValue, applyOwnedSignedValue, DUPE_WEIGHT, NEW_CARD_BONUS, currentPoints, onCollection, onPulledForEV, encodeTabs, decodeTabs, contentsStale, crawlContents, maybeSyncCollection, ensureFreshForOpen, PAID_COL_MAX_AGE, PAID_SIGNED_MAX_AGE, SWITCH_MARGIN, EV_FLOOR, copyScore, printKey };
+    window.__gdao = { SCRIPT_VERSION, VIA_LOADER, cfg, S, stats, verCmp, parseMetaVersion, checkForUpdate, tryReloadNow, isIdle, loadUpd, saveUpd, maybeClearUpdateGuard, updateNotice, UPDATE_URL, UPD_LS, RELOAD_MAX, RELOAD_RETRY_MS, UPDATE_EVERY_MS, SIGNED_POLL_MS, CHANCE_MAX_AGE, inDailyDropWindow, nextSignedDelay, signedPollMinGap, trackReleases, releaseRate, releaseActive, chanceMaxAge, rollChanceEvery, logNormalBetween, openPaceDelay, isSignedPickUrgent, upcomingFromPolls, scheduleFromPolls, maybeRefreshSigned, utcMidnight, nextUtcMidnight, fmtCheckTime, lastCheckTitle, applyRemoteVersion, saveForDecision, orphanReadyText, orphanReadyEntries, maxOrbsInWindow, readyCardOfPick, SAVE_DEFAULT_MS, parseChaseCards, normName, nameMatchesChase, findActiveChase, pickBestPackForTarget, CHASE_ODDS_BAND, pickPaidPackFrom, versionTable, packPointsEV, buildOwnership, ownAdd, marginalGain, printTotalSorted, pointsTable, choosePointsPack, chooseBestPointsPack, chooseAffordablePack, historyEV, fmtEvTable, blendWeights, completionStats, blendWhy, bonusOf, onProgress, pickWhyText, signedOwnedCount, signedPullCard, signedMarginalForEntry, unsignedMarginalForEntry, splitReadySigned, readySignedPerOrb, ownedSignedPerOrb, applyReadySignedValue, applyOwnedSignedValue, DUPE_WEIGHT, NEW_CARD_BONUS, currentPoints, onCollection, onPulledForEV, encodeTabs, decodeTabs, contentsStale, crawlContents, maybeSyncCollection, ensureFreshForOpen, PAID_COL_MAX_AGE, PAID_SIGNED_MAX_AGE, SWITCH_MARGIN, EV_FLOOR, copyScore, printKey, reveal, closeDialog, packDialog, selectPack, openBtn };
   }
   document.addEventListener('gd-loader-updated', (e) => { if (S.booted) onLoaderUpdated(e); else S.pendingLoaderUpdate = e; });
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', boot); else boot();
