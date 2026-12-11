@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         GD Gacha - Auto Opener (Points + Signed)
 // @namespace    http://tampermonkey.net/
-// @version      9.4
-// @description  v9.4 (reveal: Flip all → Done): opens the pack with the highest real leaderboard points per orb for YOUR collection (score.ts 1/√n per copy group, including ready signed cards at their marginal value). No signed-card or i n j u r y priority unless you turn it on under Advanced. New/rare-card mix is also an advanced override, off by default. New panel. Optional duplicate selling stays OFF.
+// @version      9.5
+// @description  v9.5 (Dec 11 2026 market/trade-in update: Rules/TOS gate pause, live pack-odds rescale for lucky hour / Extreme mythic change, read-only trade-in + Exchange price check, orb-cap guard at 70–80% of the 5,000 cap): opens the pack with the highest real leaderboard points per orb for YOUR collection (score.ts 1/√n per copy group, including ready signed cards at their marginal value). No signed-card or i n j u r y priority unless you turn it on under Advanced. New/rare-card mix is also an advanced override, off by default. New panel. Optional duplicate selling stays OFF.
 // @match        https://gachagd.com/*
 // @grant        none
 // @run-at       document-start
@@ -59,6 +59,25 @@
    after a short human-like pause when neither Done nor Skip is shown, then clicks Done once it appears (waiting out the 600 ms guard, re-checking the label
    right before the click). packDialog() also recognises a pack window by its "Flip all" button, and the close-window fallback tries "Flip all" before Escape.
    No pack-selection change, no new requests.
+   v9.5: site update Dec 11 2026 (index-DbOaScUi.js: Market/Exchange, auctions, trade-ins, Rules/TOS agreement, lucky hour, Extreme mythic odds ×2).
+   - Orb cap guard: refill stops at the cap (site: "Orbs refill over time to 5,000"); default 5000, replaced by wallet.cap from the site's own
+     wallet reply. Above a guard line of 70–80% of the cap (re-rolled every 30–90 min) the opener skips its rest breaks and keeps opening even
+     below the points floor, so regen is never wasted at the cap.
+   - Rules/TOS gate: the site now shows a "Rules" box (two "I agree…" checkboxes + Continue) and makes the page inert until you agree. The opener
+     NEVER ticks or clicks it. While it is up, the opener pauses (no clicks, no API reads of its own) and the panel says "Agree to Rules/TOS once".
+     An open/API error that mentions agreeing to the rules/terms does the same instead of counting as a site outage.
+   - Maintenance page ("GD Gacha · Maintenance"): the panel says so instead of "Go to the Home page"; the site's own page reloads itself when it is back.
+   - Pack odds: each cached pack card list now remembers the pack-level rarity odds it was read under. If /api/packs later shows different odds
+     (lucky hour, or the doubled Extreme mythic odds), the cached per-card chances are rescaled per rarity to the live odds right away, and the
+     cache key moved to v2 so every pack's card list is re-read once after this update. Static fallback for Extreme raised to 0.361 pts/orb.
+   - Trade-ins / market buys / bulk sells change your cards, so any successful POST to /api/trade-in*, /api/market* or a multi-card sell marks the
+     collection stale and it is re-read before the next paid open (was: up to an hour later).
+   - Read-only "Trade-in & Exchange check" panel section: from your own collection it shows what "Trade in duplicates" would cost in points
+     (1/√n weighting) versus the trade-in value the site quotes (read passively when you open the trade-in box), and the most you should pay on the
+     Exchange for a card you don't own, per rarity, at your current best pts/orb. It never trades, buys, bids, lists or sells.
+   - Optional seller (still OFF by default): "Recent pulls" can now be a <section>; a Sell button that pays MORE than quick-sell (an Exchange buy
+     order) is accepted if the confirm box shows the same price; vintage/signed/special stay protected (auction-only on the site now).
+   - Trade-in style packs (id/name containing "trade") are never treated as free or paid packs to open.
 */
 
 
@@ -122,7 +141,7 @@
       if (typeof window !== 'undefined' && window.__gdOpenerVersion) return String(window.__gdOpenerVersion);
       if (typeof GM_info !== 'undefined' && GM_info.script && GM_info.script.version) return String(GM_info.script.version);
     } catch (e) {}
-    return '9.4';
+    return '9.5';
   })();
   function fmtCheckTime(ts) {
     try { return new Date(ts).toLocaleTimeString('en-US', { timeZone: 'America/New_York', hour: 'numeric', minute: '2-digit' }); } catch (e) { return ''; }
@@ -282,6 +301,7 @@
         S.lastOpen = { ok: res.ok && !!cards, status: res.status, error: j && typeof j === 'object' ? (j.error || j.message || null) : null };
         S.openSeq++;
         if (j && j.wallet) S.wallet = j.wallet;
+        if (!cards && S.lastOpen.error && AGREE_ERR_RE.test(String(S.lastOpen.error))) { S.agreeHintAt = Date.now(); S.lastOpen.agree = true; }
         if (!cards) { if (res.status < 500 && res.status !== 429) warn(`open → HTTP ${res.status}`, j); return paint(); }
         siteHealthy();
         const id = decodeURIComponent(path.split('/')[3]);
@@ -311,11 +331,19 @@
         paint();
       } else if (method === 'POST' && path === '/api/cards/sell') {
         onSellResponse(res, j && typeof j === 'object' ? j : null);
+        if (res.ok && j && Array.isArray(j.sold) && (j.sold.length > 1 || !S.sellArm)) markCollectionStale('cards sold on the site');
+      } else if (res.ok && method === 'POST' && /^\/api\/(trade-in|market)(\/|$)/.test(path)) {
+        markCollectionStale(path.startsWith('/api/trade-in') ? 'trade-in' : 'market');   // v9.5: cards changed hands
+        if (path.startsWith('/api/trade-in') && j && Array.isArray(j.cards)) log(`trade-in done on the site: got ${j.cards.length} card(s)`);
+      } else if (method === 'GET' && /^\/api\/trade-in(\/duplicates)?$/.test(path) && j && typeof j === 'object') {
+        onTradeInRead(path, j);
       } else if (method === 'GET' && path === '/api/wishlist') {
         const a = Array.isArray(j) ? j : (j && (j.keys || j.wishlist || j.items)) || [];
         if (Array.isArray(a)) S.favs = new Set(a.map((o) => String(o && typeof o === 'object' ? (o.key ?? o.id) : o)));
       } else if (!j || typeof j !== 'object') {
         return;
+      } else if (!res.ok && (res.status === 403 || res.status === 409 || res.status === 451) && AGREE_ERR_RE.test(String(j.error || j.message || ''))) {
+        S.agreeHintAt = Date.now();
       } else if (method === 'GET' && path === '/api/collection') {
         onCollection(j);
       } else if (method === 'GET' && path === '/api/gallery/progress' && !/[?&]player=/.test(url || '')) {
@@ -348,10 +376,30 @@
   const selectedName = () => txt($('[class*="_pack-info_"] h2') || carousel()?.parentElement?.querySelector('h2'));
   const isFront = (name) => selectedName() === name || /(^|\s)_front_/.test(packBtn(name)?.parentElement?.className || '');
   const openBtn = () => byText(document, 'button', /^Open\s*·/);
+  // v9.5: Rules/TOS agreement box (site Dec 11 2026): role=dialog with "I agree to the Rules" + "I agree to the Terms of Service…" checkboxes and a
+  // Continue button; #container gets `inert` until you agree. The opener never interacts with it.
+  const AGREE_RE = /I agree to the (Rules|Terms of Service)/i;
+  function agreeGate() {
+    return $$('[role="dialog"]').some((d) => !d.closest('#' + HUD_ID) && shown(d) && AGREE_RE.test(txt(d)) && $$('input[type="checkbox"]', d).length >= 1);
+  }
+  const AGREE_ERR_RE = /\b(agree|agreement|accept)\b.*\b(rules|terms|tos)\b|\b(rules|terms|tos)\b.*\b(agree|accept)/i;
+  const inMaintenance = () => /maintenance/i.test(document.title || '') && !carousel();
+  const isTradePack = (p) => !!p && (p.tradeIn === true || /trade[\s_-]?in/i.test(String(p.id || '') + ' ' + String(p.name || '')));
   function balance() {
     const t = txt($('[data-wallet]')).replace(/[^\d]/g, '');
     return t ? Number(t) : S.wallet ? Math.floor(S.wallet.balance) : null;
   }
+  // v9.5 orb-cap guard. Refill stops at the cap ("Orbs refill over time to 5,000", site tour text Dec 11 2026); every orb of regen
+  // past it is lost. Default 5000, replaced by wallet.cap from the site's own /api/wallet reply when present. Once the balance
+  // passes a guard line (70–80% of the cap, re-rolled every ~30–90 min) the opener treats the wallet as full: no breaks, keeps
+  // opening even below the points floor, so the balance is pulled back down well before the cap.
+  const ORB_CAP_DEFAULT = 5000;
+  function orbCap() { const c = S.wallet && Number(S.wallet.cap); return c > 0 ? c : ORB_CAP_DEFAULT; }
+  function capGuardLine(now = Date.now()) {
+    if (!S.capGuard || now > S.capGuard.until) S.capGuard = { f: rnd(0.70, 0.80), until: now + rnd(30, 90) * 60e3 };
+    return Math.round(orbCap() * S.capGuard.f);
+  }
+  function nearCap() { const b = balance(); return b != null && b >= capGuardLine(); }
   function orbEta(target) {
     const w = S.wallet, bal = balance();
     if (bal == null || bal >= target) return 0;
@@ -371,17 +419,17 @@
   function freePacks() {
     const now = Date.now();
     return (S.packs || [{ id: 'daily', name: 'Daily', price: 0, daily: true }])
-      .filter((p) => !p.retired && !p.price && (p.daily || p.once) && (!p.from || Date.parse(p.from) <= now) && (!p.until || Date.parse(p.until) > now))
+      .filter((p) => !p.retired && !p.price && (p.daily || p.once) && !isTradePack(p) && (!p.from || Date.parse(p.from) <= now) && (!p.until || Date.parse(p.until) > now))
       .sort((a, b) => Number(!!b.once) - Number(!!a.once));
   }
-  const paidPacks = () => (S.packs || []).filter((p) => p.price > 0 && packLive(p));
+  const paidPacks = () => (S.packs || []).filter((p) => p.price > 0 && packLive(p) && !isTradePack(p));
 
   // === BEGIN v8 pick ===
   // v9.3: one definition of "this pack can be opened right now": not retired, started (from) and not past its until time.
   function packLive(p, now = Date.now()) { return !!p && !p.retired && (!p.until || Date.parse(p.until) > now) && (!p.from || Date.parse(p.from) <= now); }
   const SIGNED_LAMBDA = 5;                 // pack score = pts/orb + λ × signed EV/orb (official first-copy score)
   const BALANCED_FLOOR = 0.65;             // Balanced: at most ~35% pts/orb loss vs Easy & Medium
-  const PACK_PTS = { 'easy-medium': 0.8551843, 'hard-insane': 0.5701634, 'demon': 0.5522629, 'extreme': 0.3507347, 'list': 0.3333069, 'udl': 0.2602153, 'top10': 0.0922014 };
+  const PACK_PTS = { 'easy-medium': 0.8551843, 'hard-insane': 0.5701634, 'demon': 0.5522629, 'extreme': 0.3606432, 'list': 0.3333069, 'udl': 0.2602153, 'top10': 0.0922014 };
   const CHANCE_MAX_AGE = 8 * 60e3;       // Human pacing off (and v8.0–8.5 default)
   const SIGNED_POLL_MS = 60e3;            // Human pacing off. On: 120–180s, or 20–40s in the daily drop window.
 
@@ -480,6 +528,7 @@
     if (S.opensUntilBreak == null) S.opensUntilBreak = Math.round(rnd(25, 60));
     S.opensUntilBreak--;
     let ms;
+    if (S.opensUntilBreak <= 0 && nearCap()) { S.opensUntilBreak = Math.round(rnd(3, 8)); }   // v9.5: never rest with a nearly full wallet
     if (S.opensUntilBreak <= 0) {
       S.opensUntilBreak = Math.round(rnd(25, 60));
       ms = rnd(20e3, 90e3);
@@ -686,7 +735,7 @@
     const adj = applyReadySignedValue(S.evBase, { packs: S.packs, signed: S.signedList, chances: S.cardChance, own: S.own, stockRule: cfg.stockRule, now });
     S.evRows = adj.rows; S.signedSkip = adj.skipped;
     const bal = balance();
-    const atCap = !!(S.wallet && S.wallet.cap != null && bal != null && bal >= S.wallet.cap);
+    const atCap = bal != null && bal >= capGuardLine();   // v9.5: guard line below the cap, not the cap itself
     const ch = (cfg.goal === 'points' || !cfg.goal)
       ? chooseBestPointsPack(S.evRows, { atCap })
       : choosePointsPack(S.evRows, S.ptsCurrent, { atCap });
@@ -763,6 +812,7 @@
     refreshPick();
   }
   async function apiGet(path) {
+    if (agreeGate()) throw new Error('waiting for Rules/TOS agreement');   // v9.5: no reads of our own until you agree on the site
     const res = await origFetch(path, { credentials: 'same-origin', cache: 'no-cache' });
     if (!res.ok) throw new Error('HTTP ' + res.status);
     return res.json();
@@ -1065,6 +1115,20 @@
     return { overall: denom ? (own ? Math.min(own.cards.size, denom) : 0) / denom : null, inPacks: all.size ? have.size / all.size : null, per, catalog: denom };
   }
   const packCost = (p) => (PACK_COST && PACK_COST[p.id] > 0 ? PACK_COST[p.id] : p.price);
+  // v9.5: a cached card list was read under the pack's rarity odds at that time. If /api/packs now shows other odds (lucky hour, the Dec 11 Extreme
+  // mythic ×2), scale each rarity's per-card chances by live/cached. Rarities the cache has no cards for can't be added (noted).
+  function rescaleTabs(tabs, cachedOdds, liveOdds) {
+    if (!tabs || !cachedOdds || !liveOdds || typeof liveOdds !== 'object') return { tabs, changed: false, missing: [] };
+    let changed = false; const out = {}, missing = [];
+    for (const r of Object.keys(tabs)) {
+      const a = Number(cachedOdds[r]), b = Number(liveOdds[r]);
+      const f = a > 0 && b >= 0 && isFinite(b) ? b / a : 1;
+      if (Math.abs(f - 1) > 1e-9) changed = true;
+      out[r] = f === 1 ? tabs[r] : tabs[r].map((x) => [x[0], x[1], x[2] * f]);
+    }
+    for (const r of Object.keys(liveOdds)) if (Number(liveOdds[r]) > 0 && !(tabs[r] && tabs[r].length) && !(Number(cachedOdds[r]) > 0)) missing.push(r);
+    return { tabs: out, changed, missing };
+  }
   // one row per paid pack: pts per open, pts per orb, and where the number came from (site odds / history estimate / static / unknown)
   function pointsTable({ packs, contents, own, vt, history, now, weights }) {
     const rows = [];
@@ -1073,8 +1137,11 @@
       const cost = packCost(p); let ev = null, score = null, src = 'unknown', note = '', parts = null;
       const c = contents && contents[p.id];
       if (c && c.tabs && Object.keys(c.tabs).length) {
-        const r = packPointsEV({ size: p.size || c.size, tabs: c.tabs }, own, vt, weights); ev = r.ev; score = weights ? r.score : r.ev; parts = r; src = vt.estimated ? 'odds~' : 'odds';
+        const rs = rescaleTabs(c.tabs, c.odds, p.odds);
+        const r = packPointsEV({ size: p.size || c.size, tabs: rs.tabs }, own, vt, weights); ev = r.ev; score = weights ? r.score : r.ev; parts = r; src = vt.estimated ? 'odds~' : 'odds';
         if (r.unknown) note = `${r.unknown} cards with unknown rarity skipped`;
+        if (rs.changed) note = (note ? note + '; ' : '') + 'cached card chances rescaled to the live pack odds';
+        if (rs.missing.length) note = (note ? note + '; ' : '') + `no cached cards for ${rs.missing.join('/')}`;
         if (p.guaranteeChances || p.lastGolden) note = (note ? note + '; ' : '') + 'guarantee/golden slot not modelled';
       } else {
         const h = history && history[p.id];
@@ -1131,6 +1198,82 @@
     return `${pct(p.newPts)}% new-print points · ${pct(p.bonus)}% new/rare bonus · ${pct(p.dupePts)}% dupes · ${(100 * p.pNew).toFixed(0)}% of pulls new`;
   }
   const fmtEvTable = (rows) => rows.map((r) => `${r.name} ${r.perOrb == null ? '?' : r.perOrb.toFixed(3)}${r.est ? '~' : ''}`).join(' · ');
+  // === BEGIN v9.5 trade-in & Exchange check (read-only: never trades, buys, bids, lists or sells) ===
+  // Site (TradeInArc, Dec 11 2026): a standard card trades in for min(points, cap·orbs) pts, a vintage for 1.5·cap·orbs; the trade-in pack is tilted
+  // so its cards' expected first-copy score totals the value. "Trade in duplicates" keeps one copy of each version plus vintage, signed, favourites.
+  // cap comes from the site (/api/trade-in caps); 0.75 ("standard cards trade in for 75% value") is only our estimate until the site quotes it.
+  const TRADE_CAP_GUESS = 0.75;
+  function removeValues(sortedDesc, vals) {   // drop the given values (lowest matching copies first)
+    const a = sortedDesc.slice();
+    for (const v of vals) { const i = a.lastIndexOf(v); if (i >= 0) a.splice(i, 1); }
+    return a;
+  }
+  function tradeInPlan(cards, favs, now = Date.now()) {
+    const byVer = new Map(), groups = new Map();
+    for (const c of cards || []) {
+      if (!c || !c.rarity) continue;
+      const v = copyScore(c);
+      if (v > 0) { const k = printKey(c); (groups.get(k) || groups.set(k, []).get(k)).push(v); }
+      if (c.signature) continue;
+      const vk = printKey(c) + '|' + (c.series ?? 1);
+      (byVer.get(vk) || byVer.set(vk, []).get(vk)).push(c);
+    }
+    const spares = [];
+    for (const g of byVer.values()) {
+      if (g.length < 2) continue;
+      g.sort((a, b) => copyScore(b) - copyScore(a));
+      for (const c of g.slice(1)) {
+        if (c.artistCopy || c.valueless || c.misprint || c.unsellable) continue;
+        if (c.heldUntil && Date.parse(c.heldUntil) > now) continue;
+        if (favs && favs.has(String(c.key))) continue;
+        spares.push(c);
+      }
+    }
+    const rm = new Map();
+    let orbs = 0, valueEst = 0;
+    for (const c of spares) {
+      const sc = copyScore(c), pr = sellPrice(c);
+      (rm.get(printKey(c)) || rm.set(printKey(c), []).get(printKey(c))).push(sc);
+      orbs += pr; valueEst += Math.min(sc, TRADE_CAP_GUESS * pr);
+    }
+    let loss = 0;
+    for (const [k, vals] of rm) {
+      const all = (groups.get(k) || []).slice().sort((a, b) => b - a);
+      loss += printTotalSorted(all) - printTotalSorted(removeValues(all, vals));
+    }
+    return { n: spares.length, loss, orbs, valueEst };
+  }
+  // share of a pack's first-copy points that are still worth full points to you (new prints) — used to discount trade-in cards
+  function newShareOf(row, contents, vt) {
+    const c = row && contents && contents[row.id];
+    if (!c || !c.tabs || !(row.ev > 0)) return null;
+    const all = packPointsEV({ size: c.size, tabs: c.tabs }, buildOwnership([]), vt).ev;
+    return all > 0 ? Math.min(1, row.ev / all) : null;
+  }
+  // most orbs worth paying on the Exchange for one copy you don't own yet, at your current best pts/orb (standard version)
+  function exchangeCeilings(bestPtsPerOrb) {
+    if (!(bestPtsPerOrb > 0)) return null;
+    const out = {};
+    for (const r of EV_RARITIES) out[r] = copyScore({ rarity: r, modifiers: [] }) / bestPtsPerOrb;
+    return out;
+  }
+  function tradeAdvice() {
+    if (!S.colKnown || !S.ownedCards) return null;
+    const now = Date.now();
+    if (!S.tradePlan || S.tradeDirty || now - (S.tradePlanAt || 0) > 60e3) {
+      S.tradePlan = tradeInPlan(S.ownedCards, S.favs, now); S.tradePlanAt = now; S.tradeDirty = false;
+    }
+    const plan = S.tradePlan, ch = S.ptsChoice, best = ch && ch.row;
+    const bestPts = best ? (best.ptsPerOrb ?? best.perOrb) : null;
+    const share = best ? newShareOf(best, S.contents, S.vt || versionTable(S.modOdds, S.shownOdds)) : null;
+    const q = S.tradeQuote && now - S.tradeQuote.at < 30 * 60e3 && S.tradeQuote.value != null ? S.tradeQuote : null;
+    const value = q ? q.value : plan.valueEst;
+    const f = share != null ? share : 0.8;
+    const gain = value * f;
+    return { plan, value, quoted: !!q, quoteAt: q ? q.at : 0, share: f, shareEst: share == null, gain, net: gain - plan.loss,
+      sellPts: bestPts ? plan.orbs * bestPts : null, sellNet: bestPts ? plan.orbs * bestPts - plan.loss : null, ceil: exchangeCeilings(bestPts), bestPts };
+  }
+  // === END v9.5 trade-in & Exchange check ===
   // === END v8.9 points EV ===
   // === END v8 pick ===
 
@@ -1206,6 +1349,7 @@
     const t = toast() !== before ? toast() : '';
     warn(`${p.name} failed: ${t || 'no message'}${S.lastOpen ? ` (HTTP ${S.lastOpen.status}${S.lastOpen.error ? ', ' + S.lastOpen.error : ''})` : ''}`);
     if (/signed out/i.test(t)) S.signedOut = true;
+    if (S.lastOpen?.agree || AGREE_ERR_RE.test(t) || agreeGate()) { S.agreeHintAt = S.agreeHintAt || Date.now(); if (packDialog()) await closeDialog('agreement needed'); return 'failed'; }
     if (/slow down/i.test(t) && Date.now() > S.slowUntil) slowDown();
     if (/error 5\d\d|no connection|timed out|couldn't confirm/i.test(t) && Date.now() > S.downUntil) siteDown(t.replace(/^.*·\s*/, ''));
     S.fails++;
@@ -1319,7 +1463,7 @@
   }
   const drop = (c) => { S.queue = S.queue.filter((q) => q.uid !== c.uid); S.queued.delete(c.uid); };
 
-  const lastPullRows = () => $$('aside[class*="_last-pull_"] button[class*="_pull-row_"]');
+  const lastPullRows = () => $$('[class*="_last-pull_"] button[class*="_pull-row_"]');   // v9.5: <aside> or <section>
   const viewer = () => $$('[role="dialog"]').find((d) => d.querySelector('article[data-key]') && byText(d, 'button', /^Close$/));
   const confirmBox = () => $$('[role="alertdialog"]').find((d) => byText(d, 'button', /^Cancel$/));
   const num = (s) => { const m = /([\d][\d,]*\.?\d*)\s*(k)?/i.exec(String(s || '')); if (!m) return NaN; return parseFloat(m[1].replace(/,/g, '')) * (m[2] ? 1000 : 1); };
@@ -1544,10 +1688,10 @@
       if (v.name !== c.name) bad = `viewer shows "${v.name}"`;
       else if (v.favOn) { S.favs.add(String(c.key)); bad = 'favourited'; }
       else if (!v.sellBtn || !usable(v.sellBtn)) bad = 'no Sell button (unsellable?)';
-      else if (v.price !== p2) bad = `price mismatch (button ${v.price}, computed ${p2})`;
+      else if (!(v.price >= p2)) bad = `price mismatch (button ${v.price}, quick-sell ${p2})`;   // v9.5: an Exchange buy order may pay more
       else if (!(v.shownPts >= 0) ) bad = 'score not readable';
       else if (Math.abs(v.shownPts - s2) > 0.15 + 0.01 * s2) bad = `score mismatch (site ${v.shownPts}, computed ${s2.toFixed(1)})`;
-      else if (!wantsToSell(c, p2, v.shownPts, S.verCount.get(c.ver)||0)) bad = `not +EV (${p2} orbs ≈ ${(p2 * EM_PTS_PER_ORB).toFixed(1)} pts, this copy adds ${dupMarginal(v.shownPts, S.verCount.get(c.ver)||0).toFixed(1)} pts)`;
+      else if (!wantsToSell(c, v.price, v.shownPts, S.verCount.get(c.ver)||0)) bad = `not +EV (${p2} orbs ≈ ${(p2 * EM_PTS_PER_ORB).toFixed(1)} pts, this copy adds ${dupMarginal(v.shownPts, S.verCount.get(c.ver)||0).toFixed(1)} pts)`;
       if (bad) { warn(`not selling ${c.name}: ${bad}`); drop(c); await closeViewer(); return rnd(1500, 2500); }
       // 4) Sell · N → the site's own confirm box; it must say how many copies are left after
       await pause(500, 1200); v.sellBtn.click();
@@ -1555,8 +1699,8 @@
       if (!cb) { warn('no confirm box after Sell'); await closeViewer(); return rnd(1500, 2500); }
       const title = txt($('[class*="_title_"]', cb)) || txt(cb), note = txt($('[class*="_note_"]', cb));
       const left = /(\d+)\s+left after/i.exec(note), cp = num(title.replace(/^Sell for/i, ''));
-      if (!left || Number(left[1]) < 1 || cp !== p2) {
-        warn(`cancel: confirm says "${title}" / "${note}" (need ≥1 left after, price ${p2})`);
+      if (!left || Number(left[1]) < 1 || cp !== v.price) {
+        warn(`cancel: confirm says "${title}" / "${note}" (need ≥1 left after, price ${v.price})`);
         if (!left) { S.verCount.set(c.ver, 1); drop(c); }
         await closeViewer(); return rnd(1500, 2500);
       }
@@ -1598,7 +1742,7 @@
   }
 
   // ───────────────────────── v8.9: pack odds cache, pull history, collection sync ─────────────────────────
-  const CT_LS = 'gdao:contents:v1', PH_LS = 'gdao:pullhist:v1';
+  const CT_LS = 'gdao:contents:v2', PH_LS = 'gdao:pullhist:v1';   // v9.5: v2 = remembers the pack odds each list was read under (forces one re-read after the Dec 11 odds change)
   function encodeTabs(tabs) {
     const o = {};
     for (const r of Object.keys(tabs || {})) {
@@ -1616,14 +1760,14 @@
   function loadContents() {
     try {
       const j = JSON.parse(localStorage.getItem(CT_LS) || '{}') || {}, out = {};
-      for (const id of Object.keys(j)) out[id] = { at: j[id].at || 0, cardCount: j[id].cardCount, size: j[id].size, tabs: decodeTabs(j[id].tabs) };
+      for (const id of Object.keys(j)) out[id] = { at: j[id].at || 0, cardCount: j[id].cardCount, size: j[id].size, odds: j[id].odds || null, tabs: decodeTabs(j[id].tabs) };
       return out;
     } catch (_) { return {}; }
   }
   function saveContents() {
     try {
       const o = {};
-      for (const id of Object.keys(S.contents || {})) { const c = S.contents[id]; o[id] = { at: c.at, cardCount: c.cardCount, size: c.size, tabs: encodeTabs(c.tabs) }; }
+      for (const id of Object.keys(S.contents || {})) { const c = S.contents[id]; o[id] = { at: c.at, cardCount: c.cardCount, size: c.size, odds: c.odds || null, tabs: encodeTabs(c.tabs) }; }
       localStorage.setItem(CT_LS, JSON.stringify(o));
     } catch (e) { if (!S.ctSaveWarned) { S.ctSaveWarned = true; warn('pack odds cache did not fit in localStorage; keeping it in memory for this tab'); } }
   }
@@ -1647,6 +1791,7 @@
     if (!c || !c.tabs || !Object.keys(c.tabs).length) return true;
     const age = now - (c.at || 0);
     if (age > CONTENTS_MAX_AGE) return true;
+    if (p.odds && c.odds && JSON.stringify(p.odds) !== JSON.stringify(c.odds) && age > CONTENTS_RECHECK_AGE) return true;   // v9.5: odds moved for good
     return p.cardCount != null && c.cardCount != null && c.cardCount !== p.cardCount && age > CONTENTS_RECHECK_AGE;
   }
   const crawlPause = () => sleep(cfg.humanPace !== false ? rnd(2500, 6000) : rnd(700, 1400));
@@ -1676,7 +1821,7 @@
           }
           tabs[tab] = rows;
         }
-        S.contents[p.id] = { at: Date.now(), cardCount: p.cardCount, size: p.size, tabs };
+        S.contents[p.id] = { at: Date.now(), cardCount: p.cardCount, size: p.size, odds: p.odds && typeof p.odds === 'object' ? { ...p.odds } : null, tabs };
         saveContents(); S.evDirty = true; done++;
         log(`pack odds read: ${p.name} — ${Object.values(tabs).reduce((t, r) => t + r.length, 0)} cards`);
         await crawlPause();
@@ -1687,6 +1832,20 @@
       S.crawlNote = 'Pack odds read failed — retrying in 10 min (using estimates meanwhile)';
       S.crawlRetryAt = Date.now() + 10 * 60e3;
     } finally { S.crawling = false; }
+  }
+  // v9.5: trade-ins, market buys and bulk sells change your cards; re-read the collection before the next paid open
+  function markCollectionStale(why) {
+    S.colAt = 0; S.colRetryAt = 0; S.evDirty = true;
+    log(`collection changed on the site (${why}) — re-reading it before the next paid open`);
+  }
+  function onTradeInRead(path, j) {
+    if (path === '/api/trade-in/duplicates') {
+      const v = Number(j.value), n = Number(j.n);
+      S.tradeQuote = { at: Date.now(), value: isFinite(v) ? v : null, n: isFinite(n) ? n : null, odds: !!j.odds };
+    } else {
+      S.tradeInfo = { at: Date.now(), caps: j.caps || null, rows: Array.isArray(j.rows) ? j.rows.length : null, kinds: Array.isArray(j.kinds) ? j.kinds.length : null };
+    }
+    S.tradeDirty = true;
   }
   async function maybeSyncCollection() {
     const now = Date.now();
@@ -1731,6 +1890,10 @@
   async function step() {
     S.nextAt = 0;
     if (OLD_HUDS.some((id) => document.getElementById(id))) return setStatus('An older GD auto script is running — disable it in Tampermonkey', 'bad'), 5000;
+    if (inMaintenance()) return setStatus('Site maintenance — the page reloads itself when gachagd is back', 'idle'), 15000;
+    // v9.5: Rules/TOS gate. Never ticked or clicked by the script; everything waits until you agree once on the site.
+    if (agreeGate()) { S.agreeSeenAt = Date.now(); S.agreeHintAt = 0; return setStatus('Agree to Rules/TOS once: tick both boxes and press Continue in the site\'s Rules box. The opener never clicks it and is paused until then.', 'warn'), 3000; }
+    if (S.agreeHintAt && Date.now() - S.agreeHintAt < 5 * 60e3) return setStatus('The site says you need to agree to its Rules/TOS — reload the page and accept once. The opener never clicks it.', 'warn'), 5000;
     if (!onHome()) return setStatus('Go to the Home page to open packs', 'idle'), 3000;
     if (S.signedOut || signedOutUi()) { if (S.signedOut) { cfg.running = false; save(); } return setStatus('Signed out — sign in, then press Start', 'bad'), 3000; }
     if (!cfg.running) return setStatus('Paused', 'idle'), 1000;
@@ -1963,6 +2126,10 @@
 #${HUD_ID} .risk{flex:1;font-size:9.5px;color:#6b7080;line-height:1.3}
 #${HUD_ID} .go{border:0;border-radius:10px;padding:7px 16px;font-weight:700;cursor:pointer;background:var(--acc);color:#1a1200}
 #${HUD_ID} .go.paused{background:#34d399;color:#04210f}
+#${HUD_ID} .trd div{font-size:10.5px;line-height:1.4;margin:2px 0;color:#b9bdc9}
+#${HUD_ID} .trd b{color:#e6e8ee}
+#${HUD_ID} .trd .pos{color:#5ad19a}
+#${HUD_ID} .trd .neg{color:#f87171}
 </style>
 <div class="hd"><span class="dot" data-dot></span><span class="ttl">Auto Opener <span class="ver" title="Script version">v${SCRIPT_VERSION}</span><span class="badge ${VIA_LOADER ? 'live' : 'alone'}" data-build title="">${VIA_LOADER ? 'LIVE UPDATE' : 'standalone'}</span></span><span class="mini-sum" data-mini></span><button class="ib min" data-act="min" title="Minimise">–</button></div>
 <div class="bd">
@@ -1977,6 +2144,7 @@
     <div class="ev" data-ev></div>
   </section>
   <section><h4>Collection</h4><div class="col" data-col></div></section>
+  <section><h4>Trade-in &amp; Exchange check</h4><div class="trd" data-trade title="Read-only advice. The opener never trades, buys, bids, lists or sells here."></div></section>
   <section><h4>Signed cards</h4><div class="sig" data-signed></div><div class="orphan" data-orphan></div><div class="drop" data-drop></div></section>
   <section><h4>This session</h4>
     <div class="grid">
@@ -2166,6 +2334,23 @@
     else if (S.completion && S.completion.inPacks != null) chtml = `<div>Cards in packs<span>${(100 * S.completion.inPacks).toFixed(0)}%</span><div class="bar"><i style="width:${(100 * S.completion.inPacks).toFixed(1)}%"></i></div></div>`;
     else chtml = '<div>Reading your collection…</div>';
     html('[data-col]', chtml);
+    { let thtml = '<div>Reading your collection…</div>';
+      try {
+        const a = tradeAdvice();
+        if (a) {
+          const sg = (x) => `<span class="${x >= 0 ? 'pos' : 'neg'}">${x >= 0 ? '+' : '−'}${Math.abs(x).toFixed(0)}</span>`;
+          const lines = [];
+          if (a.plan.n) {
+            lines.push(`<div>Trade in duplicates: <b>${a.plan.n}</b> spare cop${a.plan.n === 1 ? 'y' : 'ies'} · value ${a.quoted ? `<b>${a.value.toFixed(0)} pts</b> (site quote ${fmtCheckTime(a.quoteAt)})` : `~${a.value.toFixed(0)} pts (estimate: open the site's trade-in box for the real quote)`}</div>`);
+            lines.push(`<div>You lose <b>${a.plan.loss.toFixed(0)} pts</b> of copy weighting · cards back ≈ ${a.gain.toFixed(0)} pts (${Math.round(100 * a.share)}% new-print share${a.shareEst ? ', guess' : ''}) → net ${sg(a.net)} pts</div>`);
+            if (a.sellNet != null) lines.push(`<div>Quick-selling them instead: ${Math.round(a.plan.orbs).toLocaleString()} orbs ≈ ${a.sellPts.toFixed(0)} pts at ${a.bestPts.toFixed(2)} pts/orb → net ${sg(a.sellNet)} pts</div>`);
+          } else lines.push('<div>No spare duplicates to trade in.</div>');
+          if (a.ceil) lines.push(`<div>Exchange: buy a card you don't own only below <b>C ${a.ceil.common.toFixed(1)} · U ${a.ceil.uncommon.toFixed(1)} · R ${a.ceil.rare.toFixed(0)} · E ${a.ceil.epic.toFixed(0)} · L ${Math.round(a.ceil.legendary).toLocaleString()} · M ${Math.round(a.ceil.mythic).toLocaleString()}</b> orbs (standard; foil ×3.5, full-art ×4.1). A 2nd copy is worth 71% of that.</div>`);
+          lines.push('<div>Advice only — the opener never trades, buys, bids, lists or sells here.</div>');
+          thtml = lines.join('');
+        }
+      } catch (e) { thtml = '<div>Trade-in check unavailable.</div>'; }
+      html('[data-trade]', thtml); }
     // signed: ready list first, then live-but-not-ready
     const sig = h.querySelector('[data-signed]');
     if (sig) {
@@ -2222,7 +2407,7 @@
     setTimeout(loop, rnd(2500, 4000));
   }
   if (typeof window !== 'undefined' && window.__GDAO_TEST__) {
-    window.__gdao = { SCRIPT_VERSION, VIA_LOADER, cfg, S, stats, verCmp, parseMetaVersion, checkForUpdate, tryReloadNow, isIdle, loadUpd, saveUpd, maybeClearUpdateGuard, updateNotice, UPDATE_URL, UPD_LS, RELOAD_MAX, RELOAD_RETRY_MS, UPDATE_EVERY_MS, SIGNED_POLL_MS, CHANCE_MAX_AGE, inDailyDropWindow, nextSignedDelay, signedPollMinGap, trackReleases, releaseRate, releaseActive, chanceMaxAge, rollChanceEvery, logNormalBetween, openPaceDelay, isSignedPickUrgent, upcomingFromPolls, scheduleFromPolls, maybeRefreshSigned, utcMidnight, nextUtcMidnight, fmtCheckTime, lastCheckTitle, applyRemoteVersion, saveForDecision, orphanReadyText, orphanReadyEntries, maxOrbsInWindow, readyCardOfPick, SAVE_DEFAULT_MS, parseChaseCards, normName, nameMatchesChase, findActiveChase, pickBestPackForTarget, CHASE_ODDS_BAND, pickPaidPackFrom, versionTable, packPointsEV, buildOwnership, ownAdd, marginalGain, printTotalSorted, pointsTable, choosePointsPack, chooseBestPointsPack, chooseAffordablePack, historyEV, fmtEvTable, blendWeights, completionStats, blendWhy, bonusOf, onProgress, pickWhyText, signedOwnedCount, signedPullCard, signedMarginalForEntry, unsignedMarginalForEntry, splitReadySigned, readySignedPerOrb, ownedSignedPerOrb, applyReadySignedValue, applyOwnedSignedValue, DUPE_WEIGHT, NEW_CARD_BONUS, currentPoints, onCollection, onPulledForEV, encodeTabs, decodeTabs, contentsStale, crawlContents, maybeSyncCollection, ensureFreshForOpen, PAID_COL_MAX_AGE, PAID_SIGNED_MAX_AGE, SWITCH_MARGIN, EV_FLOOR, copyScore, printKey, reveal, closeDialog, packDialog, selectPack, openBtn };
+    window.__gdao = { SCRIPT_VERSION, VIA_LOADER, cfg, S, stats, verCmp, parseMetaVersion, checkForUpdate, tryReloadNow, isIdle, loadUpd, saveUpd, maybeClearUpdateGuard, updateNotice, UPDATE_URL, UPD_LS, RELOAD_MAX, RELOAD_RETRY_MS, UPDATE_EVERY_MS, SIGNED_POLL_MS, CHANCE_MAX_AGE, inDailyDropWindow, nextSignedDelay, signedPollMinGap, trackReleases, releaseRate, releaseActive, chanceMaxAge, rollChanceEvery, logNormalBetween, openPaceDelay, isSignedPickUrgent, upcomingFromPolls, scheduleFromPolls, maybeRefreshSigned, utcMidnight, nextUtcMidnight, fmtCheckTime, lastCheckTitle, applyRemoteVersion, saveForDecision, orphanReadyText, orphanReadyEntries, maxOrbsInWindow, readyCardOfPick, SAVE_DEFAULT_MS, parseChaseCards, normName, nameMatchesChase, findActiveChase, pickBestPackForTarget, CHASE_ODDS_BAND, pickPaidPackFrom, versionTable, packPointsEV, buildOwnership, ownAdd, marginalGain, printTotalSorted, pointsTable, choosePointsPack, chooseBestPointsPack, chooseAffordablePack, historyEV, fmtEvTable, blendWeights, completionStats, blendWhy, bonusOf, onProgress, pickWhyText, signedOwnedCount, signedPullCard, signedMarginalForEntry, unsignedMarginalForEntry, splitReadySigned, readySignedPerOrb, ownedSignedPerOrb, applyReadySignedValue, applyOwnedSignedValue, DUPE_WEIGHT, NEW_CARD_BONUS, currentPoints, onCollection, onPulledForEV, encodeTabs, decodeTabs, contentsStale, crawlContents, maybeSyncCollection, ensureFreshForOpen, PAID_COL_MAX_AGE, PAID_SIGNED_MAX_AGE, SWITCH_MARGIN, EV_FLOOR, copyScore, printKey, reveal, closeDialog, packDialog, selectPack, openBtn, agreeGate, AGREE_ERR_RE, orbCap, capGuardLine, nearCap, ORB_CAP_DEFAULT, inMaintenance, isTradePack, rescaleTabs, tradeInPlan, newShareOf, exchangeCeilings, tradeAdvice, markCollectionStale, onTradeInRead, freePacks, paidPacks, lastPullRows, PACK_PTS, CT_LS };
   }
   document.addEventListener('gd-loader-updated', (e) => { if (S.booted) onLoaderUpdated(e); else S.pendingLoaderUpdate = e; });
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', boot); else boot();
