@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         GD Gacha - Auto Opener (Points + Signed)
 // @namespace    http://tampermonkey.net/
-// @version      10.2
-// @description  v10.2 (Exchange buys valued by the listing's actual version and your owned copies of that exact print; buys only when marginal pts/orb ≥ max(0.6, 1.3 × best base pack pts/orb), re-checked from a fresh collection read before each click and on the confirm box, which must show the evaluated price; per-card cap 6,000 and daily cap 14,000 orbs; looks through the site's Icon/Legendary filters; panel lists top Exchange targets and today's spend vs cap; selling always uses the +EV check, even with the 'all' policy, and never sells when the collection or best rate is unknown) · v10.1 (fix: ready signed cards no longer inflate the pack pick. In points mode the pick is pure marginal pts/orb for every pack (Easy & Medium … Extreme, List, Challenge), recomputed from your owned copies after every open, so it moves up to pricier packs on its own as duplicates drag cheap packs down. Ready signed cards are display-only (premium 0) because whether a pull of a ready card comes out signed is decided on the server and is unverified; Advanced option 'Signed value' = Off (default) / Cautious (5% × availability of the extra signed points) / Full (old best case). Selling, trade-in and Exchange thresholds always use the base pts/orb. Saving for a pricier pack gives up after 6 h and never delays a cap-guard spend) · v10.0 (fixes the stuck 'Starting…', away breaks that always resume and never waste orbs, pointer-movement clicks, duplicate selling ON by default, EV-checked Exchange buys ON by default with an orb reserve and daily caps) · v9.5.1 (fix: stuck on 'Starting…' — pack-odds reading now runs in the background with timeouts, live 'waiting on' status + Retry) · v9.5 (Dec 11 2026 market/trade-in update: Rules/TOS gate pause, live pack-odds rescale for lucky hour / Extreme mythic change, read-only trade-in + Exchange price check, orb-cap guard at 70–80% of the 5,000 cap): opens the pack with the highest real leaderboard points per orb for YOUR collection (score.ts 1/√n per copy group, including ready signed cards at their marginal value). No signed-card or i n j u r y priority unless you turn it on under Advanced. New/rare-card mix is also an advanced override, off by default. New panel. Duplicate selling and Exchange buys can each be switched off in the panel.
+// @version      10.3
+// @description  v10.3 (rarity buy orders through the site's own Market → Exchange → Buy → By rarity form with "Skip levels I have" ticked, so every fill is a level you don't own and adds its full score: legendary icon ≤2,350, legendary ≤320, mythic ≤1,365, legendary holo ≤1,300 orbs each, each capped at score ÷ max(0.6, 1.3 × best pack pts/orb); one open order per spec, ≤9,000 orbs held in orders, ≤6 orders/16,000 orbs a day, pack reserve kept, form + site quote + confirm box re-checked and a request interlock that only lets the exact armed order through). v10.2 (Exchange buys valued by the listing's actual version and your owned copies of that exact print; buys only when marginal pts/orb ≥ max(0.6, 1.3 × best base pack pts/orb), re-checked from a fresh collection read before each click and on the confirm box, which must show the evaluated price; per-card cap 6,000 and daily cap 14,000 orbs; looks through the site's Icon/Legendary filters; panel lists top Exchange targets and today's spend vs cap; selling always uses the +EV check, even with the 'all' policy, and never sells when the collection or best rate is unknown) · v10.1 (fix: ready signed cards no longer inflate the pack pick. In points mode the pick is pure marginal pts/orb for every pack (Easy & Medium … Extreme, List, Challenge), recomputed from your owned copies after every open, so it moves up to pricier packs on its own as duplicates drag cheap packs down. Ready signed cards are display-only (premium 0) because whether a pull of a ready card comes out signed is decided on the server and is unverified; Advanced option 'Signed value' = Off (default) / Cautious (5% × availability of the extra signed points) / Full (old best case). Selling, trade-in and Exchange thresholds always use the base pts/orb. Saving for a pricier pack gives up after 6 h and never delays a cap-guard spend) · v10.0 (fixes the stuck 'Starting…', away breaks that always resume and never waste orbs, pointer-movement clicks, duplicate selling ON by default, EV-checked Exchange buys ON by default with an orb reserve and daily caps) · v9.5.1 (fix: stuck on 'Starting…' — pack-odds reading now runs in the background with timeouts, live 'waiting on' status + Retry) · v9.5 (Dec 11 2026 market/trade-in update: Rules/TOS gate pause, live pack-odds rescale for lucky hour / Extreme mythic change, read-only trade-in + Exchange price check, orb-cap guard at 70–80% of the 5,000 cap): opens the pack with the highest real leaderboard points per orb for YOUR collection (score.ts 1/√n per copy group, including ready signed cards at their marginal value). No signed-card or i n j u r y priority unless you turn it on under Advanced. New/rare-card mix is also an advanced override, off by default. New panel. Duplicate selling and Exchange buys can each be switched off in the panel.
 // @match        https://gachagd.com/*
 // @grant        none
 // @run-at       document-start
@@ -152,6 +152,7 @@
   // v10: selling duplicates is ON by default (David, Dec 11 2026). One-time switch for saved settings; after that the checkbox is respected as saved.
   if (cfg.migratedSell10 !== true) { cfg.sell = true; cfg.migratedSell10 = true; save0(); }
   if (cfg.migratedMarket10 !== true) { cfg.market = true; cfg.migratedMarket10 = true; save0(); }
+  if (cfg.migratedOrders103 !== true) { cfg.orders = true; cfg.migratedOrders103 = true; save0(); }
   function save0() { try { localStorage.setItem(LS_KEY, JSON.stringify(cfg)); } catch (_) {} }
   const save = () => { try { localStorage.setItem(LS_KEY, JSON.stringify(cfg)); } catch (_) {} };
 
@@ -163,7 +164,7 @@
       if (typeof window !== 'undefined' && window.__gdOpenerVersion) return String(window.__gdOpenerVersion);
       if (typeof GM_info !== 'undefined' && GM_info.script && GM_info.script.version) return String(GM_info.script.version);
     } catch (e) {}
-    return '10.2';
+    return '10.3';
   })();
   function fmtCheckTime(ts) {
     try { return new Date(ts).toLocaleTimeString('en-US', { timeZone: 'America/New_York', hour: 'numeric', minute: '2-digit' }); } catch (e) { return ''; }
@@ -297,12 +298,19 @@
       try { const b = JSON.parse(typeof init?.body === 'string' ? init.body : ''); ok = Array.isArray(b.uids) && b.uids.length === 1 && b.uids[0] === S.sellArm.uid && Date.now() < S.sellArm.until; } catch (_) {}
       if (!ok) { warn('BLOCKED a sell request that is not the one copy the script verified'); S.sellBlocked = true; return Promise.reject(new TypeError('blocked by GD Opener safety check')); }
     }
+    // v10.3 interlock: while the script places a rarity buy order, only the exact armed order may leave the browser
+    if (method === 'POST' && path === '/api/market/orders' && S.ordArm) {
+      let ok = false;
+      try { const b = JSON.parse(typeof init?.body === 'string' ? init.body : ''); const a = S.ordArm, sp = b && b.spec; ok = Date.now() < a.until && b.side === 'buy' && !b.item && !!sp && sp.rarity === a.rarity && (sp.combo || '') === a.combo && sp.set === 'any' && sp.skipOwned === true && sp.vintage !== true && b.qty === a.qty && b.price === a.price; } catch (_) {}
+      if (!ok) { warn('BLOCKED a buy order request that is not the one the script verified'); S.ordBlocked = true; return Promise.reject(new TypeError('blocked by GD Opener safety check')); }
+    }
+    const reqBody = method === 'POST' && init && typeof init.body === 'string' ? init.body : null;
     const p = origFetch.apply(this === undefined ? window : this, arguments);
     const isOpen = method === 'POST' && /^\/api\/packs\/[^/]+\/open$/.test(path);
     if (isOpen) S.inFlight++;
     p.then((res) => {
       if (isOpen) S.inFlight = Math.max(0, S.inFlight - 1);
-      try { observe(path, method, isOpen, res, url); } catch (e) { warn('observe error', e); }
+      try { observe(path, method, isOpen, res, url, reqBody); } catch (e) { warn('observe error', e); }
     }, (err) => {
       if (!isOpen) return;
       S.inFlight = Math.max(0, S.inFlight - 1);
@@ -311,7 +319,7 @@
     });
     return p;
   };
-  function observe(path, method, isOpen, res, url) {
+  function observe(path, method, isOpen, res, url, reqBody) {
     if (!path.startsWith('/api/')) return;
     if (isOpen && res.status === 401) S.signedOut = true; // other endpoints can 401 harmlessly
     if (isOpen && res.status === 429) slowDown();
@@ -357,6 +365,10 @@
       } else if (method === 'POST' && path === '/api/market/orders') {
         onMarketOrder(res, j && typeof j === 'object' ? j : null);
         if (res.ok) markCollectionStale('market');
+      } else if (method === 'POST' && path === '/api/market/spec-quote') {
+        onSpecQuote(reqBody, j);   // v10.3: read-only quote the form asks for
+      } else if (method === 'GET' && path === '/api/market/mine') {
+        onMine(j && typeof j === 'object' ? j : null);
       } else if (res.ok && method === 'POST' && /^\/api\/(trade-in|market)(\/|$)/.test(path)) {
         markCollectionStale(path.startsWith('/api/trade-in') ? 'trade-in' : 'market');   // v9.5: cards changed hands
         if (path.startsWith('/api/trade-in') && j && Array.isArray(j.cards)) log(`trade-in done on the site: got ${j.cards.length} card(s)`);
@@ -2166,6 +2178,240 @@
       await goHome();
     }
   }
+  // ───────────────────────── v10.3: rarity buy orders (Market → Exchange → Buy → By rarity, the site's own form) ─────────────────────────
+  // The site lets anyone place a standing buy order for "any <rarity> <version> card" with "Skip levels I have" ticked.
+  // With that box ticked every card the order receives is a level you do not own yet, so it adds its FULL score
+  // (legendary 250, mythic 1,000, legendary icon ≈ 4,055 …) — no 1/√n discount. An order is placed only when
+  //   score / price ≥ max(0.6, 1.3 × best base pack pts/orb)   (same rule as Exchange buys; David, Dec 14)
+  // and all of these hold: fresh read of your open orders (Orders tab), no open order of ours for the same rarity+version,
+  // orbs held in open buy orders + this order ≤ ORD_HOLD_MAX, reserve for the next pack kept, daily limits, Rules gate clear.
+  // The form is re-read before the click (rarity/version/"Any set"/"Skip levels I have"/price/qty, and the site's own quote
+  // request), the confirm box must show the same qty and price, and a fetch interlock refuses any order request that is not
+  // exactly the armed spec with skipOwned:true. Orbs in an open order are held by the site and come back if it is cancelled.
+  const ORD_SPECS = [
+    { id: 'leg-icon', rarity: 'legendary', combo: 'icon', ver: 'Icon', p0: 2350, qmax: 1 },
+    { id: 'leg-std', rarity: 'legendary', combo: '', ver: 'Standard', p0: 320, qmax: 8 },
+    { id: 'myth-std', rarity: 'mythic', combo: '', ver: 'Standard', p0: 1365, qmax: 3 },
+    { id: 'leg-holo', rarity: 'legendary', combo: 'foil', ver: 'Holo', p0: 1300, qmax: 1 },
+  ];
+  const ORD_HOLD_MAX = 9000, ORD_DAY_N = 6, ORD_DAY_ORBS = 16000, ORD_MINE_MAX_AGE = 10 * 60e3, ORD_QUOTE_MAX_AGE = 20e3;
+  const OD_LS = 'gdao:ordday:v1';
+  const RLAB = { common: 'Common', uncommon: 'Uncommon', rare: 'Rare', epic: 'Epic', legendary: 'Legendary', mythic: 'Mythic' };
+  function ordDay() {
+    const k = new Date().toLocaleDateString('en-CA', { timeZone: 'America/New_York' });
+    if (!S.ordDayV || S.ordDayV.k !== k) { let v = null; try { v = JSON.parse(localStorage.getItem(OD_LS) || 'null'); } catch (_) {} S.ordDayV = v && v.k === k ? v : { k, orbs: 0, n: 0, fails: 0 }; }
+    return S.ordDayV;
+  }
+  function ordDaySave() { try { localStorage.setItem(OD_LS, JSON.stringify(S.ordDayV)); } catch (_) {} }
+  function ordNote(t) { S.ordLog = [fmtCheckTime(Date.now()) + ' ' + t, ...(S.ordLog || [])].slice(0, 4); log('buy orders:', t); }
+  const ordScore = (sp) => copyScore({ rarity: sp.rarity, modifiers: sp.combo ? [sp.combo] : [] });
+  function ordPrice(sp) { const best = mktBestPts(); if (!(best > 0)) return null; const s = ordScore(sp); if (!(s > 0)) return null; return Math.min(sp.p0, Math.floor(s / mktNeedPpo(best))); }
+  // GET /api/market/mine (the Orders tab) → {open:[…], closed:[…], balance}
+  function onMine(j) {
+    if (!j || !Array.isArray(j.open) || !Array.isArray(j.closed)) { S.mine = { at: Date.now(), bad: true }; return; }
+    S.mine = { at: Date.now(), open: j.open, closed: j.closed, balance: j.balance };
+  }
+  // POST /api/market/spec-quote, request body + answer
+  function onSpecQuote(body, j) { let b = null; try { b = JSON.parse(body || 'null'); } catch (_) {} S.specQ = { at: Date.now(), req: b, res: j && typeof j === 'object' ? j : null }; }
+  const ordSpecOf = (o) => (o && o.spec && typeof o.spec === 'object' ? o.spec : null);
+  // orbs held by open buy orders; null when the order list is unknown or has a shape we can't read
+  function ordCommitted() {
+    const m = S.mine; if (!m || m.bad || !Array.isArray(m.open)) return null;
+    let t = 0;
+    for (const o of m.open) {
+      if (!o || o.side !== 'buy') continue;
+      const q = Number(o.qty), f = Number(o.filled) || 0, p = Number(o.price);
+      if (!(q >= 0) || !(p > 0)) return null;
+      t += Math.max(0, q - f) * p;
+    }
+    return t;
+  }
+  const ordOpenFor = (sp) => (S.mine && Array.isArray(S.mine.open) ? S.mine.open : []).some((o) => o && o.side === 'buy' && (o.status === undefined || o.status === 'open') && ordSpecOf(o) && ordSpecOf(o).rarity === sp.rarity && (ordSpecOf(o).combo || '') === sp.combo);
+  function ordKeep() { return MKT_RESERVE + ((packInfo(S.ptsChoice?.id) || {}).price || 75); }
+  // the single decision function for one rarity buy order: {ok, why, ...}
+  function ordEval(sp, price, qty, now = Date.now()) {
+    const no = (why) => ({ ok: false, why });
+    if (!sp || !RLAB[sp.rarity]) return no('unknown spec');
+    const best = mktBestPts(); if (!(best > 0)) return no('best pack rate unknown');
+    if (!S.colKnown) return no('collection unknown');
+    if (!S.mine || !(S.mine.at > 0)) return no('your open orders are unknown');
+    if (S.mine.bad) return no('could not read your open orders');
+    if (now - S.mine.at > ORD_MINE_MAX_AGE) return no('open orders list is stale');
+    const held = ordCommitted(); if (held == null) return no('orbs held in orders unknown');
+    if (ordOpenFor(sp)) return no('an order for ' + sp.rarity + ' ' + (sp.combo || 'standard') + ' is already open');
+    const score = ordScore(sp), need = mktNeedPpo(best);
+    if (!(score > 0)) return no('score unknown');
+    if (!(price > 0) || !isFinite(price) || price !== Math.floor(price)) return no('price unknown');
+    if (!(qty >= 1) || qty !== Math.floor(qty)) return no('quantity unknown');
+    const ppo = score / price, r = { score, price, qty, ppo, need, best, held };
+    if (!(ppo >= need)) return { ...r, ok: false, why: ppo.toFixed(2) + ' pts/orb < ' + need.toFixed(2) + ' needed' };
+    if (price > MKT_PER_BUY_MAX) return { ...r, ok: false, why: 'price ' + price + ' > ' + MKT_PER_BUY_MAX + ' per card' };
+    if (held + qty * price > ORD_HOLD_MAX) return { ...r, ok: false, why: 'orbs held in orders would pass ' + ORD_HOLD_MAX };
+    const d = ordDay();
+    if (d.n >= ORD_DAY_N) return { ...r, ok: false, why: 'daily order count reached' };
+    if (d.orbs + qty * price > ORD_DAY_ORBS) return { ...r, ok: false, why: 'daily order orbs ' + ORD_DAY_ORBS + ' would be exceeded' };
+    const bal = balance(); if (bal == null) return { ...r, ok: false, why: 'balance unknown' };
+    const keep = ordKeep();
+    if (bal - qty * price < keep) return { ...r, ok: false, why: 'would leave less than the ' + keep + '-orb reserve' };
+    if (agreeGate()) return { ...r, ok: false, why: 'Rules gate' };
+    return { ...r, ok: true, why: 'ok' };
+  }
+  // biggest qty that fits the hold cap and the reserve
+  function ordQty(sp, price) {
+    const held = ordCommitted(), bal = balance();
+    if (held == null || bal == null || !(price > 0)) return 0;
+    return Math.max(0, Math.min(sp.qmax, Math.floor((ORD_HOLD_MAX - held) / price), Math.floor((bal - ordKeep()) / price)));
+  }
+  function ordPlan() {
+    const out = [];
+    for (const sp of ORD_SPECS) { const p = ordPrice(sp); if (p == null) continue; const q = ordQty(sp, p); const v = ordEval(sp, p, Math.max(1, q)); out.push({ sp, price: p, qty: q, v, ok: v.ok && q >= 1 }); }
+    return out;
+  }
+  // humanised typing into a React-controlled input
+  async function htype(inp, str) {
+    if (!inp) return false;
+    const set = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+    await hpress(inp, () => inp.isConnected); await sleep(rnd(150, 350));
+    let cur = '';
+    set.call(inp, ''); inp.dispatchEvent(new Event('input', { bubbles: true }));
+    for (const ch of String(str)) { cur += ch; await sleep(rnd(60, 170)); set.call(inp, cur); inp.dispatchEvent(new Event('input', { bubbles: true })); }
+    await sleep(rnd(200, 500));
+    return inp.value === String(str);
+  }
+  const ordPanel = () => { const tl = $$('[role="tablist"]').find((t) => $$('[role="tab"]', t).some((b) => /^By rarity$/.test(txt(b)))); return tl ? tl.parentElement : null; };
+  const pressed = (b) => !!b && b.getAttribute('aria-pressed') === 'true';
+  // read the "By rarity" form back; null when anything is missing
+  function ordReadForm(panel) {
+    if (!panel) return null;
+    const btn = (re) => $$('button[aria-pressed]', panel).find((b) => re.test(txt(b)));
+    const rar = Object.keys(RLAB).filter((r) => pressed(btn(new RegExp('^' + RLAB[r] + '$'))));
+    const vers = ['Standard', 'Holo', 'Full art', 'Icon', 'Gold'].filter((v) => pressed(btn(new RegExp('^' + v + '$'))));
+    const anySet = pressed(btn(/^Any set$/));
+    const cb = $$('input[type="checkbox"]', panel).find((i) => /Skip levels I have/.test(txt(i.closest('label'))));
+    const priceIn = $$('input', panel).find((i) => /MAX PRICE EACH|Max price each/i.test(txt(i.closest('label')) + ' ' + (i.getAttribute('aria-label') || '')) || /Set price/i.test(i.placeholder || ''));
+    const hm = $$('label', panel).find((l) => /^How many$/i.test(txt(l)));
+    let qtyIn = hm && hm.htmlFor ? document.getElementById(hm.htmlFor) : null;
+    if (!qtyIn || !panel.contains(qtyIn)) qtyIn = $$('input', panel).find((i) => /How many/i.test(txt(i.closest('label')) + ' ' + (i.getAttribute('aria-label') || '')) || (i.closest('div') && /^How many/i.test(txt(i.closest('div').parentElement))));
+    const orderRadio = $$('[role="radio"]', panel).find((r) => /^Buy order/.test(txt(r)));
+    const place = $$('button', panel).find((b) => /^Place buy order$/.test(txt(b)));
+    return { rar, vers, anySet, skip: cb ? cb.checked : null, cb, priceIn, qtyIn, price: priceIn ? Number(String(priceIn.value).replace(/[^\d]/g, '')) : NaN, qty: qtyIn ? Number(String(qtyIn.value).replace(/[^\d]/g, '')) : NaN, order: orderRadio ? orderRadio.getAttribute('aria-checked') === 'true' : null, orderRadio, place };
+  }
+  function ordFormOk(f, sp, price, qty) {
+    if (!f) return 'form not found';
+    if (f.rar.length !== 1 || f.rar[0] !== sp.rarity) return 'rarity shows ' + f.rar.join('/');
+    if (f.vers.length !== 1 || f.vers[0] !== sp.ver) return 'version shows ' + f.vers.join('/');
+    if (!f.anySet) return 'set filter is not "Any set"';
+    if (f.skip !== true) return '"Skip levels I have" is not ticked';
+    if (f.price !== price) return 'price box shows ' + f.price;
+    if (f.qty !== qty) return 'quantity box shows ' + f.qty;
+    if (f.order !== true) return '"Buy order" is not selected';
+    if (!usable(f.place)) return '"Place buy order" is not available';
+    return '';
+  }
+  function ordQuoteOk(sp, price, qty, since) {
+    const q = S.specQ; if (!q || !(q.at > since) || Date.now() - q.at > ORD_QUOTE_MAX_AGE) return 'no fresh quote from the site';
+    const b = q.req, s = b && b.spec;
+    if (!s || s.rarity !== sp.rarity || (s.combo || '') !== sp.combo || s.set !== 'any' || s.skipOwned !== true || s.vintage === true) return 'quote is for another spec';
+    if (b.qty !== qty || b.price !== price) return 'quote is for another qty/price';
+    const r = q.res; if (!r || !r.now || !(Number(r.now.qty) >= 0)) return 'quote answer unreadable';
+    if (r.now.qty > qty || (r.now.qty > 0 && !(r.now.total <= r.now.qty * price))) return 'quote buys more or dearer than asked';
+    return '';
+  }
+  async function ordClickBtn(root, re, sel = 'button') { const b = $$(sel, root).find((x) => re.test(txt(x)) && usable(x)); if (!b) return false; await pause(300, 800); await hpress(b, () => b.isConnected); await sleep(rnd(500, 1100)); return true; }
+  async function maybeOrders() {
+    const now = Date.now();
+    if (cfg.orders === false) return 0;
+    if (now < (S.ordNextAt ?? (S.ordNextAt = now + rnd(6, 20) * 60e3)) || S.breakUntil > now || agreeGate() || !S.colKnown || !(mktBestPts() > 0)) return 0;
+    const d = ordDay();
+    if (d.fails >= 3 || d.n >= ORD_DAY_N) { S.ordNextAt = now + 60 * 60e3; return 0; }
+    if ((balance() || 0) < ordKeep() + 300) { S.ordNextAt = now + rnd(20, 40) * 60e3; return 0; }
+    S.ordNextAt = now + rnd(45, 150) * 60e3;
+    let failed = '', placed = false;
+    const stop = async (msg) => { ordNote(msg); await closeMktDialogs(); return 0; };
+    try {
+      setStatus('Checking rarity buy orders (levels you don\'t own, priced under their points)…', 'work');
+      const mk = navLink(/^Market$/); if (!mk) { failed = 'no Market link'; return 0; }
+      S.mktAway = true;
+      await pause(500, 1200); await hpress(mk);
+      if (!(await waitFor(() => location.pathname.startsWith('/market'), 8000))) { failed = 'Market page did not open'; return 0; }
+      await sleep(rnd(1200, 2400));
+      // 1) Orders tab → the site reads your open orders (GET /api/market/mine)
+      const t0 = Date.now();
+      const ot = byText(document, 'button[aria-pressed]', /^Orders$/); if (!ot) { failed = 'no Orders tab'; return 0; }
+      if (!pressed(ot)) { await pause(400, 900); await hpress(ot); }
+      if (!(await waitFor(() => S.mine && S.mine.at > t0, 9000))) return stop('skip: the site did not list your open orders');
+      await sleep(rnd(1500, 3500));
+      const plan = ordPlan();
+      const pick = plan.find((x) => x.ok);
+      if (!pick) return stop('no order placed: ' + (plan.map((x) => x.sp.id + ' ' + (!x.v.ok ? x.v.why : x.qty < 1 ? 'no room' : 'ok')).join(' · ') || 'best pack rate unknown'));
+      const { sp, price, qty } = pick;
+      // 2) Exchange → Buy → By rarity
+      const ex = byText(document, 'button[aria-pressed]', /^Exchange$/); if (!ex) { failed = 'no Exchange tab'; return 0; }
+      await pause(500, 1100); await hpress(ex); await sleep(rnd(900, 1600));
+      const buySeg = byText(document, 'button[aria-pressed]', /^Buy$/); if (!buySeg) { failed = 'no Buy section'; return 0; }
+      if (!pressed(buySeg)) { await pause(400, 900); await hpress(buySeg); await sleep(rnd(900, 1500)); }
+      const tab = $$('[role="tab"]').find((b) => /^By rarity$/.test(txt(b))); if (!tab) { failed = 'no "By rarity" tab'; return 0; }
+      if (tab.getAttribute('aria-selected') !== 'true') { await pause(400, 900); await hpress(tab); await sleep(rnd(900, 1500)); }
+      let panel = ordPanel(); if (!panel) { failed = 'buy order form not found'; return 0; }
+      // 3) fill the form like a person
+      const pb = (re) => $$('button[aria-pressed]', panel).find((b) => re.test(txt(b)));
+      const rb = pb(new RegExp('^' + RLAB[sp.rarity] + '$')); if (!rb) return stop('skip: no ' + RLAB[sp.rarity] + ' button');
+      if (!pressed(rb)) { await pause(400, 900); await hpress(rb); await sleep(rnd(600, 1200)); }
+      const vb = pb(new RegExp('^' + sp.ver + '$')); if (!vb) return stop('skip: no ' + sp.ver + ' button');
+      if (!pressed(vb)) { await pause(400, 900); await hpress(vb); await sleep(rnd(600, 1200)); }
+      const sb = pb(/^Any set$/); if (sb && !pressed(sb)) { await pause(400, 900); await hpress(sb); await sleep(rnd(600, 1200)); }
+      panel = ordPanel();
+      let f = ordReadForm(panel);
+      if (f && f.cb && f.skip !== true) { await pause(400, 900); await hpress(f.cb.closest('label') || f.cb, () => f.cb.isConnected); await sleep(rnd(600, 1200)); f = ordReadForm(ordPanel()); }
+      if (f && f.orderRadio && f.order !== true) { await pause(400, 900); await hpress(f.orderRadio); await sleep(rnd(500, 1000)); f = ordReadForm(ordPanel()); }
+      if (!f || !f.priceIn || !f.qtyIn) return stop('skip: price/quantity boxes not found');
+      if (!(await htype(f.priceIn, String(price)))) return stop('skip: could not type the price');
+      const tq = Date.now();
+      if (!(await htype(f.qtyIn, String(qty)))) return stop('skip: could not type the quantity');
+      await waitFor(() => S.specQ && S.specQ.at > tq && S.specQ.req && S.specQ.req.qty === qty && S.specQ.req.price === price, 6000);
+      await sleep(rnd(900, 1800));   // read the summary
+      f = ordReadForm(ordPanel());
+      let why = ordFormOk(f, sp, price, qty); if (why) return stop('not placing ' + sp.id + ': ' + why);
+      why = ordQuoteOk(sp, price, qty, tq); if (why) return stop('not placing ' + sp.id + ': ' + why);
+      let v = ordEval(sp, price, qty); if (!v.ok) return stop('not placing ' + sp.id + ': ' + v.why);
+      // 4) Place buy order → the site's confirm box
+      await pause(500, 1200); await hpress(f.place, () => f.place.isConnected && !agreeGate());
+      const cb = await waitFor(() => $$('[role="alertdialog"], [role="dialog"]').find((x) => !x.closest('#' + HUD_ID) && /Buy order for/.test(txt(x)) && $$('button', x).some((b) => /^Place buy order$/.test(txt(b)))), 8000);
+      if (!cb) return stop('no confirm box for the ' + sp.id + ' order');
+      const ct = txt(cb);
+      const cq = Number((/Buy order for\s+(\d+)\b/.exec(ct) || [])[1]);
+      const cp = num((/up to\s*([\d,]+)\s*each/i.exec(ct) || [])[1]);
+      const nowM = /Buys\s+(\d+)\s+cards?\s+now for\s+([\d,]+)/i.exec(ct);
+      if (cq !== qty || cp !== price) return stop('cancel ' + sp.id + ' order: confirm says "' + ct.slice(0, 80) + '" (wanted ' + qty + ' at ' + price + ')');
+      if (nowM && (Number(nowM[1]) > qty || num(nowM[2]) > Number(nowM[1]) * price)) return stop('cancel ' + sp.id + ' order: immediate buy ' + nowM[0] + ' is over the limit');
+      v = ordEval(sp, price, qty); if (!v.ok) return stop('cancel ' + sp.id + ' order: ' + v.why);
+      const seq = S.mktSeq || 0;
+      S.ordArm = { rarity: sp.rarity, combo: sp.combo, qty, price, until: Date.now() + 25e3 };
+      try {
+        await pause(600, 1300);
+        await hpress($$('button', cb).find((b) => /^Place buy order$/.test(txt(b))), () => cb.isConnected && !agreeGate());
+        const answered = await waitFor(() => (S.mktSeq || 0) > seq, 20e3);
+        const r = S.lastMkt;
+        if (answered && r && r.ok) {
+          const dd = ordDay(); dd.n++; dd.orbs += qty * price; ordDaySave(); placed = true;
+          stats.ordPlaced = (stats.ordPlaced || 0) + 1;
+          const filledNow = r.j && Number(r.j.filled) > 0 ? ' (' + r.j.filled + ' bought right away)' : '';
+          ordNote('placed: ' + qty + ' × ' + sp.rarity + ' ' + (sp.combo || 'standard') + ' (levels you don\'t own) at up to ' + price + ' orbs = ' + v.score.toFixed(0) + ' pts each, ' + v.ppo.toFixed(2) + ' pts/orb vs best pack ' + v.best.toFixed(2) + filledNow);
+          if (S.mine) S.mine.at = 0;   // re-read before the next order
+        } else { failed = answered ? 'order refused (' + (r && (r.j && r.j.error || r.status)) + ')' : 'no answer from the order'; }
+      } finally { S.ordArm = null; }
+      await sleep(rnd(1200, 2200));
+      await closeMktDialogs();
+      return 0;
+    } catch (e) { failed = String(e && e.message || e); return 0; }
+    finally {
+      if (failed) { const dd = ordDay(); dd.fails = (dd.fails || 0) + 1; ordDaySave(); ordNote('visit failed: ' + failed + (dd.fails >= 3 ? ' — buy orders off for today' : '')); }
+      if (placed) S.ordNextAt = Date.now() + rnd(20, 50) * 60e3;
+      try { await closeMktDialogs(); } catch (_) {}
+      await sleep(rnd(800, 2000));
+      await goHome();
+    }
+  }
   async function maybeSell() {
     if (!cfg.sell || Date.now() < S.sellPausedUntil) return 0;
     if (nearCap()) return 0;                       // v10: wallet already high — opening packs comes first, sales would only waste orbs
@@ -2399,6 +2645,7 @@
 
     if (cfg.sell) { const r = await maybeSell(); if (r) return r; }
     if (cfg.market) { S.phase = { what: 'the Exchange', at: Date.now() }; const r = await maybeMarket(); if (r) return r; }
+    if (cfg.orders !== false) { S.phase = { what: 'rarity buy orders', at: Date.now() }; const r = await maybeOrders(); if (r) return r; }
 
     const pick = refreshPick();
     const bal = balance();
@@ -2685,6 +2932,7 @@
         </div>
         <div class="cnt" data-sellcnt></div><div class="note" data-sellnote></div>
         <div class="sub"><label title="Buys one card on the Exchange only when the exact print (its real version) adds marginal leaderboard points worth at least max(0.6, 1.3 × your best pack pts/orb) per orb, re-checked from a fresh collection read before each click and on the confirm box. ≤6,000 orbs each, ≤14,000 orbs/day, keeps a reserve for packs. ON by default."><input type="checkbox" data-c="market"> <b>Exchange buys</b></label></div>
+        <div class="sub"><label title="Places standing buy orders through the site's own Market → Exchange → Buy → By rarity form with &quot;Skip levels I have&quot; ticked, so every card it receives is a level you don't own (full score). Price ≤ score ÷ max(0.6, 1.3 × best pack pts/orb). One open order per rarity+version, ≤9,000 orbs held in orders, ≤6 orders / 16,000 orbs a day, keeps the pack reserve. Held orbs come back if you cancel the order on the Orders tab. ON by default."><input type="checkbox" data-c="orders"> <b>Rarity buy orders</b></label></div>
       </div>
     </details>
   </details>
@@ -2717,6 +2965,7 @@
     sv.addEventListener('change', () => { cfg.saveForSigned = sv.checked; if (!cfg.saveForSigned) S.saveStartedAt = 0; save(); log('save orbs for signed →', cfg.saveForSigned ? 'ON' : 'OFF'); paint(); wake?.(); });
     shrs.addEventListener('change', () => { cfg.saveMaxHours = Math.min(48, Math.max(1, Math.round(Number(shrs.value) || 6))); shrs.value = cfg.saveMaxHours; save(); paint(); wake?.(); });
     chs.addEventListener('change', () => { cfg.chaseCards = parseChaseCards(chs.value); chs.value = cfg.chaseCards.join(', '); save(); log('chase cards →', cfg.chaseCards.join(', ') || '(none)'); refreshPick(); paint(); wake?.(); });
+    { const oc = q('orders'); if (oc) { oc.checked = cfg.orders !== false; oc.addEventListener('change', () => { cfg.orders = oc.checked; save(); log('rarity buy orders →', cfg.orders ? 'ON' : 'OFF'); paint(); }); } }
     const mkc = q('market'); mkc.checked = cfg.market !== false; mkc.addEventListener('change', () => { cfg.market = mkc.checked; save(); log('exchange buys →', cfg.market ? 'ON' : 'OFF'); paint(); });
     const sc = q('sell'), sp = q('sellPolicy'), sh = q('protectHigh'), so = q('sellOlder');
     sc.checked = !!cfg.sell; sp.value = cfg.sellPolicy === 'all' ? 'all' : 'ev'; sh.checked = cfg.protectHigh !== false; so.checked = !!cfg.sellOlder;
@@ -2864,6 +3113,10 @@
             lines.push(cfg.market ? `<div>Exchange buys ON: one card per visit, only if the exact print's marginal points ÷ price ≥ <b>${need ? need.toFixed(2) : '?'}</b> pts/orb (max(0.6, 1.3 × best pack ${best ? best.toFixed(2) : '?'})), ≤${MKT_PER_BUY_MAX.toLocaleString()} orbs each. Today: ${dd.n} bought, <b>${dd.orbs.toLocaleString()}</b> / ${MKT_DAY_ORBS.toLocaleString()} orbs. Trade-ins stay advice only.</div>` : '<div>Exchange buys OFF — advice only. Trade-ins stay advice only.</div>');
             if (cfg.market) { const tt = mktTopTargets(4); lines.push(tt.length ? '<div>Top Exchange targets seen: ' + tt.map((t) => `${esc(t.name)} [${esc(t.rarity)} ${mktVerLabel(t)}] ${t.from.toLocaleString()} orbs · ${t.ppo.toFixed(2)} pts/orb${t.pass ? ' ✓' : ''}`).join(' · ') + '</div>' : '<div>Top Exchange targets: none seen yet (listed after an Exchange visit).</div>'); }
             if (cfg.market) lines.push(...(S.mktLog || []).map((l) => `<div>${esc(l)}</div>`)); }
+          if (cfg.orders !== false) { try { const pl = ordPlan(); const held = ordCommitted(); const od = ordDay();
+            lines.push('<div>Rarity buy orders ON (skip levels you own): ' + (pl.length ? pl.map((x) => esc(x.sp.id) + ' ≤' + x.price.toLocaleString() + ' (' + (ordScore(x.sp) / x.price).toFixed(2) + ' pts/orb)').join(' · ') : 'waiting for best pack rate') + ' · held in orders ' + (held == null ? '?' : held.toLocaleString()) + '/' + ORD_HOLD_MAX.toLocaleString() + ' · today ' + od.n + '/' + ORD_DAY_N + ' orders, ' + od.orbs.toLocaleString() + ' orbs</div>');
+            if (S.mine && Array.isArray(S.mine.open)) { const mo = S.mine.open.filter((o) => o && o.side === 'buy' && ordSpecOf(o)); if (mo.length) lines.push('<div>Open rarity orders: ' + mo.map((o) => esc(ordSpecOf(o).rarity + ' ' + (ordSpecOf(o).combo || 'standard')) + ' ' + (Number(o.filled) || 0) + '/' + o.qty + ' filled @ ≤' + o.price).join(' · ') + '</div>'); }
+            lines.push(...(S.ordLog || []).map((l) => '<div>' + esc(l) + '</div>')); } catch (_) {} }
           thtml = lines.join('');
         }
       } catch (e) { thtml = '<div>Trade-in check unavailable.</div>'; }
@@ -2926,7 +3179,7 @@
     setTimeout(() => { if (!S.loopStarted) { warn('loop did not start — starting it now'); loop(); } }, 12e3);   // v9.5.1 safety net (loop() sets loopStarted on its first pass)
   }
   if (typeof window !== 'undefined' && window.__GDAO_TEST__) {
-    window.__gdao = { maybeMarket, mktEval, mktParseItem, mktTopTargets, mktTileMods, mktBestPts, mktNeedPpo, marketCandidates, mktCeiling, mktValue, mktDay, onMarketList, apiGet, startAwayBreak, breakGate, breakHeadroomMs, nearCap, capGuardLine, oddsBoosted, hpress, hmove, MOUSE, sellDay, wantsToSell, retryNow, openPaceDelay, balance, SCRIPT_VERSION, VIA_LOADER, cfg, S, stats, verCmp, parseMetaVersion, checkForUpdate, tryReloadNow, isIdle, loadUpd, saveUpd, maybeClearUpdateGuard, updateNotice, UPDATE_URL, UPD_LS, RELOAD_MAX, RELOAD_RETRY_MS, UPDATE_EVERY_MS, SIGNED_POLL_MS, CHANCE_MAX_AGE, inDailyDropWindow, nextSignedDelay, signedPollMinGap, trackReleases, releaseRate, releaseActive, chanceMaxAge, rollChanceEvery, logNormalBetween, openPaceDelay, isSignedPickUrgent, upcomingFromPolls, scheduleFromPolls, maybeRefreshSigned, utcMidnight, nextUtcMidnight, fmtCheckTime, lastCheckTitle, applyRemoteVersion, saveForDecision, orphanReadyText, orphanReadyEntries, maxOrbsInWindow, readyCardOfPick, SAVE_DEFAULT_MS, parseChaseCards, normName, nameMatchesChase, findActiveChase, pickBestPackForTarget, CHASE_ODDS_BAND, pickPaidPackFrom, versionTable, packPointsEV, buildOwnership, ownAdd, marginalGain, printTotalSorted, pointsTable, choosePointsPack, chooseBestPointsPack, chooseAffordablePack, historyEV, fmtEvTable, blendWeights, completionStats, blendWhy, bonusOf, onProgress, pickWhyText, signedOwnedCount, signedPullCard, signedMarginalForEntry, unsignedMarginalForEntry, splitReadySigned, readySignedPerOrb, ownedSignedPerOrb, applyReadySignedValue, applyOwnedSignedValue, DUPE_WEIGHT, NEW_CARD_BONUS, currentPoints, onCollection, onPulledForEV, encodeTabs, decodeTabs, contentsStale, crawlContents, maybeSyncCollection, ensureFreshForOpen, PAID_COL_MAX_AGE, PAID_SIGNED_MAX_AGE, SWITCH_MARGIN, EV_FLOOR, copyScore, printKey, reveal, closeDialog, packDialog, selectPack, openBtn, agreeGate, AGREE_ERR_RE, orbCap, capGuardLine, nearCap, ORB_CAP_DEFAULT, inMaintenance, isTradePack, rescaleTabs, tradeInPlan, newShareOf, exchangeCeilings, tradeAdvice, markCollectionStale, onTradeInRead, freePacks, paidPacks, lastPullRows, PACK_PTS, CT_LS };
+    window.__gdao = { maybeOrders, ordEval, ordPlan, ordPrice, ordQty, ordScore, ordCommitted, ordDay, onMine, onSpecQuote, ordReadForm, ordFormOk, ordQuoteOk, ORD_SPECS, ORD_HOLD_MAX, maybeMarket, mktEval, mktParseItem, mktTopTargets, mktTileMods, mktBestPts, mktNeedPpo, marketCandidates, mktCeiling, mktValue, mktDay, onMarketList, apiGet, startAwayBreak, breakGate, breakHeadroomMs, nearCap, capGuardLine, oddsBoosted, hpress, hmove, MOUSE, sellDay, wantsToSell, retryNow, openPaceDelay, balance, SCRIPT_VERSION, VIA_LOADER, cfg, S, stats, verCmp, parseMetaVersion, checkForUpdate, tryReloadNow, isIdle, loadUpd, saveUpd, maybeClearUpdateGuard, updateNotice, UPDATE_URL, UPD_LS, RELOAD_MAX, RELOAD_RETRY_MS, UPDATE_EVERY_MS, SIGNED_POLL_MS, CHANCE_MAX_AGE, inDailyDropWindow, nextSignedDelay, signedPollMinGap, trackReleases, releaseRate, releaseActive, chanceMaxAge, rollChanceEvery, logNormalBetween, openPaceDelay, isSignedPickUrgent, upcomingFromPolls, scheduleFromPolls, maybeRefreshSigned, utcMidnight, nextUtcMidnight, fmtCheckTime, lastCheckTitle, applyRemoteVersion, saveForDecision, orphanReadyText, orphanReadyEntries, maxOrbsInWindow, readyCardOfPick, SAVE_DEFAULT_MS, parseChaseCards, normName, nameMatchesChase, findActiveChase, pickBestPackForTarget, CHASE_ODDS_BAND, pickPaidPackFrom, versionTable, packPointsEV, buildOwnership, ownAdd, marginalGain, printTotalSorted, pointsTable, choosePointsPack, chooseBestPointsPack, chooseAffordablePack, historyEV, fmtEvTable, blendWeights, completionStats, blendWhy, bonusOf, onProgress, pickWhyText, signedOwnedCount, signedPullCard, signedMarginalForEntry, unsignedMarginalForEntry, splitReadySigned, readySignedPerOrb, ownedSignedPerOrb, applyReadySignedValue, applyOwnedSignedValue, DUPE_WEIGHT, NEW_CARD_BONUS, currentPoints, onCollection, onPulledForEV, encodeTabs, decodeTabs, contentsStale, crawlContents, maybeSyncCollection, ensureFreshForOpen, PAID_COL_MAX_AGE, PAID_SIGNED_MAX_AGE, SWITCH_MARGIN, EV_FLOOR, copyScore, printKey, reveal, closeDialog, packDialog, selectPack, openBtn, agreeGate, AGREE_ERR_RE, orbCap, capGuardLine, nearCap, ORB_CAP_DEFAULT, inMaintenance, isTradePack, rescaleTabs, tradeInPlan, newShareOf, exchangeCeilings, tradeAdvice, markCollectionStale, onTradeInRead, freePacks, paidPacks, lastPullRows, PACK_PTS, CT_LS };
   }
   document.addEventListener('gd-loader-updated', (e) => { if (S.booted) onLoaderUpdated(e); else S.pendingLoaderUpdate = e; });
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', boot); else boot();
