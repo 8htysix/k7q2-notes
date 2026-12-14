@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         GD Gacha - Auto Opener (Points + Signed)
 // @namespace    http://tampermonkey.net/
-// @version      10.0
-// @description  v10.0 (fixes the stuck 'Starting…', away breaks that always resume and never waste orbs, pointer-movement clicks, duplicate selling ON by default, EV-checked Exchange buys ON by default with an orb reserve and daily caps) · v9.5.1 (fix: stuck on 'Starting…' — pack-odds reading now runs in the background with timeouts, live 'waiting on' status + Retry) · v9.5 (Dec 11 2026 market/trade-in update: Rules/TOS gate pause, live pack-odds rescale for lucky hour / Extreme mythic change, read-only trade-in + Exchange price check, orb-cap guard at 70–80% of the 5,000 cap): opens the pack with the highest real leaderboard points per orb for YOUR collection (score.ts 1/√n per copy group, including ready signed cards at their marginal value). No signed-card or i n j u r y priority unless you turn it on under Advanced. New/rare-card mix is also an advanced override, off by default. New panel. Duplicate selling and Exchange buys can each be switched off in the panel.
+// @version      10.1
+// @description  v10.1 (fix: ready signed cards no longer inflate the pack pick. In points mode the pick is pure marginal pts/orb for every pack (Easy & Medium … Extreme, List, Challenge), recomputed from your owned copies after every open, so it moves up to pricier packs on its own as duplicates drag cheap packs down. Ready signed cards are display-only (premium 0) because whether a pull of a ready card comes out signed is decided on the server and is unverified; Advanced option 'Signed value' = Off (default) / Cautious (5% × availability of the extra signed points) / Full (old best case). Selling, trade-in and Exchange thresholds always use the base pts/orb. Saving for a pricier pack gives up after 6 h and never delays a cap-guard spend) · v10.0 (fixes the stuck 'Starting…', away breaks that always resume and never waste orbs, pointer-movement clicks, duplicate selling ON by default, EV-checked Exchange buys ON by default with an orb reserve and daily caps) · v9.5.1 (fix: stuck on 'Starting…' — pack-odds reading now runs in the background with timeouts, live 'waiting on' status + Retry) · v9.5 (Dec 11 2026 market/trade-in update: Rules/TOS gate pause, live pack-odds rescale for lucky hour / Extreme mythic change, read-only trade-in + Exchange price check, orb-cap guard at 70–80% of the 5,000 cap): opens the pack with the highest real leaderboard points per orb for YOUR collection (score.ts 1/√n per copy group, including ready signed cards at their marginal value). No signed-card or i n j u r y priority unless you turn it on under Advanced. New/rare-card mix is also an advanced override, off by default. New panel. Duplicate selling and Exchange buys can each be switched off in the panel.
 // @match        https://gachagd.com/*
 // @grant        none
 // @run-at       document-start
@@ -138,6 +138,7 @@
   if (!['auto', 'points', 'balanced', 'hunt'].includes(cfg.mode)) cfg.mode = 'points';
   if (!['auto', 'points', 'collector'].includes(cfg.goal || '')) cfg.goal = 'points';
   cfg.saveForSigned = cfg.saveForSigned !== false;
+  if (!['off', 'safe', 'full'].includes(cfg.signedValue)) cfg.signedValue = 'off';   // v10.1: ready signed cards are display-only unless you pick Cautious or Full under Advanced
   cfg.saveMaxHours = Math.min(48, Math.max(1, Number(cfg.saveMaxHours) || 6));
   cfg.chaseCards = parseChaseCards(cfg.chaseCards);
   if (cfg.stockRule !== 'left') cfg.stockRule = 'ready';
@@ -162,7 +163,7 @@
       if (typeof window !== 'undefined' && window.__gdOpenerVersion) return String(window.__gdOpenerVersion);
       if (typeof GM_info !== 'undefined' && GM_info.script && GM_info.script.version) return String(GM_info.script.version);
     } catch (e) {}
-    return '10.0';
+    return '10.1';
   })();
   function fmtCheckTime(ts) {
     try { return new Date(ts).toLocaleTimeString('en-US', { timeZone: 'America/New_York', hour: 'numeric', minute: '2-digit' }); } catch (e) { return ''; }
@@ -506,6 +507,10 @@
   const paidPacks = () => (S.packs || []).filter((p) => p.price > 0 && packLive(p) && !isTradePack(p));
 
   // === BEGIN v8 pick ===
+  // v10.1: how ready signed cards enter the pick. 'off' (default, points mode): display-only. 'safe': SIGNED_P_PRIOR × availability of the extra signed points. 'full': old best case (every hit is signed).
+  const SIGNED_P_PRIOR = 0.05;          // unverified chance that a pull of a card with ready copies comes out signed (server-side roll)
+  const SIGNED_HORIZON_H = 0.5;         // hours until our own hit lands; copies others claim in that time are lost
+  const SAVE_WAIT_MAX_MS = 6 * 3600e3;  // saving for a pricier pack gives up after this and opens the best affordable pack instead
   // v9.3: one definition of "this pack can be opened right now": not retired, started (from) and not past its until time.
   function packLive(p, now = Date.now()) { return !!p && !p.retired && (!p.until || Date.parse(p.until) > now) && (!p.from || Date.parse(p.from) <= now); }
   const SIGNED_LAMBDA = 5;                 // pack score = pts/orb + λ × signed EV/orb (official first-copy score)
@@ -565,6 +570,13 @@
     const a = (S.relHist || {})[readyKey(e)]; if (!a || a.length < 2) return 0;
     const first = a[0], last = a[a.length - 1], dt = (last.t - first.t) / 3600e3;
     return dt > 0.05 && first.left > last.left ? (first.left - last.left) / dt : 0;
+  }
+  // v10.1: copies per hour leaving the pool, or null when the poll history is too short to say
+  function claimRateOf(e, now = Date.now()) {
+    const a = (S.relHist || {})[readyKey(e)]; if (!a || a.length < 2) return null;
+    const dt = (a[a.length - 1].t - a[0].t) / 3600e3;
+    if (!(dt >= 0.05)) return null;
+    return Math.max(0, (a[0].left - a[a.length - 1].left) / dt);
   }
   function releaseActive(now = Date.now()) {
     for (const e of S.signedList || []) {
@@ -865,7 +877,7 @@
       if (!S.colKnown) for (const r of S.evBase) { r.est = true; r.note = (r.note ? r.note + '; ' : '') + 'collection not loaded yet: assuming no copies owned'; }
       S.evDirty = false; S.evAt = now;
     }
-    const adj = applyReadySignedValue(S.evBase, { packs: S.packs, signed: S.signedList, chances: S.cardChance, own: S.own, stockRule: cfg.stockRule, now });
+    const adj = applyReadySignedValue(S.evBase, { packs: S.packs, signed: S.signedList, chances: S.cardChance, own: S.own, stockRule: cfg.stockRule, now, signedMode: cfg.signedValue, claimRate: (e) => claimRateOf(e, now) });
     S.evRows = adj.rows; S.signedSkip = adj.skipped;
     const bal = balance();
     const atCap = bal != null && nearCap();   // v9.5/v10: guard line below the cap, plus refill projection
@@ -873,6 +885,9 @@
       ? chooseBestPointsPack(S.evRows, { atCap })
       : choosePointsPack(S.evRows, S.ptsCurrent, { atCap });
     if (!ch) return null;
+    // v10.1: selling, trade-in and Exchange thresholds use the best BASE pts/orb (no signed premium), and the floor test too
+    { const bases = S.evRows.map((r) => (r.basePts != null ? r.basePts : r.ptsPerOrb)).filter((x) => x != null && isFinite(x));
+      if (bases.length) { ch.bestPtsWithSigned = ch.bestPts; ch.bestPts = Math.max(...bases); ch.belowFloor = ch.bestPts < EV_FLOOR; ch.floorStop = ch.belowFloor && !(atCap && EV_FLOOR_IGNORE_AT_CAP); } }
     if (ch.id !== S.ptsCurrent) {
       log(`value pack → ${ch.row.name} (${ch.reason}) | ${blendWhy(ch.row)} | value/orb: ${fmtEvTable(S.evRows)} | weights: dupes ×${S.weights.dupeW}, rare lean ${S.weights.lean.toFixed(2)} (low-rarity ${Math.round(100 * S.weights.lowDone)}% done)`);
       for (const r of S.evRows) if (r.est && r.note) log(`  estimating ${r.name}: ${r.note}`);
@@ -1128,7 +1143,14 @@
     return { unowned, owned };
   }
   // extra real pts/orb if a ready signed copy drops instead of the unsigned print already in the pack EV (1st copy = full signed score, 2nd ≈ 71%, …)
-  function readySignedPerOrb(pack, readyEntries, chances, own) {
+  // chance that a pull of this ready card is signed: SIGNED_P_PRIOR × ready/(ready + copies others claim before ours); claimRate = copies/hour leaving the pool (null = unknown → assume as many competitors as ready copies)
+  function signedProbOf(e, claimRate) {
+    const r = Math.max(0, e.ready || 0); if (!r) return 0;
+    const lam = typeof claimRate === 'function' ? claimRate(e) : null;
+    const compete = lam == null || !isFinite(lam) ? r : Math.max(0, lam) * SIGNED_HORIZON_H;
+    return SIGNED_P_PRIOR * (r / (r + compete));
+  }
+  function readySignedPerOrb(pack, readyEntries, chances, own, pOf) {
     if (!pack || !(pack.price > 0) || pack.retired) return 0;
     let ev = 0;
     for (const e of readyEntries || []) {
@@ -1136,11 +1158,11 @@
       const ch = chances && chances[pack.id] && chances[pack.id][key];
       if (!(ch > 0)) continue;
       const extra = signedMarginalForEntry(e, own) - unsignedMarginalForEntry(e, own);
-      if (extra > 0) ev += (pack.size || 1) * (ch / 100) * extra;
+      if (extra > 0) ev += (pack.size || 1) * (ch / 100) * extra * (typeof pOf === 'function' ? pOf(e) : 1);
     }
     return ev / pack.price;
   }
-  function applyReadySignedValue(rows, { packs, signed, chances, own, stockRule, now } = {}) {
+  function applyReadySignedValue(rows, { packs, signed, chances, own, stockRule, now, signedMode = 'off', claimRate } = {}) {
     const { unowned, owned } = splitReadySigned(signed, own, stockRule, now);
     const ready = unowned.concat(owned);
     if (!ready.length) return { rows: rows || [], skipped: owned, ready: [] };
@@ -1149,9 +1171,13 @@
       ready,
       rows: (rows || []).map((r) => {
         const pack = (packs || []).find((p) => p.id === r.id);
-        const add = pack ? readySignedPerOrb(pack, ready, chances, own) : 0;
-        if (!(add > 0) || r.perOrb == null) return { ...r, signedAdd: 0 };
-        return { ...r, ev: r.ev + add * r.cost, score: (r.score != null ? r.score : r.ev) + add * r.cost, ptsPerOrb: (r.ptsPerOrb != null ? r.ptsPerOrb : r.perOrb) + add, perOrb: r.perOrb + add, signedAdd: add };
+        if (!pack || r.perOrb == null) return { ...r, signedAdd: 0 };
+        const full = readySignedPerOrb(pack, ready, chances, own);                                   // best case: every hit is signed (display only unless mode 'full')
+        const safe = readySignedPerOrb(pack, ready, chances, own, (e) => signedProbOf(e, claimRate)); // cautious
+        const add = signedMode === 'full' ? full : signedMode === 'safe' ? safe : 0;
+        const base = { ...r, basePts: r.ptsPerOrb, basePerOrb: r.perOrb, signedFull: full, signedSafe: safe };
+        if (!(add > 0)) return { ...base, signedAdd: 0 };
+        return { ...base, ev: r.ev + add * r.cost, score: (r.score != null ? r.score : r.ev) + add * r.cost, ptsPerOrb: (r.ptsPerOrb != null ? r.ptsPerOrb : r.perOrb) + add, perOrb: r.perOrb + add, signedAdd: add };
       }),
     };
   }
@@ -1319,7 +1345,7 @@
     return { id: best.id, row: best, best, bestPts: best.ptsPerOrb, reason: 'best pts/orb', floorStop: below && !(atCap && EV_FLOOR_IGNORE_AT_CAP), belowFloor: below };
   }
   // leftover orbs: if the best pack costs more than you have, open the best affordable pack only when its pts/orb is within SWITCH_MARGIN of the best; otherwise wait.
-  function chooseAffordablePack(rows, have, reserve = 0, { margin = SWITCH_MARGIN } = {}) {
+  function chooseAffordablePack(rows, have, reserve = 0, { margin = SWITCH_MARGIN, etaOf, maxWaitMs = SAVE_WAIT_MAX_MS, atCap = false } = {}) {
     const ok = (rows || []).filter((r) => r.ptsPerOrb != null && isFinite(r.ptsPerOrb) && r.cost > 0);
     if (!ok.length) return null;
     const best = ok.reduce((a, b) => (b.ptsPerOrb > a.ptsPerOrb || (b.ptsPerOrb === a.ptsPerOrb && b.cost < a.cost) ? b : a));
@@ -1331,6 +1357,10 @@
     if (alt.ptsPerOrb + 1e-12 >= best.ptsPerOrb * (1 - margin)) {
       return { action: 'open', row: alt, best, need: needOf(alt), reason: `affordable: ${alt.name} ${alt.ptsPerOrb.toFixed(3)} is within ${Math.round(margin * 100)}% of ${best.name} ${best.ptsPerOrb.toFixed(3)}` };
     }
+    // v10.1: waiting costs nothing in orbs, but it must not run into the cap or last forever → near the cap, or when the wait is longer than maxWaitMs, open the best affordable pack now
+    const eta = typeof etaOf === 'function' ? etaOf(needOf(best)) : null;
+    if (atCap) return { action: 'open', row: alt, best, alt, need: needOf(alt), reason: `near the orb cap: ${alt.name} now instead of waiting for ${best.name}` };
+    if (eta != null && eta > maxWaitMs) return { action: 'open', row: alt, best, alt, need: needOf(alt), reason: `wait for ${best.name} is ${Math.round(eta / 3600e3)} h: opening ${alt.name} ${alt.ptsPerOrb.toFixed(3)} pts/orb instead of ${best.ptsPerOrb.toFixed(3)}` };
     return { action: 'wait', row: best, best, alt, need: needOf(best), reason: 'below-margin' };
   }
   // plain-words split of why a pack scores what it does: new-card points vs rare-card bonus vs duplicates
@@ -1406,7 +1436,7 @@
       S.tradePlan = tradeInPlan(S.ownedCards, S.favs, now); S.tradePlanAt = now; S.tradeDirty = false;
     }
     const plan = S.tradePlan, ch = S.ptsChoice, best = ch && ch.row;
-    const bestPts = best ? (best.ptsPerOrb ?? best.perOrb) : null;
+    const bestPts = ch && ch.bestPts > 0 ? ch.bestPts : (best ? (best.basePts ?? best.ptsPerOrb ?? best.perOrb) : null);   // v10.1: base rate, never the signed-inflated one
     const share = best ? newShareOf(best, S.contents, S.vt || versionTable(S.modOdds, S.shownOdds)) : null;
     const q = S.tradeQuote && now - S.tradeQuote.at < 30 * 60e3 && S.tradeQuote.value != null ? S.tradeQuote : null;
     const value = q ? q.value : plan.valueEst;
@@ -2295,7 +2325,7 @@
     S.floorNote = '';
     // points mode (and any pointsPick): never open a worse-ratio pack just because it fits; wait if the leftover pack is too far below the best
     if ((cfg.mode === 'points' || pick.pointsPick) && !signedPick) {
-      const spend = chooseAffordablePack(S.evRows, bal, Number(cfg.reserve) || 0);
+      const spend = chooseAffordablePack(S.evRows, bal, Number(cfg.reserve) || 0, { etaOf: orbEta, atCap: nearCap() });
       if (spend && spend.action === 'wait') {
         S.nextAt = spend.need && orbEta(spend.need) ? Date.now() + orbEta(spend.need) : 0;
         const eta = S.nextAt ? S.nextAt - Date.now() : 0;
@@ -2519,6 +2549,7 @@
         <div class="row"><label title="Stop the hunt after this many paid orbs this session. 0 = no cap.">Budget <input type="number" min="0" step="100" data-c="huntBudget"></label></div>
       </div>
       <div class="sub">
+        <label title="How ready signed cards change the points pick. Off: shown only (default). Cautious: adds 5% of the extra signed points, cut by how fast others claim the copies. Full: the old best case (every hit is signed; usually overvalues)">Signed value <select data-c="signedValue"><option value="off">Off</option><option value="safe">Cautious</option><option value="full">Full</option></select></label>
         <label title="Also treat signed copies with left&gt;0 but ready 0 as droppable (not confirmed; usually wastes orbs)."><input type="checkbox" data-c="stockLeft"> Count left&gt;0</label>
         <label title="After a signed pull, click the site's Favorite button on that card."><input type="checkbox" data-c="favSigned"> Favourite signed</label>
       </div>
@@ -2549,6 +2580,8 @@
     const sv = q('saveForSigned'), shrs = q('saveMaxHours'), chs = q('chaseCards');
     md.value = cfg.mode; gl.value = cfg.goal || 'points'; hb.value = cfg.huntBudget; sl.checked = cfg.stockRule === 'left'; fs.checked = !!cfg.favSigned; ar.checked = cfg.autoReload !== false; hp.checked = cfg.humanPace !== false; ab.checked = cfg.awayBreaks !== false;
     sv.checked = cfg.saveForSigned !== false; shrs.value = cfg.saveMaxHours; chs.value = (cfg.chaseCards || []).join(', ');
+    const svl = q('signedValue'); svl.value = cfg.signedValue || 'off';
+    svl.addEventListener('change', () => { cfg.signedValue = svl.value; save(); log('signed value →', cfg.signedValue); S.evAt = 0; S.evDirty = true; refreshPick(); paint(); wake?.(); });
     md.addEventListener('change', () => { cfg.mode = md.value; save(); log('signed policy →', cfg.mode); refreshPick(); paint(); wake?.(); });
     gl.addEventListener('change', () => { cfg.goal = gl.value; S.evDirty = true; S.ptsCurrent = null; save(); log('pack value →', cfg.goal); refreshPick(); paint(); wake?.(); });
     ht.addEventListener('change', () => { cfg.huntTarget = ht.value; save(); log('hunt target →', cfg.huntTarget || 'any'); refreshPick(); paint(); wake?.(); });
@@ -2601,8 +2634,8 @@
     const r = S.ptsChoice?.row;
     if (!r) return pick.why || '';
     const readyNote = r.signedAdd > 0
-      ? ` Ready signed cards add ${r.signedAdd.toFixed(3)} pts/orb here and are already included.`
-      : ((S.signedList || []).some((e) => (e.ready || 0) > 0) ? ' Ready signed cards are included at their real points, with no extra priority.' : '');
+      ? ` Base ${(r.basePts ?? r.ptsPerOrb - r.signedAdd).toFixed(3)} pts/orb plus a cautious ${r.signedAdd.toFixed(3)} for ready signed cards.`
+      : ((S.signedList || []).some((e) => (e.ready || 0) > 0) ? ' Ready signed cards are shown but not counted: whether a pull comes out signed is decided by the site.' : '');
     if (cfg.goal === 'points' || !cfg.goal) {
       return `${r.name} has the best leaderboard points per orb for your collection (${(r.ptsPerOrb ?? r.perOrb).toFixed(3)} pts/orb).${readyNote}`;
     }
@@ -2666,11 +2699,15 @@
     html('[data-mix]', mp && mp.score > 0 ? `<i style="width:${(100 * mp.newPts / mp.score).toFixed(1)}%;background:#5ad19a" title="new prints: points from prints you don't own"></i><i style="width:${(100 * mp.bonus / mp.score).toFixed(1)}%;background:#b48cff" title="bonus for new and rare cards"></i><i style="width:${(100 * mp.dupePts / mp.score).toFixed(1)}%;background:#6b7280" title="duplicates (counted at ${Math.round(100 * (S.weights?.dupeW ?? DUPE_WEIGHT))}%)"></i>` : '');
     const evEl = h.querySelector('[data-ev]');
     if (evEl) {
-      const rows = (S.evRows || []).filter((x) => x.perOrb != null).sort((a, b) => b.perOrb - a.perOrb).slice(0, 5);
+      const rows = (S.evRows || []).filter((x) => x.perOrb != null).sort((a, b) => b.perOrb - a.perOrb).slice(0, 8);
       const top = rows.length ? rows[0].perOrb : 1;
       const parts = [];
       if (mp && mp.score > 0) parts.push(`<div>${blendWhy(mixRow)}</div>`);
-      if (mixRow && mixRow.signedAdd > 0) parts.push(`<div>+${mixRow.signedAdd.toFixed(3)} pts/orb from ready signed cards (included in pts/orb)</div>`);
+      { const sr = (mixRow && mixRow.signedFull > 0) ? mixRow : (S.evRows || []).filter((x) => x.signedFull > 0).sort((a, b) => b.signedFull - a.signedFull)[0];
+        if (sr) { const bp = sr.basePts ?? (sr.ptsPerOrb - (sr.signedAdd || 0));
+          parts.push(sr.signedAdd > 0
+            ? `<div>${esc(sr.name)}: base ${bp.toFixed(3)} pts/orb + ${sr.signedAdd.toFixed(3)} cautious signed premium (best case +${sr.signedFull.toFixed(3)}, unverified)</div>`
+            : `<div title="Whether a pull of a ready signed card comes out signed is decided on the server. Not counted in the pick (Advanced → Signed value).">Ready signed cards, not counted: ${esc(sr.name)} base ${bp.toFixed(3)} pts/orb · signed best case +${sr.signedFull.toFixed(3)}, cautious +${sr.signedSafe.toFixed(3)}</div>`); } }
       if (cfg.mode === 'points') parts.push('<div>Points only: signed cards do not jump the queue.</div>');
       if (cfg.mode !== 'points' && (S.signedSkip || []).length && !(mixRow && mixRow.signedAdd > 0)) parts.push(`<div>Skipped ${S.signedSkip.map((e) => `${esc(e.card.name)} (owned ×${e.owned})`).join(', ')} — a second copy does not beat the value pack</div>`);
       if (rows.length) parts.push(`<table><tr><td>Pack</td><td class="n" title="real leaderboard points per orb (1/√n per copy group)">pts/orb</td><td class="n" title="cards you have no copy of, per pack opened">new/open</td><td class="n" style="width:60px" title="the blended score the pick uses">Value/orb</td></tr>${rows.map((x) => `<tr class="${x.id === S.ptsCurrent ? 'cur' : ''}"><td>${esc(x.name.replace(/ Pack$/, ''))}${x.est ? '~' : ''}</td><td class="n">${x.ptsPerOrb != null ? x.ptsPerOrb.toFixed(2) : '–'}</td><td class="n">${x.parts ? x.parts.newCardsPerOpen.toFixed(1) : '–'}</td><td><div class="mb" title="${x.perOrb.toFixed(3)}" style="width:${Math.max(4, Math.round(54 * x.perOrb / top))}px;margin-left:auto"></div></td></tr>`).join('')}</table>`);
