@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         GD Gacha - Auto Opener (Points + Signed)
 // @namespace    http://tampermonkey.net/
-// @version      10.3
-// @description  v10.3 (rarity buy orders through the site's own Market → Exchange → Buy → By rarity form with "Skip levels I have" ticked, so every fill is a level you don't own and adds its full score: legendary icon ≤2,350, legendary ≤320, mythic ≤1,365, legendary holo ≤1,300 orbs each, each capped at score ÷ max(0.6, 1.3 × best pack pts/orb); one open order per spec, ≤9,000 orbs held in orders, ≤6 orders/16,000 orbs a day, pack reserve kept, form + site quote + confirm box re-checked and a request interlock that only lets the exact armed order through). v10.2 (Exchange buys valued by the listing's actual version and your owned copies of that exact print; buys only when marginal pts/orb ≥ max(0.6, 1.3 × best base pack pts/orb), re-checked from a fresh collection read before each click and on the confirm box, which must show the evaluated price; per-card cap 6,000 and daily cap 14,000 orbs; looks through the site's Icon/Legendary filters; panel lists top Exchange targets and today's spend vs cap; selling always uses the +EV check, even with the 'all' policy, and never sells when the collection or best rate is unknown) · v10.1 (fix: ready signed cards no longer inflate the pack pick. In points mode the pick is pure marginal pts/orb for every pack (Easy & Medium … Extreme, List, Challenge), recomputed from your owned copies after every open, so it moves up to pricier packs on its own as duplicates drag cheap packs down. Ready signed cards are display-only (premium 0) because whether a pull of a ready card comes out signed is decided on the server and is unverified; Advanced option 'Signed value' = Off (default) / Cautious (5% × availability of the extra signed points) / Full (old best case). Selling, trade-in and Exchange thresholds always use the base pts/orb. Saving for a pricier pack gives up after 6 h and never delays a cap-guard spend) · v10.0 (fixes the stuck 'Starting…', away breaks that always resume and never waste orbs, pointer-movement clicks, duplicate selling ON by default, EV-checked Exchange buys ON by default with an orb reserve and daily caps) · v9.5.1 (fix: stuck on 'Starting…' — pack-odds reading now runs in the background with timeouts, live 'waiting on' status + Retry) · v9.5 (Dec 11 2026 market/trade-in update: Rules/TOS gate pause, live pack-odds rescale for lucky hour / Extreme mythic change, read-only trade-in + Exchange price check, orb-cap guard at 70–80% of the 5,000 cap): opens the pack with the highest real leaderboard points per orb for YOUR collection (score.ts 1/√n per copy group, including ready signed cards at their marginal value). No signed-card or i n j u r y priority unless you turn it on under Advanced. New/rare-card mix is also an advanced override, off by default. New panel. Duplicate selling and Exchange buys can each be switched off in the panel.
+// @version      10.4
+// @description  v10.4 (nightly rest: one long quiet block at night, start jittered 23:00–03:00 local, about 8 h, sized so refill sits unused at the 5,000 cap for ~4 h and cuts about 10% of a day's orbs, about 10.2% fewer in the 120-day simulation (Advanced: Off / 10 / 15 / 20%, default 10%); daily orbs and free packs still claimed before or after it; the orb-cap guard is paused only inside the window; survives reloads; ends by the clock and always resumes) · v10.3 (rarity buy orders through the site's own Market → Exchange → Buy → By rarity form with "Skip levels I have" ticked, so every fill is a level you don't own and adds its full score: legendary icon ≤2,350, legendary ≤320, mythic ≤1,365, legendary holo ≤1,300 orbs each, each capped at score ÷ max(0.6, 1.3 × best pack pts/orb); one open order per spec, ≤9,000 orbs held in orders, ≤6 orders/16,000 orbs a day, pack reserve kept, form + site quote + confirm box re-checked and a request interlock that only lets the exact armed order through). v10.2 (Exchange buys valued by the listing's actual version and your owned copies of that exact print; buys only when marginal pts/orb ≥ max(0.6, 1.3 × best base pack pts/orb), re-checked from a fresh collection read before each click and on the confirm box, which must show the evaluated price; per-card cap 6,000 and daily cap 14,000 orbs; looks through the site's Icon/Legendary filters; panel lists top Exchange targets and today's spend vs cap; selling always uses the +EV check, even with the 'all' policy, and never sells when the collection or best rate is unknown) · v10.1 (fix: ready signed cards no longer inflate the pack pick. In points mode the pick is pure marginal pts/orb for every pack (Easy & Medium … Extreme, List, Challenge), recomputed from your owned copies after every open, so it moves up to pricier packs on its own as duplicates drag cheap packs down. Ready signed cards are display-only (premium 0) because whether a pull of a ready card comes out signed is decided on the server and is unverified; Advanced option 'Signed value' = Off (default) / Cautious (5% × availability of the extra signed points) / Full (old best case). Selling, trade-in and Exchange thresholds always use the base pts/orb. Saving for a pricier pack gives up after 6 h and never delays a cap-guard spend) · v10.0 (fixes the stuck 'Starting…', away breaks that always resume and never waste orbs, pointer-movement clicks, duplicate selling ON by default, EV-checked Exchange buys ON by default with an orb reserve and daily caps) · v9.5.1 (fix: stuck on 'Starting…' — pack-odds reading now runs in the background with timeouts, live 'waiting on' status + Retry) · v9.5 (Dec 11 2026 market/trade-in update: Rules/TOS gate pause, live pack-odds rescale for lucky hour / Extreme mythic change, read-only trade-in + Exchange price check, orb-cap guard at 70–80% of the 5,000 cap): opens the pack with the highest real leaderboard points per orb for YOUR collection (score.ts 1/√n per copy group, including ready signed cards at their marginal value). No signed-card or i n j u r y priority unless you turn it on under Advanced. New/rare-card mix is also an advanced override, off by default. New panel. Duplicate selling and Exchange buys can each be switched off in the panel.
 // @match        https://gachagd.com/*
 // @grant        none
 // @run-at       document-start
@@ -130,7 +130,7 @@
   const EM_PTS_PER_ORB = 0.478117;                       // first-copy Easy & Medium EV (still 0.855 after the Nov 29 update). A filled binder earns closer to 0.58/orb.
   // 'ev' (default): sell a duplicate only if sellPrice * 0.855 > copyScore.  'all': every extra copy beyond one per version.
   // sell:false = OFF.  Simulation (sell_policy_sim.py): keeping everything is best for Easy & Medium; 'ev' never loses and 'all' loses points.
-  const cfg = { running: true, freePacks: true, reserve: 0, pack: DEFAULT_PACK, mode: 'points', goal: 'points', stockRule: 'ready', huntTarget: '', huntBudget: 0, favSigned: false, autoReload: true, humanPace: true, awayBreaks: true, market: true, saveForSigned: true, saveMaxHours: 6, chaseCards: ['i n j u r y'], sell: true, sellPolicy: 'ev', protectHigh: true, sellOlder: false };
+  const cfg = { running: true, freePacks: true, reserve: 0, pack: DEFAULT_PACK, mode: 'points', goal: 'points', stockRule: 'ready', huntTarget: '', huntBudget: 0, favSigned: false, autoReload: true, humanPace: true, awayBreaks: true, restPct: 10, market: true, saveForSigned: true, saveMaxHours: 6, chaseCards: ['i n j u r y'], sell: true, sellPolicy: 'ev', protectHigh: true, sellOlder: false };
   try { Object.assign(cfg, JSON.parse(localStorage.getItem(LS_KEY) || '{}')); } catch (_) {}
   if (cfg.mode === 'balanced' && cfg.migratedAuto86 !== true) { cfg.mode = 'auto'; cfg.migratedAuto86 = true; }
   // v9.1: points over everything. One-time switch off signed priority and the new/rare mix; both stay available under Advanced.
@@ -149,6 +149,7 @@
   cfg.autoReload = cfg.autoReload !== false;
   cfg.humanPace = cfg.humanPace !== false;
   cfg.awayBreaks = cfg.awayBreaks !== false;
+  cfg.restPct = cfg.restPct == null || cfg.restPct === '' ? 10 : ([0, 10, 15, 20].includes(Number(cfg.restPct)) ? Number(cfg.restPct) : 10);   // v10.4: nightly rest target cut, 0 = Off; unset (incl. upgrade from v10.3) = 10%, a saved choice is kept
   // v10: selling duplicates is ON by default (David, Dec 11 2026). One-time switch for saved settings; after that the checkbox is respected as saved.
   if (cfg.migratedSell10 !== true) { cfg.sell = true; cfg.migratedSell10 = true; save0(); }
   if (cfg.migratedMarket10 !== true) { cfg.market = true; cfg.migratedMarket10 = true; save0(); }
@@ -164,7 +165,7 @@
       if (typeof window !== 'undefined' && window.__gdOpenerVersion) return String(window.__gdOpenerVersion);
       if (typeof GM_info !== 'undefined' && GM_info.script && GM_info.script.version) return String(GM_info.script.version);
     } catch (e) {}
-    return '10.3';
+    return '10.4';
   })();
   function fmtCheckTime(ts) {
     try { return new Date(ts).toLocaleTimeString('en-US', { timeZone: 'America/New_York', hour: 'numeric', minute: '2-digit' }); } catch (e) { return ''; }
@@ -562,6 +563,7 @@
   function nextSignedDelay(now = Date.now()) {
     if (cfg.humanPace === false) return SIGNED_POLL_MS;
     if (inDailyDropWindow(now)) return rnd(20e3, 40e3);
+    if (restActive(now)) return rnd(10 * 60e3, 16 * 60e3);   // v10.4
     const winStart = nextUtcMidnight(now) - 30e3;
     const normal = releaseActive(now) ? rnd(45e3, 75e3) : rnd(120e3, 180e3); // v9: copies of a card we want are being released → look more often
     if (winStart > now && winStart - now < normal) return Math.max(0, winStart - now) + rnd(0, 1000);
@@ -603,6 +605,7 @@
   function signedPollMinGap(now = Date.now()) {
     if (cfg.humanPace === false) return SIGNED_POLL_MS;
     if (inDailyDropWindow(now)) return 20e3;
+    if (restActive(now)) return 8 * 60e3;   // v10.4: resting — a sleeper's tab is not polling every 2 minutes
     return releaseActive(now) ? 45e3 : 120e3;
   }
   function rollChanceEvery() {
@@ -648,6 +651,184 @@
     S.nextAt = Date.now() + ms;
     return ms;
   }
+  // ───── v10.4: nightly rest (David, Dec 14 2026: "reduce it, not by a ton"; default 10% → ~10% fewer orbs a day) ─────
+  // Why this works: David's spend is refill-limited (refill 1,200 orbs/h × 24 + 3,000 daily claim ≈ 31.8k/day, which matches his mint times), so the only way to spend less
+  // is to let refill go unused. Refill stops at the 5,000 cap (just ~100/h slower accrual above it), so a rest only costs orbs once the wallet is full. One long
+  // block at night: start 23:00–03:00 local (centre 01:00), length = time to fill the wallet from its balance at the start + the extra hours that cut the chosen % of a day's
+  // orbs (a per-night factor 0.75–1.25 makes the days uneven). Persisted in localStorage, so a reload mid-rest stays resting. The cap guard does NOT apply inside the window;
+  // outside it nothing changes. Ends by the clock only (never needs a click) and the loop always resumes. Daily orbs/free packs reset at 00:00 UTC (19:00 ET), outside the window;
+  // any free pack with an expiry inside the window is claimed before the rest starts or, if it shows up later, claimed during the rest.
+  const REST_LS = 'gdao:rest';
+  const REST_CENTER_H = 25;                 // window start, hours after the local midnight of the evening's date (25 = 01:00 next morning)
+  const REST_JITTER_H = 2;                  // ± hours → starts between 23:00 and 03:00 local
+  const REST_MIN_H = 2, REST_MAX_H = 12;    // hard limits on a window; a stored window longer than this is discarded
+  const REST_DAILY_ORBS = 3000;             // daily claim at max streak (1,000 + 200/day up to 3,000); used only to size a day's orb income
+  const REST_RATE_DEFAULT = 1200, REST_SLOW_DEFAULT = 100;   // used until the site's own wallet reply gives perHour / slowPerHour
+  const REST_FACTOR_LO = 0.75, REST_FACTOR_HI = 1.25;        // per-night multiplier on the target cut (mean 1.0)
+  const restPct = () => { const v = Number(cfg.restPct); return v === 10 || v === 15 || v === 20 ? v : 0; };
+  function restLoad() { try { const o = JSON.parse(localStorage.getItem(REST_LS) || 'null'); return o && typeof o === 'object' ? o : null; } catch (_) { return null; } }
+  function restSave() { try { localStorage.setItem(REST_LS, JSON.stringify(S.rest || null)); } catch (_) {} }
+  function restSane(r, now) {
+    if (!r || !Number.isFinite(r.startAt)) return null;
+    if (r.state === 'planned') return Number.isFinite(r.factor) && r.startAt - now < 4 * 864e5 ? r : null;
+    if (r.state === 'resting') return Number.isFinite(r.endAt) && r.endAt > r.startAt && r.endAt - r.startAt <= (REST_MAX_H + 0.5) * 3600e3 && r.endAt - now <= (REST_MAX_H + 0.5) * 3600e3 ? r : null;
+    return null;
+  }
+  // length of a window that starts with bal0 orbs: fill time (wallet climbs to the cap, no loss) + extra hours at the cap (lose rate − slow per hour) worth pct% of a day's orbs
+  function restSizing(bal0, factor, pct = restPct()) {
+    const rate = refillPerHour() || REST_RATE_DEFAULT, cap = orbCap();
+    const sp = S.wallet && Number(S.wallet.slowPerHour);
+    const slow = sp >= 0 && sp < rate ? sp : Math.min(REST_SLOW_DEFAULT, rate / 2);
+    const income = rate * 24 + REST_DAILY_ORBS;
+    const fillH = Math.max(0, (cap - Math.max(0, bal0)) / rate);
+    const cutOrbs = (pct / 100) * income * factor;
+    const wasteH = cutOrbs / (rate - slow);
+    const ms = clamp((fillH + wasteH) * 3600e3, REST_MIN_H * 3600e3, REST_MAX_H * 3600e3);
+    return { ms, lenH: ms / 3600e3, fillH, wasteH, cutOrbs, rate, cap, slow, income };
+  }
+  // next window: first evening whose jittered start is at least 20 min away and 8 h after the last one ended
+  function restPlanNext(now, lastEnd, hist) {
+    const b = new Date(now), notBefore = Math.max(now + 20 * 60e3, (lastEnd || 0) + 8 * 3600e3);
+    let startAt = 0;
+    for (let k = -1; k <= 4 && !startAt; k++) {
+      let j = randn() * 1.1; for (let i = 0; i < 20 && Math.abs(j) > REST_JITTER_H; i++) j = randn() * 1.1;   // re-draw instead of clamping: no pile-up at 23:00 / 03:00
+      const h = REST_CENTER_H + clamp(j, -REST_JITTER_H, REST_JITTER_H);
+      const t = new Date(b.getFullYear(), b.getMonth(), b.getDate() + k + Math.floor(h / 24), Math.floor(h % 24), Math.floor((h % 1) * 60), Math.floor(rnd(0, 60))).getTime();
+      if (t >= notBefore) startAt = t;
+    }
+    if (!startAt) startAt = notBefore + rnd(1, 3) * 3600e3;
+    const factor = rnd(REST_FACTOR_LO, REST_FACTOR_HI);
+    return { state: 'planned', startAt, factor, flushed: false, lastEnd: lastEnd || 0, hist: Array.isArray(hist) ? hist.slice(-7) : [] };
+  }
+  function restActive(now = Date.now()) { const r = S.rest; return restPct() > 0 && !!r && r.state === 'resting' && now < r.endAt; }
+  function restFinish(now, why) {
+    const r = S.rest, hist = ((r && r.hist) || []).slice();
+    if (r && r.state === 'resting') hist.push({ s: r.startedAt || r.startAt, e: Math.min(now, r.endAt), len: +((Math.min(now, r.endAt) - (r.startedAt || r.startAt)) / 3600e3).toFixed(2), cut: Math.round(r.cutOrbs || 0) });
+    S.rest = restPlanNext(now, now, hist); restSave();
+    S.nextAt = 0; S.breakUntil = 0;
+    log('rest ended (' + why + ') — resuming; next rest around ' + fmtLocalTime(S.rest.startAt));
+    setStatus('Back from rest', 'work');
+  }
+  function restUrgentClaim(now, r) {   // a free pack that expires before the window ends must be claimed now
+    if ((r.urgentAfter || 0) > now) return false;
+    try { return freePacks().some((p) => p.until && Date.parse(p.until) - now < (r.endAt - now) + 10 * 60e3 && packBtn(p.name) && (S.freeBackoff[p.id] || 0) <= now); } catch (_) { return false; }
+  }
+  function fmtLocalTime(ts) { try { return new Date(ts).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }); } catch (_) { return ''; } }
+  // null = no rest right now (carry on exactly like v10.3). Otherwise { ms } to wait, plus claim:true when the free packs / daily orbs should be claimed first.
+  function restGate(now = Date.now(), bal = balance()) {
+    if (!(restPct() > 0)) {
+      if (S.rest && S.rest.state === 'resting') { log('nightly rest switched off — resuming'); restFinish(now, 'switched off'); }
+      return null;
+    }
+    if (S.rest === undefined) S.rest = restLoad();
+    let r = restSane(S.rest, now);
+    if (!r) { S.rest = r = restPlanNext(now, S.rest && Number(S.rest.lastEnd) || 0, S.rest && S.rest.hist); restSave(); log('rest planned for ' + new Date(r.startAt).toString().slice(0, 21)); }
+    if (r.state === 'resting') {
+      if (now >= r.endAt) { restFinish(now, 'time is up'); return null; }
+      S.nextAt = r.endAt;
+      return { ms: Math.min(r.endAt - now, rnd(15e3, 30e3)), claim: restUrgentClaim(now, r), resting: true };
+    }
+    if (now < r.startAt) return null;
+    if (!r.armedAt) { r.armedAt = now; restSave(); }   // first moment we saw the start time: on time (script was running) or late (script opened mid-night)
+    const z = restSizing(bal == null ? 150 : bal, r.factor);
+    const onTime = r.armedAt - r.startAt < 20 * 60e3, endAt = onTime ? now + z.ms : r.startAt + z.ms;   // on time: a full-length window from now (even after a short claim pass / lucky-hour wait)
+    if (endAt - now < 30 * 60e3) { log('rest skipped: the window already passed'); S.rest = restPlanNext(now, endAt, r.hist); restSave(); return null; }
+    if (now - r.startAt < 90 * 60e3 && oddsBoosted()) return null;   // boosted odds (lucky hour): start up to 90 min late
+    if (!r.flushed && now - r.armedAt < 20 * 60e3) return { ms: 0, claim: true, preStart: true };   // claim anything claimable (and expiring) before going quiet (gives up after 20 min)
+    Object.assign(r, { state: 'resting', startedAt: now, endAt, bal0: bal == null ? 150 : bal, lenH: +z.lenH.toFixed(2), fillH: +z.fillH.toFixed(2), wasteH: +z.wasteH.toFixed(2), cutOrbs: Math.round(z.cutOrbs) });
+    S.breakUntil = 0; S.nextAt = endAt; restSave();
+    log('REST starts — ' + z.lenH.toFixed(1) + ' h (' + z.fillH.toFixed(1) + ' h to fill the wallet + ' + z.wasteH.toFixed(1) + ' h at the cap ≈ ' + Math.round(z.cutOrbs).toLocaleString() + ' orbs, ' + restPct() + '% target); back around ' + fmtLocalTime(endAt) + '; the cap guard is paused until then');
+    return { ms: rnd(15e3, 30e3), resting: true };
+  }
+  function restLine(now = Date.now()) {
+    if (!(restPct() > 0)) return '';
+    const r = S.rest === undefined ? restLoad() : S.rest;
+    if (!r || !Number.isFinite(r.startAt)) return 'Rest: planning…';
+    if (r.state === 'resting' && now < r.endAt) return 'Resting — back around ' + fmtLocalTime(r.endAt) + ' (' + fmtDur(r.endAt - now) + ') · resumes by itself';
+    if (r.state === 'planned') { const z = restSizing(150, r.factor); return 'Next rest ≈ ' + fmtLocalTime(r.startAt) + ' · ~' + z.lenH.toFixed(1) + ' h'; }
+    return '';
+  }
+
+  // ───── v10.4: "Points today" (David, Dec 14 2026: "have it display a 24hr … point amount … that resets daily") ─────
+  // Leaderboard points = the site's collectionScore (shared score.ts: copies grouped by exact print, the k-th copy worth 1/√k, rounded), computed from the
+  // cards the script ALREADY holds: S.ownedCards, filled by the collection reads the script/page already make and kept current by pulls (onOpenedCards)
+  // and the script's own sells (forgetCopy). No new requests. The baseline is the score at the last daily reset, 19:00 America/New_York (00:00 UTC while
+  // EST; the zone offset comes from Intl, so DST is handled), kept in localStorage so reloads keep counting. If the script first sees a score mid-day
+  // with no baseline for today, that score becomes the baseline and the line says "(since HH:MM)". If the score cannot be trusted right now (collection
+  // not read yet, or marked changed by a trade/market action and not re-read), the line shows "Points today: —" and nothing is guessed.
+  const PT_LS = 'gdao:ptsday';
+  const PT_TZ = 'America/New_York', PT_RESET_H = 19;
+  const PT_ONTIME_MS = 3 * 60e3;          // a baseline taken within 3 min after the reset counts as "since the reset"
+  const ptFmt = new Intl.DateTimeFormat('en-US', { timeZone: PT_TZ, hourCycle: 'h23', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit' });
+  function ptNyParts(ts) {
+    const o = {};
+    for (const p of ptFmt.formatToParts(new Date(ts))) if (p.type !== 'literal') o[p.type] = Number(p.value);
+    if (o.hour === 24) o.hour = 0;
+    return o;
+  }
+  // UTC ms of Y-M-D HH:MM New York wall time (two offset corrections converge; 19:00 is never skipped or repeated by DST)
+  function ptNyToUtc(y, m, d, hh, mm = 0) {
+    const want = Date.UTC(y, m - 1, d, hh, mm);
+    let t = want;
+    for (let i = 0; i < 3; i++) { const p = ptNyParts(t); t += want - Date.UTC(p.year, p.month - 1, p.day, p.hour, p.minute, p.second); }
+    return t;
+  }
+  // the most recent 19:00 New York time at or before now: { start, key } (key = the New York date on which that 19:00 fell)
+  function ptDayStart(now = Date.now()) {
+    const p = ptNyParts(now);
+    let y = p.year, m = p.month, d = p.day;
+    if (p.hour < PT_RESET_H) { const prev = new Date(Date.UTC(y, m - 1, d) - 864e5); y = prev.getUTCFullYear(); m = prev.getUTCMonth() + 1; d = prev.getUTCDate(); }
+    return { start: ptNyToUtc(y, m, d, PT_RESET_H), key: y + '-' + String(m).padStart(2, '0') + '-' + String(d).padStart(2, '0') };
+  }
+  function ptNyClock(ts) { const p = ptNyParts(ts); const h = p.hour % 12 || 12; return h + ':' + String(p.minute).padStart(2, '0') + (p.hour < 12 ? ' AM' : ' PM'); }
+  // current leaderboard points from the cards already in memory; null when that can't be trusted
+  function ptsNow() {
+    if (!S.colKnown || !Array.isArray(S.ownedCards) || !(S.colAt > 0)) return null;
+    try {
+      const groups = new Map();
+      for (const c of S.ownedCards) {
+        if (!c || c.key == null || !c.rarity) return null;   // an unreadable row: don't guess
+        const v = copyScore(c); if (!(v > 0)) continue;
+        const k = printKey(c); const a = groups.get(k); if (a) a.push(v); else groups.set(k, [v]);
+      }
+      let t = 0;
+      for (const a of groups.values()) { a.sort((x, y) => y - x); t += printTotalSorted(a); }
+      return Number.isFinite(t) ? Math.round(t) : null;
+    } catch (_) { return null; }
+  }
+  function ptLoad() { try { const o = JSON.parse(localStorage.getItem(PT_LS) || 'null'); return o && typeof o === 'object' ? o : null; } catch (_) { return null; } }
+  function ptSave(o) { try { localStorage.setItem(PT_LS, JSON.stringify(o)); } catch (_) {} }
+  const ptValid = (o) => !!o && typeof o.key === 'string' && Number.isFinite(o.base) && Number.isFinite(o.at);
+  function ptSigned(n) { const r = Math.round(n); return (r < 0 ? '−' : '+') + Math.abs(r).toLocaleString('en-US'); }
+  // returns { text, title }
+  function pointsToday(now = Date.now(), cur = ptsNow()) {
+    const day = ptDayStart(now);
+    let b = ptLoad();
+    if (b && !ptValid(b)) b = null;
+    if (cur == null || !Number.isFinite(cur)) return { text: 'Points today: —', title: ptTitle(b, day, null) };
+    if (!b) {
+      b = { key: day.key, start: day.start, base: cur, at: now, mid: now - day.start > PT_ONTIME_MS, last: cur, lastAt: now, prev: null };
+      ptSave(b);
+    } else if (b.key !== day.key) {
+      // a new day started: the previous day's total is the last score seen before the reset minus that day's baseline (only if it was the day right before)
+      const prevDayKey = ptDayStart(day.start - 1).key;
+      const prev = b.key === prevDayKey && Number.isFinite(b.last) && b.lastAt < day.start ? { key: b.key, gain: b.last - b.base, mid: !!b.mid, at: b.at, lastAt: b.lastAt } : null;
+      b = { key: day.key, start: day.start, base: cur, at: now, mid: now - day.start > PT_ONTIME_MS, last: cur, lastAt: now, prev };
+      ptSave(b);
+    } else if (b.last !== cur || !(now - (b.lastAt || 0) < 60e3)) {
+      b.last = cur; b.lastAt = now; ptSave(b);
+    }
+    const gain = cur - b.base;
+    return { text: 'Points today: ' + ptSigned(gain) + (b.mid ? ' (since ' + ptNyClock(b.at) + ')' : ''), title: ptTitle(b, day, cur) };
+  }
+  function ptTitle(b, day, cur) {
+    const parts = ['Leaderboard points gained since the daily reset at 7:00 PM ET'];
+    if (b && ptValid(b) && b.key === day.key) parts.push('baseline ' + Math.round(b.base).toLocaleString('en-US') + (b.mid ? ' (set ' + ptNyClock(b.at) + ' ET)' : '') + (cur != null ? ', now ' + Math.round(cur).toLocaleString('en-US') : ''));
+    if (b && b.prev && Number.isFinite(b.prev.gain)) parts.push('previous day: ' + ptSigned(b.prev.gain) + (b.prev.mid ? ' (counted from ' + ptNyClock(b.prev.at) + ')' : ''));
+    parts.push('Computed from your collection with the site\'s score formula; may differ from the board for signed cards');
+    return parts.join(' · ');
+  }
+
   // ───── v10: away breaks (minutes up to ~an hour). Always resumes by itself; the orb-cap guard overrides any break. ─────
   function oddsBoosted() {   // live chances above the base odds (lucky hour etc.): never be away then
     return (S.packs || []).some((p) => p.price > 0 && p.odds && p.chances && Object.keys(p.odds).some((k) => p.chances[k] != null && Math.abs(p.chances[k] - p.odds[k]) > 0.02 * p.odds[k] + 0.005));
@@ -2594,6 +2775,26 @@
     log(`decision: ${pk.name} · ${pk.price} — ${why} | value/orb: ${rows.length ? fmtEvTable(rows) : "n/a"}`);
   }
 
+  // v10.4: daily orbs + free packs, pulled out of step() so the nightly rest can run it first. Returns the wait in ms if it did something, else 0.
+  async function claimPhase() {
+    if (cfg.freePacks !== false || cfg.mode === 'points') {
+      S.phase = { what: 'the daily orbs / free packs', at: Date.now() };
+      if (await claimOrbs()) return rnd(1200, 2000);
+      for (const p of freePacks()) {
+        if (!packBtn(p.name)) continue;
+        if ((S.freeBackoff[p.id] || 0) > Date.now()) continue;   // v9.3: claimed / cooling down — don't keep paging the carousel to it every cycle
+        const r = await open(p);
+        if (r !== 'skipped') { delete S.freeSkips[p.id]; delete S.freeBackoff[p.id]; return r === 'ok' ? openPaceDelay(p, { free: true }) : 1000; }
+        if (!S.inFlight && (S.freeSkips[p.id] = (S.freeSkips[p.id] || 0) + 1) >= 2) {   // two skips in a row = the site isn't offering it right now (already claimed, or on cooldown)
+          delete S.freeSkips[p.id];
+          S.freeBackoff[p.id] = Date.now() + (p.once ? 15 * 60e3 : 4 * 60e3) + rnd(0, 60e3);
+          log(`${p.name} isn't open-able right now — checking again in ${fmtDur(S.freeBackoff[p.id] - Date.now())}`);
+        }
+      }
+    }
+    return 0;
+  }
+
   // ───────────────────────── main loop (one action at a time) ─────────────────────────
   let wake = null;
   async function step() {
@@ -2615,25 +2816,26 @@
     if (!signedIn()) return setStatus('Waiting for sign-in…', 'idle'), 3000;
     if (S.inFlight) return setStatus('Waiting for the site…', 'work'), 1000;
     if (packDialog()) { await reveal(); return 1500; }
+    { // v10.4: nightly rest. Inside the window nothing is opened, sold or bought and the cap guard does not apply; the clock alone ends it (also after a reload).
+      const rg = restGate(Date.now());
+      if (rg) {
+        if (rg.claim) {
+          const cp = await claimPhase(); if (cp) return cp;
+          if (rg.preStart && S.rest) { S.rest.flushed = true; restSave(); return rnd(600, 1600); }
+          if (S.rest) { S.rest.urgentAfter = Date.now() + 15 * 60e3; restSave(); }
+        }
+        if (S.rest && S.rest.state === 'resting') {
+          const left = S.rest.endAt - Date.now(), bl = balance();
+          setStatus('Resting — back around ' + fmtLocalTime(S.rest.endAt) + ' (' + fmtDur(left) + ') · resumes by itself · orbs ' + (bl == null ? '–' : bl.toLocaleString()), 'idle');
+        }
+        return rg.ms;
+      }
+    }
     { const bg = breakGate(Date.now()); if (bg) return bg; }
     if (otherDialog()) return setStatus('Waiting — a site window is open', 'idle'), 1500;
     if (S.fails >= 3 && !S.downUntil) { siteDown(`${S.fails} failed opens in a row`); return 1000; }
 
-    if (cfg.freePacks !== false || cfg.mode === 'points') {
-      S.phase = { what: 'the daily orbs / free packs', at: Date.now() };
-      if (await claimOrbs()) return rnd(1200, 2000);
-      for (const p of freePacks()) {
-        if (!packBtn(p.name)) continue;
-        if ((S.freeBackoff[p.id] || 0) > Date.now()) continue;   // v9.3: claimed / cooling down — don't keep paging the carousel to it every cycle
-        const r = await open(p);
-        if (r !== 'skipped') { delete S.freeSkips[p.id]; delete S.freeBackoff[p.id]; return r === 'ok' ? openPaceDelay(p, { free: true }) : 1000; }
-        if (!S.inFlight && (S.freeSkips[p.id] = (S.freeSkips[p.id] || 0) + 1) >= 2) {   // two skips in a row = the site isn't offering it right now (already claimed, or on cooldown)
-          delete S.freeSkips[p.id];
-          S.freeBackoff[p.id] = Date.now() + (p.once ? 15 * 60e3 : 4 * 60e3) + rnd(0, 60e3);
-          log(`${p.name} isn't open-able right now — checking again in ${fmtDur(S.freeBackoff[p.id] - Date.now())}`);
-        }
-      }
-    }
+    { const cp = await claimPhase(); if (cp) return cp; }
 
     S.phase = { what: 'the market/signed list', at: Date.now() };
     try { await maybeRefreshMarket(); } catch (e) { warn('market refresh', e); }
@@ -2798,6 +3000,8 @@
 #${HUD_ID} .st{font-size:12.5px;font-weight:600;color:#fff;word-break:break-word;min-height:18px}
 #${HUD_ID} .why{margin-top:3px;font-size:11px;color:#c9cdd8}
 #${HUD_ID} .upd{margin:6px 0 0;font-size:11px;color:var(--warn)}#${HUD_ID} .upd:empty{display:none}
+#${HUD_ID} .rest{margin:4px 0 0;font-size:10.5px;color:var(--mut);opacity:.85}#${HUD_ID} .rest:empty{display:none}
+#${HUD_ID} .ptsd{margin:2px 0 0;font-size:10.5px;color:var(--mut);opacity:.85;font-variant-numeric:tabular-nums}#${HUD_ID} .ptsd:empty{display:none}
 #${HUD_ID} .orbs{display:flex;align-items:baseline;gap:8px;margin-top:10px}
 #${HUD_ID} .orbs b{font-size:22px;font-weight:700;font-variant-numeric:tabular-nums;letter-spacing:-.01em}
 #${HUD_ID} .orbs span{font-size:11px;color:var(--mut)}
@@ -2873,7 +3077,7 @@
 </style>
 <div class="hd"><span class="dot" data-dot></span><span class="ttl">Auto Opener <span class="ver" title="Script version">v${SCRIPT_VERSION}</span><span class="badge ${VIA_LOADER ? 'live' : 'alone'}" data-build title="">${VIA_LOADER ? 'LIVE UPDATE' : 'standalone'}</span></span><span class="mini-sum" data-mini></span><button class="ib min" data-act="min" title="Minimise">–</button></div>
 <div class="bd">
-  <div class="now"><small>Now</small><div class="st" data-st></div><div class="why" data-why></div><div class="upd" data-upd></div></div>
+  <div class="now"><small>Now</small><div class="st" data-st></div><div class="why" data-why></div><div class="upd" data-upd></div><div class="rest" data-rest></div><div class="ptsd" data-ptsd></div></div>
   <div class="orbs"><b data-k="orbs">–</b><span>orbs</span><div class="nx"><span>next open</span><br><b data-k="next">–</b></div></div>
   <div class="bar" title="Progress to the next pack you are paying for"><i data-tgtbar style="width:0"></i></div>
   <div class="tgt"><span data-tgt></span><span data-tgteta></span></div>
@@ -2912,6 +3116,8 @@
     <details data-adv><summary>Advanced overrides</summary>
       <div class="row"><label class="fl" title="Default: real leaderboard points per orb only. Auto mix adds a bonus for new and rare cards you don't own. This does not change signed-card priority.">Pack value<select data-c="goal">
         <option value="points">Points only (recommended)</option><option value="auto">Auto mix (points + new/rare)</option><option value="collector">New &amp; rare cards first</option></select></label></div>
+      <div class="row"><label class="fl" title="One long quiet block at night (starts between 23:00 and 03:00 your time, about 8 hours, varied each night). Refill keeps going until the wallet is full at 5,000, so the first ~4 hours cost nothing; the rest cuts about this share of a day's orbs. Off = never rests. Orbs sit at the cap during it (the cap guard is paused only then); it always ends by itself and daily claims are not missed.">Nightly rest (less daily spend)<select data-c="restPct">
+        <option value="0">Off</option><option value="10">10% (default)</option><option value="15">15%</option><option value="20">20%</option></select></label></div>
       <div class="row"><label class="fl" title="Default is off: signed cards only count for their real points, and never jump the queue. Auto restores injury-then-ready-signed priority. Hunt and Balanced are the older signed-first policies.">Signed policy<select data-c="mode">
         <option value="points">Off — points only (default)</option><option value="auto">Signed first (injury, then ready signed)</option><option value="balanced">Balanced (~35% cap)</option><option value="hunt">Signed hunt</option></select></label></div>
       <div class="huntbox" data-huntbox>
@@ -2937,7 +3143,7 @@
     </details>
   </details>
 </div>
-<div class="ft"><span class="risk">Automation is against gachagd's rules; your account could be banned.</span><button class="go retry" data-act="retry" hidden title="Clear waits and cooldowns and run the next check now">Retry</button><button class="go" data-act="toggle"></button></div>`;
+<div class="ft"><span class="risk">Automation is against gachagd's rules; your account could be banned.</span><button class="go retry" data-act="retry" hidden title="Clear waits and cooldowns and run the next check now">Retry</button><button class="go retry" data-act="wake" hidden title="End tonight's rest now">Wake now</button><button class="go" data-act="toggle"></button></div>`;
     document.body.appendChild(hud);
     try { const p = JSON.parse(localStorage.getItem(POS_LS) || 'null'); if (p && p.mini) { hud.classList.add('mini'); hud.querySelector('[data-act="min"]').textContent = '+'; } if (p && p.left != null) Object.assign(hud.style, { right: 'auto', bottom: 'auto', left: Math.min(p.left, innerWidth - 80) + 'px', top: Math.min(p.top, innerHeight - 40) + 'px' }); } catch (_) {}
     const savePos = () => { try { localStorage.setItem(POS_LS, JSON.stringify({ mini: hud.classList.contains('mini'), left: hud.style.left ? hud.offsetLeft : null, top: hud.style.top ? hud.offsetTop : null })); } catch (_) {} };
@@ -2951,6 +3157,8 @@
     const sv = q('saveForSigned'), shrs = q('saveMaxHours'), chs = q('chaseCards');
     md.value = cfg.mode; gl.value = cfg.goal || 'points'; hb.value = cfg.huntBudget; sl.checked = cfg.stockRule === 'left'; fs.checked = !!cfg.favSigned; ar.checked = cfg.autoReload !== false; hp.checked = cfg.humanPace !== false; ab.checked = cfg.awayBreaks !== false;
     sv.checked = cfg.saveForSigned !== false; shrs.value = cfg.saveMaxHours; chs.value = (cfg.chaseCards || []).join(', ');
+    const rpc = q('restPct'); rpc.value = String(cfg.restPct);
+    rpc.addEventListener('change', () => { cfg.restPct = Number(rpc.value) || 0; save(); log('nightly rest →', cfg.restPct ? cfg.restPct + '%' : 'OFF'); if (!cfg.restPct && S.rest && S.rest.state === 'resting') restGate(Date.now()); paint(); wake?.(); });
     const svl = q('signedValue'); svl.value = cfg.signedValue || 'off';
     svl.addEventListener('change', () => { cfg.signedValue = svl.value; save(); log('signed value →', cfg.signedValue); S.evAt = 0; S.evDirty = true; refreshPick(); paint(); wake?.(); });
     md.addEventListener('change', () => { cfg.mode = md.value; save(); log('signed policy →', cfg.mode); refreshPick(); paint(); wake?.(); });
@@ -2981,6 +3189,8 @@
         save(); log(cfg.running ? 'started' : 'paused'); paint(); wake?.();
       } else if (a === 'retry') {
         retryNow();
+      } else if (a === 'wake') {
+        if (S.rest && S.rest.state === 'resting') { restFinish(Date.now(), 'woken from the panel'); paint(); wake?.(); }
       } else if (a === 'min') { hud.classList.toggle('mini'); e.target.textContent = hud.classList.contains('mini') ? '+' : '–'; savePos(); paint(); }
     });
     for (const ev of ['keydown', 'pointerdown', 'click']) hud.addEventListener(ev, (e) => e.stopPropagation()); // keep keys/clicks away from the site
@@ -3039,6 +3249,9 @@
     }
     const badge = h.querySelector('[data-build]'); if (badge) { const tt = lastCheckTitle(); if (badge.getAttribute('title') !== tt) badge.setAttribute('title', tt); }
     text('[data-upd]', updateNotice());
+    text('[data-rest]', restLine());
+    try { const pt = pointsToday(); const pe = text('[data-ptsd]', pt.text); if (pe && pe.getAttribute('title') !== pt.title) pe.setAttribute('title', pt.title); } catch (_) {}
+    { const wb = h.querySelector('[data-act="wake"]'); if (wb) { const show = restActive(); if (wb.hidden === !!show) wb.hidden = !show; } }
     h.querySelector('[data-dot]').className = 'dot ' + (cfg.running ? S.tone : 'idle');
     const now = Date.now(), bal = balance();
     set('orbs', bal == null ? '–' : bal.toLocaleString());
@@ -3179,7 +3392,7 @@
     setTimeout(() => { if (!S.loopStarted) { warn('loop did not start — starting it now'); loop(); } }, 12e3);   // v9.5.1 safety net (loop() sets loopStarted on its first pass)
   }
   if (typeof window !== 'undefined' && window.__GDAO_TEST__) {
-    window.__gdao = { maybeOrders, ordEval, ordPlan, ordPrice, ordQty, ordScore, ordCommitted, ordDay, onMine, onSpecQuote, ordReadForm, ordFormOk, ordQuoteOk, ORD_SPECS, ORD_HOLD_MAX, maybeMarket, mktEval, mktParseItem, mktTopTargets, mktTileMods, mktBestPts, mktNeedPpo, marketCandidates, mktCeiling, mktValue, mktDay, onMarketList, apiGet, startAwayBreak, breakGate, breakHeadroomMs, nearCap, capGuardLine, oddsBoosted, hpress, hmove, MOUSE, sellDay, wantsToSell, retryNow, openPaceDelay, balance, SCRIPT_VERSION, VIA_LOADER, cfg, S, stats, verCmp, parseMetaVersion, checkForUpdate, tryReloadNow, isIdle, loadUpd, saveUpd, maybeClearUpdateGuard, updateNotice, UPDATE_URL, UPD_LS, RELOAD_MAX, RELOAD_RETRY_MS, UPDATE_EVERY_MS, SIGNED_POLL_MS, CHANCE_MAX_AGE, inDailyDropWindow, nextSignedDelay, signedPollMinGap, trackReleases, releaseRate, releaseActive, chanceMaxAge, rollChanceEvery, logNormalBetween, openPaceDelay, isSignedPickUrgent, upcomingFromPolls, scheduleFromPolls, maybeRefreshSigned, utcMidnight, nextUtcMidnight, fmtCheckTime, lastCheckTitle, applyRemoteVersion, saveForDecision, orphanReadyText, orphanReadyEntries, maxOrbsInWindow, readyCardOfPick, SAVE_DEFAULT_MS, parseChaseCards, normName, nameMatchesChase, findActiveChase, pickBestPackForTarget, CHASE_ODDS_BAND, pickPaidPackFrom, versionTable, packPointsEV, buildOwnership, ownAdd, marginalGain, printTotalSorted, pointsTable, choosePointsPack, chooseBestPointsPack, chooseAffordablePack, historyEV, fmtEvTable, blendWeights, completionStats, blendWhy, bonusOf, onProgress, pickWhyText, signedOwnedCount, signedPullCard, signedMarginalForEntry, unsignedMarginalForEntry, splitReadySigned, readySignedPerOrb, ownedSignedPerOrb, applyReadySignedValue, applyOwnedSignedValue, DUPE_WEIGHT, NEW_CARD_BONUS, currentPoints, onCollection, onPulledForEV, encodeTabs, decodeTabs, contentsStale, crawlContents, maybeSyncCollection, ensureFreshForOpen, PAID_COL_MAX_AGE, PAID_SIGNED_MAX_AGE, SWITCH_MARGIN, EV_FLOOR, copyScore, printKey, reveal, closeDialog, packDialog, selectPack, openBtn, agreeGate, AGREE_ERR_RE, orbCap, capGuardLine, nearCap, ORB_CAP_DEFAULT, inMaintenance, isTradePack, rescaleTabs, tradeInPlan, newShareOf, exchangeCeilings, tradeAdvice, markCollectionStale, onTradeInRead, freePacks, paidPacks, lastPullRows, PACK_PTS, CT_LS };
+    window.__gdao = { pointsToday, ptsNow, ptDayStart, ptNyToUtc, ptNyParts, PT_LS, restGate, restSizing, restPlanNext, restFinish, restLoad, restSave, restSane, restPct, restActive, restLine, restUrgentClaim, claimPhase, REST_LS, REST_CENTER_H, REST_JITTER_H, maybeOrders, ordEval, ordPlan, ordPrice, ordQty, ordScore, ordCommitted, ordDay, onMine, onSpecQuote, ordReadForm, ordFormOk, ordQuoteOk, ORD_SPECS, ORD_HOLD_MAX, maybeMarket, mktEval, mktParseItem, mktTopTargets, mktTileMods, mktBestPts, mktNeedPpo, marketCandidates, mktCeiling, mktValue, mktDay, onMarketList, apiGet, startAwayBreak, breakGate, breakHeadroomMs, nearCap, capGuardLine, oddsBoosted, hpress, hmove, MOUSE, sellDay, wantsToSell, retryNow, openPaceDelay, balance, SCRIPT_VERSION, VIA_LOADER, cfg, S, stats, verCmp, parseMetaVersion, checkForUpdate, tryReloadNow, isIdle, loadUpd, saveUpd, maybeClearUpdateGuard, updateNotice, UPDATE_URL, UPD_LS, RELOAD_MAX, RELOAD_RETRY_MS, UPDATE_EVERY_MS, SIGNED_POLL_MS, CHANCE_MAX_AGE, inDailyDropWindow, nextSignedDelay, signedPollMinGap, trackReleases, releaseRate, releaseActive, chanceMaxAge, rollChanceEvery, logNormalBetween, openPaceDelay, isSignedPickUrgent, upcomingFromPolls, scheduleFromPolls, maybeRefreshSigned, utcMidnight, nextUtcMidnight, fmtCheckTime, lastCheckTitle, applyRemoteVersion, saveForDecision, orphanReadyText, orphanReadyEntries, maxOrbsInWindow, readyCardOfPick, SAVE_DEFAULT_MS, parseChaseCards, normName, nameMatchesChase, findActiveChase, pickBestPackForTarget, CHASE_ODDS_BAND, pickPaidPackFrom, versionTable, packPointsEV, buildOwnership, ownAdd, marginalGain, printTotalSorted, pointsTable, choosePointsPack, chooseBestPointsPack, chooseAffordablePack, historyEV, fmtEvTable, blendWeights, completionStats, blendWhy, bonusOf, onProgress, pickWhyText, signedOwnedCount, signedPullCard, signedMarginalForEntry, unsignedMarginalForEntry, splitReadySigned, readySignedPerOrb, ownedSignedPerOrb, applyReadySignedValue, applyOwnedSignedValue, DUPE_WEIGHT, NEW_CARD_BONUS, currentPoints, onCollection, onPulledForEV, encodeTabs, decodeTabs, contentsStale, crawlContents, maybeSyncCollection, ensureFreshForOpen, PAID_COL_MAX_AGE, PAID_SIGNED_MAX_AGE, SWITCH_MARGIN, EV_FLOOR, copyScore, printKey, reveal, closeDialog, packDialog, selectPack, openBtn, agreeGate, AGREE_ERR_RE, orbCap, capGuardLine, nearCap, ORB_CAP_DEFAULT, inMaintenance, isTradePack, rescaleTabs, tradeInPlan, newShareOf, exchangeCeilings, tradeAdvice, markCollectionStale, onTradeInRead, freePacks, paidPacks, lastPullRows, PACK_PTS, CT_LS };
   }
   document.addEventListener('gd-loader-updated', (e) => { if (S.booted) onLoaderUpdated(e); else S.pendingLoaderUpdate = e; });
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', boot); else boot();
