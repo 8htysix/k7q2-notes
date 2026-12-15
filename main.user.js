@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         GD Gacha - Auto Opener (Points + Signed)
 // @namespace    http://tampermonkey.net/
-// @version      10.6
-// @description  v10.6 (auctions + gain-only selling, David Dec 15 2026: max leaderboard points. Auction ceiling bidder: plain cards only (no signed/special/vintage/golden), auctions ending within 12 min, bids exactly the site's minimum next bid when it is ≤ ceiling = marginal pts ÷ max(0.75, 1.7 × best pack pts/orb), capped at 4,850 and wallet − pack reserve − held buy orders; re-bids 15–70 s after being outbid while still ≤ ceiling, ≤6 bids per auction, one auction at a time with paid opens paused while the bid is live, ≤4 wins / 25 bids / 18,000 orbs a day, late-bid +2 min extensions followed; whichever of a bid and an Exchange save is better pts/orb wins. Auction 'Buy now' prices are an extra source for the Exchange buyer and the save-for-target buyer (same rule). Gain-only seller: 1000-run signed copies and spare plain mythic copies auctioned through 'List a card' (6 h, minimum = the smallest start whose net after the 1% listing fee and 5% sale fee × best pack pts/orb beats the board loss by max(15%, 150 pts), never lowered, ≤3 open / 4 new a day, relisted once), quick-sell of sole Hard/Insane/Extreme holo/full-art rares and epics through the duplicate seller when the orbs buy ≥ max(15%, 15 pts) more than the card is worth; never cards over 2,000 pts, favourites, Not-for-trade, on-hold or fresh copies; the site's fee quote must match within 2%; open listings' proceeds lower the cap-guard line. Fixes: duplicate seller works with the site's new card window (Quick sell button, 'N left' confirm note); signed copies in runs over 25 count less (no 1× floor: of 50 ×0.71, of 100 ×0.5, of 1000 ×0.16); a full collection read that shrinks the model by more than half with no sale/trade/buy in the last 10 min is ignored (accepted after 3 matching reads)) · v10.5.1 (fix: only the site's full collection read — GET /api/collection?format=split — replaces your owned cards; the site's partial reads of the same endpoint (?recent=1 for Recent pulls, ?keys= / ?key= / ?player= for a few cards) used to be taken for your whole collection, which made "New cards" count owned cards as new and fed the points EV, pack pick, Points today and Exchange values a collection of ~40 cards until the next full read) · v10.5 (Exchange save-for-target: when a listing beats packs by the rule max(0.55, 1.15 × best pack pts/orb) but costs more than the wallet holds, paid opens pause and orbs are saved for it (price + keep ≤ 4,850), the listing is re-read through the Market UI and bought only if unchanged; aborts back to packs if the listing is gone/repriced, the balance would reach 4,900, saving runs over 5 h of awake time (rest hours not counted); a save carries over the nightly rest (no visits or buys during it, orbs build up to the cap) and on waking the listing is re-read first and bought if still there at ≤ the armed price, else the save is cleared; ≤30 buys / 30,000 orbs a day, one 3,000+ buy per 2 h; epic icon buy order ≤480 ×6, legendary icon order ≤3,000 ×2, orders cancelled through the UI only when needed to fund a save; panel warns what the site's 'Trade in duplicates' would lose, never pressed) · v10.4 (nightly rest: one long quiet block at night, start jittered 23:00–03:00 local, about 8 h, sized so refill sits unused at the 5,000 cap for ~4 h and cuts about 10% of a day's orbs, about 10.2% fewer in the 120-day simulation (Advanced: Off / 10 / 15 / 20%, default 10%); daily orbs and free packs still claimed before or after it; the orb-cap guard is paused only inside the window; survives reloads; ends by the clock and always resumes) · v10.3 (rarity buy orders through the site's own Market → Exchange → Buy → By rarity form with "Skip levels I have" ticked, so every fill is a level you don't own and adds its full score: legendary icon ≤2,350, legendary ≤320, mythic ≤1,365, legendary holo ≤1,300 orbs each, each capped at score ÷ max(0.6, 1.3 × best pack pts/orb); one open order per spec, ≤9,000 orbs held in orders, ≤6 orders/16,000 orbs a day, pack reserve kept, form + site quote + confirm box re-checked and a request interlock that only lets the exact armed order through). v10.2 (Exchange buys valued by the listing's actual version and your owned copies of that exact print; buys only when marginal pts/orb ≥ max(0.6, 1.3 × best base pack pts/orb), re-checked from a fresh collection read before each click and on the confirm box, which must show the evaluated price; per-card cap 6,000 and daily cap 14,000 orbs; looks through the site's Icon/Legendary filters; panel lists top Exchange targets and today's spend vs cap; selling always uses the +EV check, even with the 'all' policy, and never sells when the collection or best rate is unknown) · v10.1 (fix: ready signed cards no longer inflate the pack pick. In points mode the pick is pure marginal pts/orb for every pack (Easy & Medium … Extreme, List, Challenge), recomputed from your owned copies after every open, so it moves up to pricier packs on its own as duplicates drag cheap packs down. Ready signed cards are display-only (premium 0) because whether a pull of a ready card comes out signed is decided on the server and is unverified; Advanced option 'Signed value' = Off (default) / Cautious (5% × availability of the extra signed points) / Full (old best case). Selling, trade-in and Exchange thresholds always use the base pts/orb. Saving for a pricier pack gives up after 6 h and never delays a cap-guard spend) · v10.0 (fixes the stuck 'Starting…', away breaks that always resume and never waste orbs, pointer-movement clicks, duplicate selling ON by default, EV-checked Exchange buys ON by default with an orb reserve and daily caps) · v9.5.1 (fix: stuck on 'Starting…' — pack-odds reading now runs in the background with timeouts, live 'waiting on' status + Retry) · v9.5 (Dec 11 2026 market/trade-in update: Rules/TOS gate pause, live pack-odds rescale for lucky hour / Extreme mythic change, read-only trade-in + Exchange price check, orb-cap guard at 70–80% of the 5,000 cap): opens the pack with the highest real leaderboard points per orb for YOUR collection (score.ts 1/√n per copy group, including ready signed cards at their marginal value). No signed-card or i n j u r y priority unless you turn it on under Advanced. New/rare-card mix is also an advanced override, off by default. New panel. Duplicate selling and Exchange buys can each be switched off in the panel.
+// @version      10.6.1
+// @description  v10.6.1 (Exchange save fix, David Dec 15 2026: a save-for listing that is repriced is re-evaluated at the new price and kept when it still clears max(0.55, 1.15 x best pack) pts/orb (8% hysteresis once armed); a failed page read gets one retry before the save is dropped; every drop logs "save dropped: <reason>" and shows on the panel; no paid open before the first full collection read). v10.6 (auctions + gain-only selling, David Dec 15 2026: max leaderboard points. Auction ceiling bidder: plain cards only (no signed/special/vintage/golden), auctions ending within 12 min, bids exactly the site's minimum next bid when it is ≤ ceiling = marginal pts ÷ max(0.75, 1.7 × best pack pts/orb), capped at 4,850 and wallet − pack reserve − held buy orders; re-bids 15–70 s after being outbid while still ≤ ceiling, ≤6 bids per auction, one auction at a time with paid opens paused while the bid is live, ≤4 wins / 25 bids / 18,000 orbs a day, late-bid +2 min extensions followed; whichever of a bid and an Exchange save is better pts/orb wins. Auction 'Buy now' prices are an extra source for the Exchange buyer and the save-for-target buyer (same rule). Gain-only seller: 1000-run signed copies and spare plain mythic copies auctioned through 'List a card' (6 h, minimum = the smallest start whose net after the 1% listing fee and 5% sale fee × best pack pts/orb beats the board loss by max(15%, 150 pts), never lowered, ≤3 open / 4 new a day, relisted once), quick-sell of sole Hard/Insane/Extreme holo/full-art rares and epics through the duplicate seller when the orbs buy ≥ max(15%, 15 pts) more than the card is worth; never cards over 2,000 pts, favourites, Not-for-trade, on-hold or fresh copies; the site's fee quote must match within 2%; open listings' proceeds lower the cap-guard line. Fixes: duplicate seller works with the site's new card window (Quick sell button, 'N left' confirm note); signed copies in runs over 25 count less (no 1× floor: of 50 ×0.71, of 100 ×0.5, of 1000 ×0.16); a full collection read that shrinks the model by more than half with no sale/trade/buy in the last 10 min is ignored (accepted after 3 matching reads)) · v10.5.1 (fix: only the site's full collection read — GET /api/collection?format=split — replaces your owned cards; the site's partial reads of the same endpoint (?recent=1 for Recent pulls, ?keys= / ?key= / ?player= for a few cards) used to be taken for your whole collection, which made "New cards" count owned cards as new and fed the points EV, pack pick, Points today and Exchange values a collection of ~40 cards until the next full read) · v10.5 (Exchange save-for-target: when a listing beats packs by the rule max(0.55, 1.15 × best pack pts/orb) but costs more than the wallet holds, paid opens pause and orbs are saved for it (price + keep ≤ 4,850), the listing is re-read through the Market UI and bought only if unchanged; aborts back to packs if the listing is gone/repriced, the balance would reach 4,900, saving runs over 5 h of awake time (rest hours not counted); a save carries over the nightly rest (no visits or buys during it, orbs build up to the cap) and on waking the listing is re-read first and bought if still there at ≤ the armed price, else the save is cleared; ≤30 buys / 30,000 orbs a day, one 3,000+ buy per 2 h; epic icon buy order ≤480 ×6, legendary icon order ≤3,000 ×2, orders cancelled through the UI only when needed to fund a save; panel warns what the site's 'Trade in duplicates' would lose, never pressed) · v10.4 (nightly rest: one long quiet block at night, start jittered 23:00–03:00 local, about 8 h, sized so refill sits unused at the 5,000 cap for ~4 h and cuts about 10% of a day's orbs, about 10.2% fewer in the 120-day simulation (Advanced: Off / 10 / 15 / 20%, default 10%); daily orbs and free packs still claimed before or after it; the orb-cap guard is paused only inside the window; survives reloads; ends by the clock and always resumes) · v10.3 (rarity buy orders through the site's own Market → Exchange → Buy → By rarity form with "Skip levels I have" ticked, so every fill is a level you don't own and adds its full score: legendary icon ≤2,350, legendary ≤320, mythic ≤1,365, legendary holo ≤1,300 orbs each, each capped at score ÷ max(0.6, 1.3 × best pack pts/orb); one open order per spec, ≤9,000 orbs held in orders, ≤6 orders/16,000 orbs a day, pack reserve kept, form + site quote + confirm box re-checked and a request interlock that only lets the exact armed order through). v10.2 (Exchange buys valued by the listing's actual version and your owned copies of that exact print; buys only when marginal pts/orb ≥ max(0.6, 1.3 × best base pack pts/orb), re-checked from a fresh collection read before each click and on the confirm box, which must show the evaluated price; per-card cap 6,000 and daily cap 14,000 orbs; looks through the site's Icon/Legendary filters; panel lists top Exchange targets and today's spend vs cap; selling always uses the +EV check, even with the 'all' policy, and never sells when the collection or best rate is unknown) · v10.1 (fix: ready signed cards no longer inflate the pack pick. In points mode the pick is pure marginal pts/orb for every pack (Easy & Medium … Extreme, List, Challenge), recomputed from your owned copies after every open, so it moves up to pricier packs on its own as duplicates drag cheap packs down. Ready signed cards are display-only (premium 0) because whether a pull of a ready card comes out signed is decided on the server and is unverified; Advanced option 'Signed value' = Off (default) / Cautious (5% × availability of the extra signed points) / Full (old best case). Selling, trade-in and Exchange thresholds always use the base pts/orb. Saving for a pricier pack gives up after 6 h and never delays a cap-guard spend) · v10.0 (fixes the stuck 'Starting…', away breaks that always resume and never waste orbs, pointer-movement clicks, duplicate selling ON by default, EV-checked Exchange buys ON by default with an orb reserve and daily caps) · v9.5.1 (fix: stuck on 'Starting…' — pack-odds reading now runs in the background with timeouts, live 'waiting on' status + Retry) · v9.5 (Dec 11 2026 market/trade-in update: Rules/TOS gate pause, live pack-odds rescale for lucky hour / Extreme mythic change, read-only trade-in + Exchange price check, orb-cap guard at 70–80% of the 5,000 cap): opens the pack with the highest real leaderboard points per orb for YOUR collection (score.ts 1/√n per copy group, including ready signed cards at their marginal value). No signed-card or i n j u r y priority unless you turn it on under Advanced. New/rare-card mix is also an advanced override, off by default. New panel. Duplicate selling and Exchange buys can each be switched off in the panel.
 // @match        https://gachagd.com/*
 // @grant        none
 // @run-at       document-start
@@ -165,7 +165,7 @@
       if (typeof window !== 'undefined' && window.__gdOpenerVersion) return String(window.__gdOpenerVersion);
       if (typeof GM_info !== 'undefined' && GM_info.script && GM_info.script.version) return String(GM_info.script.version);
     } catch (e) {}
-    return '10.6';
+    return '10.6.1';
   })();
   function fmtCheckTime(ts) {
     try { return new Date(ts).toLocaleTimeString('en-US', { timeZone: 'America/New_York', hour: 'numeric', minute: '2-digit' }); } catch (e) { return ''; }
@@ -2878,6 +2878,7 @@
     S.tgt = null; tgtSave();
     if (cool) { (S.tgtCool || (S.tgtCool = {}))[t.item] = Date.now() + 2 * 3600e3; S.tgtArmAfter = Date.now() + rnd(10, 25) * 60e3; }
     S.tgtLast = { name: t.name, why, at: Date.now() };
+    if (why !== 'bought') log('save dropped: ' + why + ' (' + t.name + ', saved at ' + t.price + ')');   // v10.6.1: the exact reason, always
     mktNote((why === 'bought' ? 'save done: ' : 'save stopped (' + why + '): ') + t.name + ' — back to packs');
   }
   // the abort rules; returns the reason it disarmed, '' if still armed (or nothing armed)
@@ -2890,10 +2891,11 @@
       S.mktNextAt = 0; tgtSave(); mktNote('awake after the nightly rest: re-checking ' + t.name + ' at ' + t.price + ' first');
     }
     const b = balance();
+    if (b != null && t.nullSince) { t.nullSince = 0; tgtSave(); }
     if (!cfg.market) why = 'Exchange buys switched off';
     else if (!tgtSane(t, now)) why = 'saving ran over 5 h';
     else if (t.wake && now - (t.wakeAt || now) > TGT_WAKE_MS) why = 'no Exchange visit right after the rest';
-    else if (b == null) why = 'balance unknown';
+    else if (b == null) { if (!t.nullSince) { t.nullSince = now; tgtSave(); } if (now - t.nullSince > 5 * 60e3) why = 'balance unknown for 5 min'; else return ''; }   // v10.6.1: a wallet that has not loaded yet (reload) is not a reason to drop
     else if (!S.colKnown) why = 'collection unknown';
     else if (mktDay().fails >= 3) why = 'Exchange visits failing';
     else if (t.src === 'auction' && !(Number(t.endsAt) - aucNow() > 10 * 60e3)) why = 'the auction ends too soon';
@@ -2944,7 +2946,8 @@
     if (!(e.at > 0) || now - e.at > MKT_LIST_MAX_AGE) return no('listing stale');
     if (!(price > 0) || !isFinite(price)) return no('price unknown');
     const marg = mktValue(e); if (marg == null) return no('marginal points unknown');
-    const ppo = marg / price, need = mktNeedPpo(best);
+    const holdT = !!S.tgt && S.tgt.item === e.item;   // v10.6.1: 8% hysteresis once a save is armed (still >= 1.05 x best pack)
+    const ppo = marg / price, need = mktNeedPpo(best) * (holdT ? 0.92 : 1);
     const r = { marg, ppo, need, best };
     if (!(ppo >= need)) return { ...r, ok: false, why: ppo.toFixed(2) + ' pts/orb < ' + need.toFixed(2) + ' needed' };
     if (price > MKT_PER_BUY_MAX) return { ...r, ok: false, why: 'price ' + price + ' > ' + MKT_PER_BUY_MAX + ' per card' };
@@ -3034,6 +3037,14 @@
     return !!chip;
   }
   const mktFindTile = (c) => $$('button article[data-key]').find((a) => a.dataset.key === c.key && a.dataset.rarity === c.rarity && mktSameMods(mktTileMods(a), c.mods));
+  // v10.6.1: a page read that failed once (list not loaded, collection re-read failed, tile not visible, price moved under the click) keeps the save and tries again in a few minutes; the second miss in a row drops it
+  function tgtSoftMiss(why) {
+    const t = S.tgt; if (!t) return;
+    t.miss = (t.miss || 0) + 1;
+    if (t.miss >= 2) { tgtDisarm(why + ' (twice in a row)'); return; }
+    tgtSave(); S.mktNextAt = Date.now() + rnd(4, 9) * 60e3;
+    mktNote('save kept: ' + why + ' — looking again in a few minutes');
+  }
   async function maybeMarket() {
     const now = Date.now();
     if (!cfg.market) return 0;
@@ -3047,6 +3058,7 @@
     if (d.fails >= 3 || d.n >= MKT_DAY_BUYS || d.orbs >= MKT_DAY_ORBS) { S.mktNextAt = now + 60 * 60e3; if (armed) tgtDisarm('daily Exchange limit reached'); return 0; }
     S.mktNextAt = now + rnd(armed ? 25 : 45, armed ? 70 : 120) * 60e3;   // v10.5: 25–70 min while saving, 45–120 otherwise
     let bought = false, failed = '', tgtBuy = false;
+    S.tgtSoftBuy = false;
     const stop = async (msg) => { mktNote(msg); await closeMktDialogs(); return 0; };
     try {
       setStatus('Checking the Exchange for cards worth more points than their price…', 'work');
@@ -3065,14 +3077,28 @@
         await mktSetFilters(rar, ver);
         const loaded = await waitFor(() => S.mkt && S.mkt.at > t0, 6000);
         await sleep(rnd(1500, 3500));   // look at the list
-        if (!(await mktFreshCollection())) { mktNote('skip: could not re-read your collection'); if (armed) tgtDisarm('could not re-read your collection'); return 0; }
+        if (!(await mktFreshCollection())) { mktNote('skip: could not re-read your collection'); if (armed) tgtSoftMiss('could not re-read your collection'); return 0; }
         if (armed) {   // v10.5: re-read the armed listing through the page; anything off → back to packs
           const t = S.tgt; if (!t) return 0;
-          if (!loaded) { failed = 'the Exchange list did not load'; tgtDisarm('the Exchange list did not load'); return 0; }
+          if (!loaded) { failed = 'the Exchange list did not load'; tgtSoftMiss('the Exchange list did not load'); return 0; }
           const e = S.mkt.list.get(t.item);
           if (!e || !(e.at >= t0)) { tgtDisarm('listing gone'); return 0; }
-          if (e.from !== t.price && !(t.wake && e.from > 0 && e.from < t.price)) { tgtDisarm('listing repriced ' + t.price + ' → ' + e.from); return 0; }
-          if (!mktFindTile(e)) { tgtDisarm('listing not visible on the page'); return 0; }
+          if (e.from !== t.price && !(t.wake && e.from > 0 && e.from < t.price)) {
+            // v10.6.1: the cheapest copy changed price (or another copy became the cheapest): re-evaluate at the new price instead of dropping
+            const old = t.price, nw = e.from, tn = Date.now();
+            const rv = mktEval(e, nw, tn, { arm: true });
+            let bad = '';
+            if (!(nw > 0)) bad = 'new price unknown';
+            else if (!rv.ok) bad = rv.why;
+            else if (nw > tgtMaxPrice()) bad = 'above the save limit ' + tgtMaxPrice();
+            else if (nw + Math.max(t.keep, mktKeep()) > Math.min(orbCap(), TGT_LINE_MAX)) bad = 'price + keep above the safe line';
+            else if (nw >= MKT_BIG && mktBigAt() + MKT_BIG_GAP > tn) bad = 'one 3,000+ buy per 2 h';
+            if (bad) { tgtDisarm('listing repriced ' + old + ' → ' + nw + ': ' + bad); return 0; }
+            t.price = nw; t.marg = rv.marg; t.ppo = rv.ppo; t.need = rv.need; t.best = rv.best; t.fundedAt = 0; t.repriced = (t.repriced || 0) + 1; tgtSave();
+            mktNote('save repriced ' + old + ' → ' + nw + ', still ' + rv.ppo.toFixed(2) + ' pts/orb (needs ' + rv.need.toFixed(2) + '), keeping');
+          }
+          if (!mktFindTile(e)) { tgtSoftMiss('listing not visible on the page'); return 0; }
+          if (t.miss) { t.miss = 0; tgtSave(); }
           if (t.wake && !tgtFunded()) { tgtDisarm('not enough orbs after the rest'); return 0; }
           if (!tgtFunded()) { const b = balance(); mktNote('still listed: ' + t.name + ' at ' + t.price + ' — saving ' + (b == null ? '?' : b) + '/' + tgtNeed()); return 0; }
           const v = mktEval(e, e.from);
@@ -3112,7 +3138,7 @@
       const buyBtn = $$('button', dlg).find((b) => /^Buy\s*[\d,]+$/.test(txt(b)) && usable(b));
       const shown = buyBtn ? num(txt(buyBtn)) : NaN;
       if (!buyBtn || !(shown > 0)) return stop('not buying ' + c.name + ': Buy button ' + (txt(buyBtn) || 'missing') + ' (signed out?)');
-      if (shown !== price0) return stop('not buying ' + c.name + ': price on the button ' + shown + ' ≠ evaluated ' + price0);
+      if (shown !== price0) { S.tgtSoftBuy = true; return stop('not buying ' + c.name + ': price on the button ' + shown + ' ≠ evaluated ' + price0); }
       // fresh collection right before the click
       if (!(await mktFreshCollection())) return stop('not buying ' + c.name + ': could not re-read your collection');
       let v = mktEval(c, shown);
@@ -3122,7 +3148,7 @@
       if (!cb) { mktNote('no confirm box for ' + c.name + ' (price may have moved)'); await closeMktDialogs(); return 0; }
       const total = num((/for\s+([\d,]+)\s*\?/i.exec(txt(cb).replace(/\s+/g, ' ')) || [])[1]);
       const qty = Number((/Buy\s+(\d+)\s/i.exec(txt(cb)) || [])[1] || 1);
-      if (!(total > 0) || qty !== 1 || total !== price0) return stop('cancel ' + c.name + ': confirm says "' + txt(cb).slice(0, 60) + '" (evaluated ' + price0 + ')');
+      if (!(total > 0) || qty !== 1 || total !== price0) { if (total > 0 && qty === 1) S.tgtSoftBuy = true; return stop('cancel ' + c.name + ': confirm says "' + txt(cb).slice(0, 60) + '" (evaluated ' + price0 + ')'); }
       // re-check everything once more on the confirm box, with a fresh collection
       if (!(await mktFreshCollection())) return stop('cancel ' + c.name + ': could not re-read your collection');
       v = mktEval(c, total);
@@ -3152,7 +3178,7 @@
     } catch (e) { failed = String(e && e.message || e); return 0; }
     finally {
       if (failed) { const dd = mktDay(); dd.fails = (dd.fails || 0) + 1; mktDaySave(); mktNote('visit failed: ' + failed + (dd.fails >= 3 ? ' — Exchange buys off for today' : '')); }
-      if (tgtBuy && !bought && S.tgt) tgtDisarm('the buy did not go through');   // v10.5: never keep saving after a refused/odd buy
+      if (tgtBuy && !bought && S.tgt) { if (S.tgtSoftBuy) tgtSoftMiss('the price moved while buying'); else tgtDisarm('the buy did not go through'); }   // v10.5: never keep saving after a refused/odd buy
       if (bought && marketCandidates().length) S.mktNextAt = Date.now() + rnd(15, 40) * 60e3;
       try { await closeMktDialogs(); } catch (_) {}
       await sleep(rnd(800, 2000));
@@ -3739,10 +3765,13 @@
     if (S.tgt && !tgtCheck()) {   // v10.5: saving for an Exchange listing — no paid opens until it is bought or the save is stopped
       const t = S.tgt, b = balance(), need = tgtNeed(t), eta = b == null ? 0 : orbEta(need);
       S.nextAt = t.fundedAt ? (S.mktNextAt || 0) : (eta ? Date.now() + eta : 0);
-      setStatus('Saving for ' + t.name + ' on the Exchange (' + t.price.toLocaleString() + ' orbs, ' + t.ppo.toFixed(2) + ' pts/orb) · ' + (b == null ? '–' : b.toLocaleString()) + '/' + need.toLocaleString() + (t.fundedAt ? ' · buying on the next Exchange visit' : ''), 'idle');
+      setStatus('Saving for ' + t.name + ' on the Exchange (' + t.price.toLocaleString() + ' orbs, ' + t.ppo.toFixed(2) + ' pts/orb) · ' + (b == null ? '–' : b.toLocaleString()) + '/' + need.toLocaleString() + (t.fundedAt ? ' · buying on the next Exchange visit' + (S.mktNextAt > Date.now() ? ' (in ~' + fmtDur(S.mktNextAt - Date.now()) + ')' : '') : ''), 'idle');
       return rnd(8000, 15000);
     }
 
+    if (!S.colKnown && !(nearCap() && Date.now() - (S.bootAt || Date.now()) > 5 * 60e3)) {   // v10.6.1: the pick would assume no copies owned
+      return setStatus('Reading your collection before the first paid open…', 'work'), rnd(3000, 5000);
+    }
     const pick = refreshPick();
     const bal = balance();
     if (bal == null) return setStatus('Reading wallet…', 'idle'), 2000;
@@ -4222,7 +4251,7 @@
             lines.push(cfg.market ? `<div>Exchange buys ON: one card per visit, only if the exact print's marginal points ÷ price ≥ <b>${need ? need.toFixed(2) : '?'}</b> pts/orb (max(0.55, 1.15 × best pack ${best ? best.toFixed(2) : '?'})); saves up for a listing up to ${tgtMaxPrice().toLocaleString()} orbs. Today: ${dd.n}/${MKT_DAY_BUYS} bought, <b>${dd.orbs.toLocaleString()}</b> / ${MKT_DAY_ORBS.toLocaleString()} orbs. Trade-ins stay advice only.</div>` : '<div>Exchange buys OFF — advice only. Trade-ins stay advice only.</div>');
             if (cfg.market && S.tgt) { const t = S.tgt, b = balance(), nd = tgtNeed(t);
               lines.push(`<div data-xtgt><b>Saving for:</b> ${esc(t.name)} [${esc(t.rarity)} ${mktVerLabel(t)}] · <b>${t.price.toLocaleString()}</b> orbs · ${t.ppo.toFixed(2)} pts/orb (${t.marg.toFixed(0)} pts) · saved <b>${b == null ? '–' : Math.max(0, b - (t.bal0 || 0)).toLocaleString()}</b> orbs so far (${b == null ? '–' : b.toLocaleString()}/${nd.toLocaleString()}) · paid opens paused · gives up by ${fmtLocalTime(Date.now() + Math.max(0, TGT_MAX_MS - tgtAwakeMs(t)))}${t.restFrom > 0 ? ' + rest hours (resting now, kept over the rest)' : ''}</div>`); }
-            else if (cfg.market && S.tgtLast && Date.now() - S.tgtLast.at < 3 * 3600e3) lines.push(`<div>Last save: ${esc(S.tgtLast.name)} — ${esc(S.tgtLast.why)} (${fmtCheckTime(S.tgtLast.at)})</div>`);
+            else if (cfg.market && S.tgtLast && Date.now() - S.tgtLast.at < 3 * 3600e3) lines.push(`<div>Last save: ${esc(S.tgtLast.name)} — ${S.tgtLast.why === 'bought' ? 'bought' : 'save dropped: ' + esc(S.tgtLast.why)} (${fmtCheckTime(S.tgtLast.at)})</div>`);
             if (cfg.market) { const tt = mktTopTargets(4); lines.push(tt.length ? '<div>Top Exchange targets seen: ' + tt.map((t) => `${esc(t.name)} [${esc(t.rarity)} ${mktVerLabel(t)}] ${t.from.toLocaleString()} orbs · ${t.ppo.toFixed(2)} pts/orb${t.pass ? ' ✓' : ''}`).join(' · ') + '</div>' : '<div>Top Exchange targets: none seen yet (listed after an Exchange visit).</div>'); }
             if (cfg.market) lines.push(...(S.mktLog || []).map((l) => `<div>${esc(l)}</div>`));
             if (cfg.auctions !== false && (cfg.market || cfg.sell)) lines.push(...aucLines()); }
