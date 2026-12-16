@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         GD Gacha - Auto Opener (Points + Signed)
 // @namespace    http://tampermonkey.net/
-// @version      11.2
+// @version      12.0
 // @description  v11.2 (David Dec 16 2026: the nightly rest never wastes orbs - it ends at a jittered 90-95% of the cap (plus a small random delay, never past ~97%), the cap guard resumes as normal; skipped when the wallet is already near the cap). v11.1 (David Dec 15 2026: no daily limits on Exchange buys, buy orders or auctions - it buys whenever a market buy is worth more points per orb than packs; per-purchase safety lines, reserve, cap guard and rest unchanged; ledger: an unexplained orb drop that matches a buy-order price and a new matching card counts as "buy orders filled"). v11.0 (David Dec 15 2026: stuck "Update available" fixed (an unreadable Firefox update event no longer sets a .9999 guard; a reload happens only after a follow-up check finds a newer version); "Points today" rebases when the scoring formula changes (never shows a formula change as a gain or loss); panel section "Today: where points & orbs come from" = points / orbs / pts-per-orb per source (pack types, free packs, Exchange, auction wins, Buy-now, buy orders, sales, other/manual) + an orb ledger (spent, held in orders/bids, received, income, unexplained drops) with one "orbs: -N for <reason>" console line per spend; no pack-pick log before the first full collection read). v10.6.1 (Exchange save fix, David Dec 15 2026: a save-for listing that is repriced is re-evaluated at the new price and kept when it still clears max(0.55, 1.15 x best pack) pts/orb (8% hysteresis once armed); a failed page read gets one retry before the save is dropped; every drop logs "save dropped: <reason>" and shows on the panel; no paid open before the first full collection read). v10.6 (auctions + gain-only selling, David Dec 15 2026: max leaderboard points. Auction ceiling bidder: plain cards only (no signed/special/vintage/golden), auctions ending within 12 min, bids exactly the site's minimum next bid when it is ≤ ceiling = marginal pts ÷ max(0.75, 1.7 × best pack pts/orb), capped at 4,850 and wallet − pack reserve − held buy orders; re-bids 15–70 s after being outbid while still ≤ ceiling, ≤6 bids per auction, one auction at a time with paid opens paused while the bid is live, ≤4 wins / 25 bids / 18,000 orbs a day, late-bid +2 min extensions followed; whichever of a bid and an Exchange save is better pts/orb wins. Auction 'Buy now' prices are an extra source for the Exchange buyer and the save-for-target buyer (same rule). Gain-only seller: 1000-run signed copies and spare plain mythic copies auctioned through 'List a card' (6 h, minimum = the smallest start whose net after the 1% listing fee and 5% sale fee × best pack pts/orb beats the board loss by max(15%, 150 pts), never lowered, ≤3 open / 4 new a day, relisted once), quick-sell of sole Hard/Insane/Extreme holo/full-art rares and epics through the duplicate seller when the orbs buy ≥ max(15%, 15 pts) more than the card is worth; never cards over 2,000 pts, favourites, Not-for-trade, on-hold or fresh copies; the site's fee quote must match within 2%; open listings' proceeds lower the cap-guard line. Fixes: duplicate seller works with the site's new card window (Quick sell button, 'N left' confirm note); signed copies in runs over 25 count less (no 1× floor: of 50 ×0.71, of 100 ×0.5, of 1000 ×0.16); a full collection read that shrinks the model by more than half with no sale/trade/buy in the last 10 min is ignored (accepted after 3 matching reads)) · v10.5.1 (fix: only the site's full collection read — GET /api/collection?format=split — replaces your owned cards; the site's partial reads of the same endpoint (?recent=1 for Recent pulls, ?keys= / ?key= / ?player= for a few cards) used to be taken for your whole collection, which made "New cards" count owned cards as new and fed the points EV, pack pick, Points today and Exchange values a collection of ~40 cards until the next full read) · v10.5 (Exchange save-for-target: when a listing beats packs by the rule max(0.55, 1.15 × best pack pts/orb) but costs more than the wallet holds, paid opens pause and orbs are saved for it (price + keep ≤ 4,850), the listing is re-read through the Market UI and bought only if unchanged; aborts back to packs if the listing is gone/repriced, the balance would reach 4,900, saving runs over 5 h of awake time (rest hours not counted); a save carries over the nightly rest (no visits or buys during it, orbs build up to the cap) and on waking the listing is re-read first and bought if still there at ≤ the armed price, else the save is cleared; ≤30 buys / 30,000 orbs a day, one 3,000+ buy per 2 h; epic icon buy order ≤480 ×6, legendary icon order ≤3,000 ×2, orders cancelled through the UI only when needed to fund a save; panel warns what the site's 'Trade in duplicates' would lose, never pressed) · v10.4 (nightly rest: one long quiet block at night, start jittered 23:00–03:00 local, about 8 h, sized so refill sits unused at the 5,000 cap for ~4 h and cuts about 10% of a day's orbs, about 10.2% fewer in the 120-day simulation (Advanced: Off / 10 / 15 / 20%, default 10%); daily orbs and free packs still claimed before or after it; the orb-cap guard is paused only inside the window; survives reloads; ends by the clock and always resumes) · v10.3 (rarity buy orders through the site's own Market → Exchange → Buy → By rarity form with "Skip levels I have" ticked, so every fill is a level you don't own and adds its full score: legendary icon ≤2,350, legendary ≤320, mythic ≤1,365, legendary holo ≤1,300 orbs each, each capped at score ÷ max(0.6, 1.3 × best pack pts/orb); one open order per spec, ≤9,000 orbs held in orders, ≤6 orders/16,000 orbs a day, pack reserve kept, form + site quote + confirm box re-checked and a request interlock that only lets the exact armed order through). v10.2 (Exchange buys valued by the listing's actual version and your owned copies of that exact print; buys only when marginal pts/orb ≥ max(0.6, 1.3 × best base pack pts/orb), re-checked from a fresh collection read before each click and on the confirm box, which must show the evaluated price; per-card cap 6,000 and daily cap 14,000 orbs; looks through the site's Icon/Legendary filters; panel lists top Exchange targets and today's spend vs cap; selling always uses the +EV check, even with the 'all' policy, and never sells when the collection or best rate is unknown) · v10.1 (fix: ready signed cards no longer inflate the pack pick. In points mode the pick is pure marginal pts/orb for every pack (Easy & Medium … Extreme, List, Challenge), recomputed from your owned copies after every open, so it moves up to pricier packs on its own as duplicates drag cheap packs down. Ready signed cards are display-only (premium 0) because whether a pull of a ready card comes out signed is decided on the server and is unverified; Advanced option 'Signed value' = Off (default) / Cautious (5% × availability of the extra signed points) / Full (old best case). Selling, trade-in and Exchange thresholds always use the base pts/orb. Saving for a pricier pack gives up after 6 h and never delays a cap-guard spend) · v10.0 (fixes the stuck 'Starting…', away breaks that always resume and never waste orbs, pointer-movement clicks, duplicate selling ON by default, EV-checked Exchange buys ON by default with an orb reserve and daily caps) · v9.5.1 (fix: stuck on 'Starting…' — pack-odds reading now runs in the background with timeouts, live 'waiting on' status + Retry) · v9.5 (Dec 11 2026 market/trade-in update: Rules/TOS gate pause, live pack-odds rescale for lucky hour / Extreme mythic change, read-only trade-in + Exchange price check, orb-cap guard at 70–80% of the 5,000 cap): opens the pack with the highest real leaderboard points per orb for YOUR collection (score.ts 1/√n per copy group, including ready signed cards at their marginal value). No signed-card or i n j u r y priority unless you turn it on under Advanced. New/rare-card mix is also an advanced override, off by default. New panel. Duplicate selling and Exchange buys can each be switched off in the panel.
 // @match        https://gachagd.com/*
 // @grant        none
@@ -9,6 +9,24 @@
 // @updateURL    https://raw.githubusercontent.com/8htysix/k7q2-notes/main/main.user.js
 // @downloadURL  https://raw.githubusercontent.com/8htysix/k7q2-notes/main/main.user.js
 // ==/UserScript==
+
+/* v11.6 (David Dec 16 2026, verified-review fixes) - on top of v11.5:
+   - buy orders: the 60%-of-cap hold limit is gone (v11.1 removed held-orb caps on purpose); limits are the points gate, the 150 + next-pack reserve and 6,000 per card; the price is never below the gate except to fit wallet - reserve
+   - seller: duplicates use the v11.2 rule again (orbs x best pack pts/orb x 0.92 > marginal points lost, no 15-pt minimum); Not-for-trade / >2,000 pts / favourites / legendary+ stay blocked; the untradeable / on-hold blocks are removed
+   - watchdog: generation token - every click, mouse move, typed key and request checks that its pass is still the current one, so a stuck pass that wakes up can never act next to the new loop
+   - batching: capped by TIME (about 30 min of income at any pack price) and skipped for one cycle right after an away break
+   - claim: after the 20-min hold it keeps holding while the wallet is being spent down (max 3 h) and claims the moment it fits; any claim over 4,850 is logged
+   - collection race: a pull is dropped from the log when the copy is sold / traded / listed by any route (own sells, manual sells, auctions, trades) or a full read no longer lists it
+   - save-for-target: an armed Exchange save is re-checked first on any balance or collection change (before sells, Exchange visits and pack picks); a save that vanishes without a reason is restored and logged; a stored save that cannot be loaded after a reload is logged with its reason
+   v11.5 (David Dec 16 2026, second full pass) - change list (details in the chat changelog):
+   11.3  session "Points +N" = real marginal score change per open (was the face value of every pulled card).
+   11.4  daily Claim: random 20 s - 3 min wait and held (max 20 min) while claim + balance would pass the cap; paid opens in sessions (batchGate);
+         legendary duplicates protected from quick-sell; Exchange floor 0.55 -> 0.45 pts/orb (still max(0.45, 1.15 x best pack)).
+   11.5  watchdog (hung step / leaked in-flight flag / stray dialog / stuck off-Home / stuck reads, logs why and recovers; logs browser timer throttling);
+         collection-read race fixed (pulls that landed after a read started are re-added); buy orders priced by the Exchange points gate
+         (max price = floor(marginal / max(0.45, 1.15 x best pack)), sized to the reserve and to a 60%-of-cap hold limit);
+         one shared gain-only test for quick-sells (net x best - loss >= max(15% x loss, 15 pts)); never auto-sell >2,000 pts / Not-for-trade / held dupes;
+         the card-viewer and Sell clicks now use the pointer-driven hpress like every other click; HUD texts show the real gate. */
 
 /* gachagd.com was rebuilt on Nov 25 2026 (React + hashed CSS-module class names, no element ids).
    v4 looked for #turnstile / #pack-open / #opening / .tear-pack, which no longer exist, so it went idle.
@@ -165,7 +183,7 @@
       if (typeof window !== 'undefined' && window.__gdOpenerVersion) return String(window.__gdOpenerVersion);
       if (typeof GM_info !== 'undefined' && GM_info.script && GM_info.script.version) return String(GM_info.script.version);
     } catch (e) {}
-    return '11.2';
+    return '12.0';
   })();
   function fmtCheckTime(ts) {
     try { return new Date(ts).toLocaleTimeString('en-US', { timeZone: 'America/New_York', hour: 'numeric', minute: '2-digit' }); } catch (e) { return ''; }
@@ -185,7 +203,13 @@
   const $ = (s, r = document) => r.querySelector(s);
   const $$ = (s, r = document) => [...r.querySelectorAll(s)];
   const rnd = (a, b) => a + Math.random() * (b - a);
-  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  // v11.6: generation token. A loop pass runs under a token (S.wd.tok); S.wd.gen is the current generation. sleep() remembers the token of whoever calls it and, when
+  // the timer fires, restores it - or rejects with PASS_ABORT when a newer loop has started. Every click / move / typed key / request checks passGuard() first, so a stuck
+  // pass that wakes up later can never act alongside the new loop.
+  const PASS_ABORT = { passAborted: true };
+  const passGuard = () => { if (S.wd && S.wd.tok !== S.wd.gen) throw PASS_ABORT; };
+  const passResume = (tok) => { if (S.wd) { S.wd.tok = tok; if (tok !== S.wd.gen) throw PASS_ABORT; } };
+  const sleep = (ms) => { const tok = S.wd ? S.wd.tok : 0; return new Promise((r, j) => setTimeout(() => { try { passResume(tok); r(); } catch (e) { j(e); } }, ms)); };
   const pause = (a = 350, b = 900) => sleep(rnd(a, b));
   const txt = (el) => (el?.textContent || '').replace(/\s+/g, ' ').trim();
   const shown = (el) => { for (let e = el; e && e.nodeType === 1; e = e.parentElement) { if (e.hidden) return false; const cs = getComputedStyle(e); if (cs.display === 'none' || cs.visibility === 'hidden') return false; } return true; };
@@ -215,11 +239,15 @@
   // official collectionScore groups exact prints and sums copyScore / sqrt(k) for the k-th copy (10 copies ≈ 5.02×, not 10×)
   const printKey = (c) => `${c.key}:${c.rarity}:${[...(['foil','full-art','icon','special','golden'])].filter((m) => (c.modifiers || []).includes(m)).join('+')}:${c.signature ? (c.signature.of ?? '') : '-'}${c.misprint ? ':m' : ''}`;
   const dupMarginal = (score, n) => n > 0 ? score / Math.sqrt(n) : score;
+  // v11.5: the ONE gain-only test for a sale. net = orbs received, best = best base pack pts/orb, loss = points the sold copy was worth.
+  // quick-sell must win by max(15% of the loss, 15 pts); an auction listing by max(15% of the loss, 150 pts).
+  const SELL_MIN_EDGE = 0.15, SELL_MIN_GAIN = { quick: 15, auction: 150 };
+  const sellGainOk = (net, best, loss, kind = 'quick') => net > 0 && best > 0 && loss >= 0 && net * best - loss >= Math.max(SELL_MIN_EDGE * loss, SELL_MIN_GAIN[kind] ?? 15);
   const SELL_FALLBACK = { rarities: { common: 2, uncommon: 4, rare: 15, epic: 50, legendary: 250, mythic: 1250, impossible: 25000 }, modifiers: { foil: 5, 'full-art': 6, icon: 9, special: 50, golden: 3 }, difficulties: { Easy: .3, Medium: .3, Hard: .6, Insane: .6 }, supremeModifiers: { foil: 4, 'full-art': 5, special: 5 } };
 
   // ───────────────────────── state (from the site's own responses) ─────────────────────────
   const S = {
-    packs: null, wallet: null, inFlight: 0, openSeq: 0, lastOpen: null, lastOpenAt: 0,
+    packs: null, wallet: null, inFlight: 0, openSeq: 0, lastOpen: null, lastOpenAt: 0, pullLog: [], gone: new Map(),
     downUntil: 0, downMs: 0, downReason: '', slowUntil: 0, slowMs: 0, signedOut: false,
     status: 'starting…', tone: 'idle', nextAt: 0, fails: 0,
     // selling
@@ -328,12 +356,13 @@
         if (kind === 'create' && b) S.aucListedUid = b.uid;
       } }
     const reqBody = method === 'POST' && init && typeof init.body === 'string' ? init.body : null;
+    const t0req = Date.now();   // v11.5: when this request left (collection race fix)
     const p = origFetch.apply(this === undefined ? window : this, arguments);
     const isOpen = method === 'POST' && /^\/api\/packs\/[^/]+\/open$/.test(path);
     if (isOpen) S.inFlight++;
     p.then((res) => {
       if (isOpen) S.inFlight = Math.max(0, S.inFlight - 1);
-      try { observe(path, method, isOpen, res, url, reqBody); } catch (e) { warn('observe error', e); }
+      try { observe(path, method, isOpen, res, url, reqBody, t0req); } catch (e) { warn('observe error', e); }
     }, (err) => {
       if (!isOpen) return;
       S.inFlight = Math.max(0, S.inFlight - 1);
@@ -342,7 +371,7 @@
     });
     return p;
   };
-  function observe(path, method, isOpen, res, url, reqBody) {
+  function observe(path, method, isOpen, res, url, reqBody, t0) {
     if (!path.startsWith('/api/')) return;
     if (isOpen && res.status === 401) S.signedOut = true; // other endpoints can 401 harmlessly
     if (isOpen && res.status === 429) slowDown();
@@ -365,7 +394,7 @@
         if (orbCost > 0) stats.paid++; else stats.free++;
         try { sessRecord(id, pk && pk.name, orbCost, nOpen); } catch (e) { warn('session count error', e); }
         const pts = cards.reduce((t, c) => t + copyScore(c), 0);
-        stats.cards += cards.length; stats.points += pts;
+        stats.cards += cards.length;   // v11.3: stats.points is added below from the marginal score change, not the face value
         for (const c of cards) {
           if (stats.tiers[c.rarity] !== undefined) stats.tiers[c.rarity]++;
           if (c.signature) {
@@ -379,19 +408,22 @@
           }
         }
         stats.best = stats.best.slice(0, 8);
+        let ptsMarg = null;   // v11.3: real marginal points of this open
         const ledPre = S.colKnown ? ptsNow() : null;   // v11: marginal points of this open = change of the collection score
         try { onOpenedCards(cards, j.newUids); } catch (e) { warn('queue error', e); }
-        try { const post = ledPre != null ? ptsNow() : null; ledEvent(orbCost > 0 ? 'pack:' + ((pk && pk.name) || id) : 'free', { orbs: orbCost, pts: post != null ? post - ledPre : 0, n: nOpen, why: ((pk && pk.name) || id) + (orbCost > 0 ? ' open' : ' (free/daily pack)') }); } catch (e) { warn('ledger open', e); }
+        try { const post = ledPre != null ? ptsNow() : null; if (post != null && ledPre != null) { ptsMarg = post - ledPre; stats.points += ptsMarg; } ledEvent(orbCost > 0 ? 'pack:' + ((pk && pk.name) || id) : 'free', { orbs: orbCost, pts: post != null ? post - ledPre : 0, n: nOpen, why: ((pk && pk.name) || id) + (orbCost > 0 ? ' open' : ' (free/daily pack)') }); } catch (e) { warn('ledger open', e); }
         try { onPulledForEV(id, cards); } catch (e) { warn('EV update error', e); }
-        log(`opened ${id}: ${cards.length} cards, +${pts.toFixed(1)} pts →`, cards.map((c) => `${c.name} [${c.signature ? 'SIGNED ' + c.signature.number + '/' + c.signature.of + ' ' : ''}${RLABEL[c.rarity] || c.rarity}${c.modifiers?.length ? ' ' + c.modifiers.join('+') : ''}]`).join(', '));
+        log(`opened ${id}: ${cards.length} cards, ${ptsMarg != null ? '+' + ptsMarg.toFixed(1) : '+?'} pts (face ${pts.toFixed(1)}) →`, cards.map((c) => `${c.name} [${c.signature ? 'SIGNED ' + c.signature.number + '/' + c.signature.of + ' ' : ''}${RLABEL[c.rarity] || c.rarity}${c.modifiers?.length ? ' ' + c.modifiers.join('+') : ''}]`).join(', '));
         paint();
       } else if (method === 'POST' && path === '/api/cards/sell') {
+        goneFromRequest(res, reqBody, j);   // v11.6: any sale, including your own manual ones
         onSellResponse(res, j && typeof j === 'object' ? j : null);
         if (res.ok && j && Array.isArray(j.sold) && (j.sold.length > 1 || !S.sellArm)) markCollectionStale('cards sold on the site');
       } else if (/^\/api\/market\/auctions(\/|$)/.test(path)) {
+        if (method === 'POST') goneFromRequest(res, reqBody, j);   // v11.6: listing a copy by hand
         onAucResponse(path, method, res, j);   // v10.6: auction list / window / your auctions / picker, and the script's bid / buy / listing replies
       } else if (method === 'POST' && path === '/api/market/orders') {
-        onMarketOrder(res, j && typeof j === 'object' ? j : null);
+        onMarketOrder(res, j && typeof j === 'object' ? j : null, reqBody);
         if (res.ok) markCollectionStale('market');
       } else if (method === 'POST' && /^\/api\/market\/orders\/[^/]+\/cancel$/.test(path)) {
         S.cancelSeq = (S.cancelSeq || 0) + 1; S.lastCancel = { ok: !!res.ok && !(j && j.error), status: res.status, id: decodeURIComponent(path.split('/')[4]), j: j || null };
@@ -402,6 +434,7 @@
       } else if (method === 'GET' && path === '/api/market/mine') {
         onMine(j && typeof j === 'object' ? j : null);
       } else if (res.ok && method === 'POST' && /^\/api\/(trade-in|market)(\/|$)/.test(path)) {
+        goneFromRequest(res, reqBody, j);   // v11.6
         markCollectionStale(path.startsWith('/api/trade-in') ? 'trade-in' : 'market');   // v9.5: cards changed hands
         if (path.startsWith('/api/trade-in') && j && Array.isArray(j.cards)) log(`trade-in done on the site: got ${j.cards.length} card(s)`);
       } else if (method === 'GET' && /^\/api\/trade-in(\/duplicates)?$/.test(path) && j && typeof j === 'object') {
@@ -414,7 +447,7 @@
       } else if (!res.ok && (res.status === 403 || res.status === 409 || res.status === 451) && AGREE_ERR_RE.test(String(j.error || j.message || ''))) {
         S.agreeHintAt = Date.now();
       } else if (method === 'GET' && path === '/api/collection') {
-        if (isFullCollectionUrl(url)) onCollection(j);   // v10.5.1: ?recent=1 / ?keys= / ?key= / ?player= answer with a few cards, never the whole collection
+        if (isFullCollectionUrl(url)) onCollection(j, t0);   // v10.5.1: ?recent=1 / ?keys= / ?key= / ?player= answer with a few cards, never the whole collection
         else log('ignored a partial collection read (' + String(url).split('?')[1] + ')');
       } else if (method === 'GET' && path === '/api/gallery/progress' && !/[?&]player=/.test(url || '')) {
         onProgress(j);
@@ -498,6 +531,7 @@
     return { x: r.left + r.width * clamp(0.5 + randn() * 0.14, 0.2, 0.8), y: r.top + r.height * clamp(0.5 + randn() * 0.14, 0.2, 0.8) };
   }
   async function hmove(to) {
+    passGuard();
     const W = window.innerWidth || 1200, H = window.innerHeight || 800;
     if (MOUSE.x == null) { MOUSE.x = rnd(0.15, 0.85) * W; MOUSE.y = rnd(0.15, 0.85) * H; }
     const from = { x: MOUSE.x, y: MOUSE.y }, dist = Math.hypot(to.x - from.x, to.y - from.y);
@@ -527,6 +561,7 @@
   // v10.5: the opener never presses any Trade-in control (the site's "Trade in duplicates" loses points; see panel)
   const isTradeInControl = (el) => { try { const t = String(el.innerText || el.textContent || (el.getAttribute && el.getAttribute('aria-label')) || '').trim(); return /^Trade in\b/i.test(t) || /Trade in duplicates|Trade in custom/i.test(t); } catch (_) { return false; } };
   async function hpress(el, guard) {
+    passGuard();
     if (!el) return false;
     if (isTradeInControl(el)) { warn('refused to press a Trade-in control'); S.tradeInRefused = (S.tradeInRefused || 0) + 1; return false; }
     S.lastPressAt = Date.now();
@@ -539,6 +574,7 @@
     return true;
   }
   function press(el, pt, hold) {
+    passGuard();
     const r = el.getBoundingClientRect();
     const o = { bubbles: true, cancelable: true, composed: true, clientX: pt ? pt.x : r.left + r.width / 2, clientY: pt ? pt.y : r.top + r.height / 2, button: 0 };
     const P = window.PointerEvent || window.MouseEvent;
@@ -1097,7 +1133,8 @@
     if (cfg.humanPace === false || cfg.awayBreaks === false || S.breakUntil > now) return 0;
     if (S.nextBreakAt == null) S.nextBreakAt = now + rnd(12, 45) * 60e3;
     if (now < S.nextBreakAt) return 0;
-    if (nearCap() || oddsBoosted() || isSignedPickUrgent()) { S.nextBreakAt = now + rnd(5, 12) * 60e3; return 0; }
+    if (S.batchTarget > 0 && !S.burst) return 0;   // v11.6: never start a break while the wallet is filling for a batch (break + batch wait would stack into one long gap); it starts once the burst begins
+    if (nearCap() || claimPressure() || oddsBoosted() || isSignedPickUrgent()) { S.nextBreakAt = now + rnd(5, 12) * 60e3; return 0; }
     const r = Math.random();
     const kind = r < 0.55 ? 'short' : r < 0.88 ? 'medium' : 'long';
     const want = (kind === 'short' ? rnd(3, 12) : kind === 'medium' ? rnd(12, 35) : rnd(35, 62)) * 60e3;
@@ -1116,12 +1153,13 @@
     let why = '';
     if (!cfg.running || cfg.awayBreaks === false || cfg.humanPace === false) why = 'settings';
     else if (nearCap()) why = 'orbs are near the cap';
+    else if (claimPressure(bal)) why = 'the daily claim needs room under the cap';
     else if (bal != null && bal + refillPerHour() * ((S.breakUntil - now) / 3600e3) > Math.min(capGuardLine(), orbCap() * 0.85) + 1) why = 'refill would reach the cap guard before the break ends';
     else if (oddsBoosted()) why = 'boosted odds';
     else if (isSignedPickUrgent()) why = 'a signed card is ready';
     if (why || now >= S.breakUntil) {
       log(why ? `break ended early: ${why}` : 'break over — resuming');
-      S.breakUntil = 0; S.nextAt = 0; setStatus(why ? `Back from break (${why})` : 'Back from break', 'work');
+      S.breakUntil = 0; S.nextAt = 0; S.skipBatch = true; setStatus(why ? `Back from break (${why})` : 'Back from break', 'work');
       return 0;
     }
     const left = S.breakUntil - now, line = capGuardLine();
@@ -1406,6 +1444,7 @@
   }
   const API_TIMEOUT_MS = 25e3, FIRST_ODDS_WAIT_MS = 150e3;
   async function apiGet(path) {
+    passGuard(); const tok = S.wd ? S.wd.tok : 0;
     if (agreeGate()) throw new Error('waiting for Rules/TOS agreement');   // v9.5: no reads of our own until you agree on the site
     // v9.5.1: a read that never answers used to freeze the whole loop on "Starting…". Give up after 25 s so the caller's retry/fallback runs.
     const ac = typeof AbortController !== 'undefined' ? new AbortController() : null;
@@ -1415,8 +1454,10 @@
         origFetch(path, { credentials: 'same-origin', cache: 'no-cache', ...(ac ? { signal: ac.signal } : {}) }),
         new Promise((_, rej) => setTimeout(() => rej(new Error('timed out after ' + Math.round(API_TIMEOUT_MS / 1000) + 's')), API_TIMEOUT_MS + 500)),
       ]);
+      passResume(tok);
       if (!res.ok) throw new Error('HTTP ' + res.status);
-      return await Promise.race([res.json(), new Promise((_, rej) => setTimeout(() => rej(new Error('body timed out')), API_TIMEOUT_MS))]);
+      const body = await Promise.race([res.json(), new Promise((_, rej) => setTimeout(() => rej(new Error('body timed out')), API_TIMEOUT_MS))]);
+      passResume(tok); return body;
     } finally { clearTimeout(timer); }
   }
   async function maybeRefreshSigned(force) {
@@ -1915,7 +1956,7 @@
       if (usable(done)) { await pause(700, 1200); await hpress(done, () => !!packDialog()); }
       else if (usable(skip)) { await pause(300, 600); await hpress(skip, () => !!packDialog()); }
       else if (usable(flip)) { await pause(400, 800); await hpress(flip, () => !!packDialog()); }   // v9.4: flip first; the next pass finds Done
-      else document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+      else { passGuard(); document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })); }
       await sleep(rnd(600, 900));
     }
   }
@@ -1975,9 +2016,19 @@
     if (packDialog()) await closeDialog('failed open');
     return 'failed';
   }
+  // v11.4: the daily Claim is not pressed in the same second the 7 PM ET reset opens it: a random 20 s - 3 min wait (15% of days up to 3x longer), and it is held
+  // (at most 20 min, the claim stays available all day) while claim + balance would pass the cap, so the wallet is spent down first and nothing can be clipped.
   async function claimOrbs() {
     const b = byText(document, 'header button, [data-wallet] ~ * button, button', /^Claim\s*·/);
-    if (!usable(b) || packDialog()) return false;
+    if (!usable(b) || packDialog()) { S.claimSeenAt = 0; return false; }
+    { const now = Date.now();
+      if (!S.claimSeenAt) { S.claimSeenAt = now; S.claimDelay = rnd(20e3, 180e3) * (Math.random() < 0.15 ? 3 : 1); }
+      const waited = now - S.claimSeenAt, m = /Claim\s*·\s*([\d,]+)/.exec(txt(b)), amt = m ? Number(m[1].replace(/,/g, '')) || 3000 : 3000, bal = balance();
+      const spending = Date.now() - (S.lastOpenAt || 0) < 5 * 60e3;
+      if (!claimMayProceed(waited, S.claimDelay, bal, amt, orbCap(), spending)) return false;
+      if (bal != null && bal + amt > orbCap() - 150) warn('claim lands over ' + (orbCap() - 150).toLocaleString() + ': wallet ' + Math.round(bal) + ' + claim ' + amt + ' = ' + Math.round(bal + amt) + (spending ? ' (held 3 h while spending down)' : ' (nothing spent in the last 5 min)'));
+    }
+    S.claimSeenAt = 0;
     S.claiming = true;
     try {
       setStatus('Claiming daily orbs…', 'work');
@@ -2005,8 +2056,10 @@
     if (c.misprint) return 'misprint/vintage';
     if ((c.modifiers || []).some((m) => m === 'golden' || m === 'special' || m === 'icon')) return 'golden/special/icon';
     if (!(c.rarity in BASE)) return 'unknown rarity';
-    if (cfg.protectHigh && (c.rarity === 'mythic' || c.rarity === 'impossible')) return 'Mythic/Supreme';
+    if (cfg.protectHigh && (c.rarity === 'legendary' || c.rarity === 'mythic' || c.rarity === 'impossible')) return 'Legendary/Mythic/Supreme';   // v11.4: legendary too (David's rule: never quick-sell legendary+)
     if (S.favs.has(String(c.key))) return 'favourite';
+    if (c.notForTrade) return 'not for trade';   // David's rules: never auto-sell Not-for-trade or >2,000-pt cards (the site itself refuses held / untradeable sales)
+    if (copyScore(c) > 2000) return 'worth over 2,000 pts';
     return null;
   }
   // +EV uses the MARGINAL score of the n-th copy (score/sqrt(n)), not the full first-copy score.
@@ -2022,12 +2075,30 @@
     if (S.favs.has(String(c.key))) return false;
     return copyScore(c) <= 2000;
   }
+  // v12: destination-aware selling. The orbs a sale frees are valued at the best KNOWN use that is short of orbs right now: an armed save, a gate-passing
+  // buy order the wallet can't fund yet, or a gate-passing Exchange listing it can't afford yet. Only the shortfall earns that rate; the rest earns the best
+  // pack rate. With no such use this is exactly the old pack-based test. The usual margins (0.92 for duplicates, 15% / 15 pts for sole copies) still apply.
+  function sellDest() {
+    const bal = balance(); let use = null;
+    if (bal == null) return null;
+    const take = (ppo, need, what) => { const short = need - bal; if (ppo > 0 && short > 0 && (!use || ppo > use.ppo)) use = { ppo, short, what }; };
+    try { const t = S.tgt; if (t && t.ppo > 0 && t.price > 0) take(t.ppo, t.price + mktKeep(), 'save: ' + t.name); } catch (_) {}
+    try { if (cfg.orders !== false) for (const row of ordPlan()) { const v = row.v; if (!row.ok && v && v.ppo >= v.need && /reserve|balance/i.test(v.why || '')) take(v.ppo, row.price + ordKeep(), 'order: ' + row.sp.rarity + ' ' + (row.sp.combo || 'standard')); } } catch (_) {}
+    try { if (cfg.market) for (const c of marketCandidates()) take(c.ppo, (c.from || 0) + mktKeep(), 'Exchange: ' + c.name); } catch (_) {}
+    return use;
+  }
+  function sellRate(price, best) {
+    const d = sellDest();
+    if (!d || !(d.ppo > best) || !(price > 0)) return best;
+    const part = Math.min(price, d.short);
+    return (part * d.ppo + (price - part) * best) / price;
+  }
   const wantsToSell = (c, price, score, n) => {
     if (n === 1 && soleOk(c)) {
       if (!S.colKnown || !(S.colAt > 0) || S.colSuspect) return false;
       const best = S.ptsChoice?.bestPts;
       if (!(best > 0) || !(price > 0) || !(score > 0)) return false;
-      return price * best - score >= Math.max(0.15 * score, 15);
+      return sellGainOk(price, sellRate(price, best), score, 'quick');
     }
     if (!(n > 1)) return false;
     // v10.2 (David, Dec 14: only act when it gains points): the +EV check applies to EVERY policy, "all" included, and nothing is sold
@@ -2035,7 +2106,7 @@
     if (!S.colKnown || !(S.colAt > 0)) return false;
     const best = S.ptsChoice?.bestPts;
     if (!(best > 0)) return false;
-    return price * best * 0.92 > dupMarginal(score, n) + 0.05;   // 8% safety margin — never a net-points loss
+    return price * sellRate(price, best) * 0.92 > dupMarginal(score, n) + 0.05;   // 8% safety margin — never a net-points loss (v11.2 rule, restored in v11.6)
   };
   function queueSell(c, why) {
     if (!cfg.sell || !c.uid || S.queued.has(c.uid) || S.queue.length >= 300) return;
@@ -2054,6 +2125,7 @@
       const v = versionKey(c), have = S.verCount.get(v) || 0;
       S.verCount.set(v, have + 1);
       if (S.ownedCards) S.ownedCards.push(c);
+      if (c.uid) S.pullLog.push({ uid: c.uid, c, at: Date.now() });
       try { ledOwnMark(c); } catch (_) {}
       if (!c.uid || !haveNew) continue;
       if (known && have < 1 && fresh.has(c.uid) && soleOk(c)) { queueSell(c, 'sole'); continue; }   // v10.6: a new sole holo/full-art rare/epic (gain-tested)
@@ -2062,6 +2134,7 @@
       queueSell(c, 'opened');
     }
     S.recent = [...cards.map((c) => c.uid).filter(Boolean), ...S.recent].slice(0, 40);
+    { const t = Date.now(); S.pullLog = S.pullLog.filter((p) => t - p.at < 30 * 60e3); }
   }
   // the site's own collection chips (Easy 2,904 / 3,042 …): /api/gallery/progress → { levels, sets: {Easy:{owned,total}}, packs: [{id, owned, total}] }
   function onProgress(j) {
@@ -2077,7 +2150,29 @@
     if (!q) return true;
     try { for (const k of new URLSearchParams(q).keys()) if (k !== 'format') return false; return true; } catch (_) { return false; }
   }
-  function onCollection(j) {
+  // v11.5: pulls answered by the site in the last 30 min {uid, c, at}; pullsMissingFrom() is the pure part of the race fix
+  function pullsMissingFrom(cards, t0, pulls = S.pullLog, gone = S.gone) {
+    if (!(t0 > 0) || !Array.isArray(pulls) || !pulls.length || !Array.isArray(cards)) return [];
+    const have = new Set(); for (const c of cards) if (c && c.uid) have.add(c.uid);
+    return pulls.filter((p) => p && p.uid && p.at >= t0 && !have.has(p.uid) && !(gone && gone.has(p.uid))).map((p) => p.c);
+  }
+  // v11.6: uids named by a successful sell / list / trade request (or its answer) are gone, whoever sent it
+  function goneFromRequest(res, reqBody, j) {
+    try {
+      if (!res || !res.ok) return;
+      const ids = new Set(), add = (x) => { if (typeof x === 'string' && x) ids.add(x); else if (x && typeof x === 'object' && typeof x.uid === 'string') ids.add(x.uid); };
+      let b = null; try { b = typeof reqBody === 'string' ? JSON.parse(reqBody) : (reqBody && typeof reqBody === 'object' ? reqBody : null); } catch (_) {}
+      if (b) { add(b.uid); if (Array.isArray(b.uids)) b.uids.forEach(add); if (Array.isArray(b.cards)) b.cards.forEach(add); }
+      if (j && typeof j === 'object') { if (Array.isArray(j.sold)) j.sold.forEach(add); if (Array.isArray(j.uids)) j.uids.forEach(add); }
+      for (const u of ids) markGone(u);
+    } catch (_) {}
+  }
+  // v11.6: a copy that is sold / traded / listed by ANY route (this script, the site's own buttons, another tab) is remembered as gone for 1 h and its logged pull is dropped, so a read can never re-add it
+  function markGone(uid) {
+    if (!uid) return; S.gone.set(uid, Date.now()); S.pullLog = S.pullLog.filter((p) => p.uid !== uid);
+    if (S.gone.size > 5000) { const t = Date.now(); for (const [u, at] of S.gone) if (t - at > 3600e3) S.gone.delete(u); }
+  }
+  function onCollection(j, t0) {
     if (!j || !Array.isArray(j.cards)) return;
     // ?format=split sends per-copy rows plus shared card "bases"; merge them like the site does ({...bases[key], ...copy})
     const cards = j.bases && typeof j.bases === 'object' ? j.cards.map((e) => (e && j.bases[e.key] ? { ...j.bases[e.key], ...e } : e)) : j.cards;
@@ -2096,9 +2191,14 @@
     }
     S.colShrink = null; S.colSuspect = false;
     try { ledColSeen(cards); } catch (_) {}
-    S.ownedCards = cards.slice(); S.verCount = new Map(); S.colKnown = true; S.colAt = Date.now(); S.colFails = 0; S.colNote = '';
-    for (const c of cards) { const v = versionKey(c); S.verCount.set(v, (S.verCount.get(v) || 0) + 1); }
-    S.own = buildOwnership(cards); S.evDirty = true;
+    // v11.5: a read that STARTED before some of our own pulls were answered can come back without them; those pulls (uid not in the read, landed after t0) are kept
+    // a copy the model had that this read no longer lists, and that the read could not have missed (it started after the pull), is gone: sold / traded / listed
+    try { if (Array.isArray(S.ownedCards) && t0 > 0) { const have = new Set(); for (const c of cards) if (c && c.uid) have.add(c.uid); const born = new Map(S.pullLog.map((p) => [p.uid, p.at])); for (const c of S.ownedCards) { if (!c || !c.uid || have.has(c.uid)) continue; const at = born.get(c.uid); if (at == null || at < t0) markGone(c.uid); } } } catch (_) {}
+    const kept = pullsMissingFrom(cards, t0), model = kept.length ? cards.concat(kept) : cards;
+    if (kept.length) log('collection read started before ' + kept.length + ' of my pulls landed — kept them in the model');
+    S.ownedCards = model.slice(); S.verCount = new Map(); S.colKnown = true; S.colAt = Date.now(); S.colFails = 0; S.colNote = '';
+    for (const c of model) { const v = versionKey(c); S.verCount.set(v, (S.verCount.get(v) || 0) + 1); }
+    S.own = buildOwnership(model); S.evDirty = true;
     log(`collection read: ${cards.length} copies in ${S.own.groups.size} prints`);
     if (Array.isArray(j.lastPull)) S.recent = j.lastPull.slice(0, 40);
     S.olderQueued = false;
@@ -2124,6 +2224,7 @@
   }
   function forgetCopy(uid) {
     S.recent = S.recent.filter((u) => u !== uid);
+    markGone(uid);
     if (S.ownedCards) { const i = S.ownedCards.findIndex((c) => c.uid === uid); if (i >= 0) { const c = S.ownedCards[i]; S.ownedCards.splice(i, 1); const v = versionKey(c); S.verCount.set(v, Math.max(0, (S.verCount.get(v) || 1) - 1)); } }
   }
   const drop = (c) => { S.queue = S.queue.filter((q) => q.uid !== c.uid); S.queued.delete(c.uid); };
@@ -2143,9 +2244,9 @@
   }
   async function closeViewer() {
     for (let i = 0; i < 4; i++) {
-      const cb = confirmBox(); if (cb) { byText(cb, 'button', /^Cancel$/)?.click(); await sleep(rnd(300, 500)); }
+      const cb = confirmBox(); if (cb) { const cx = byText(cb, 'button', /^Cancel$/); if (cx) await hpress(cx); await sleep(rnd(300, 500)); }
       const z = viewer(); if (!z) return;
-      byText(z, 'button', /^Close$/)?.click(); await sleep(rnd(450, 800));
+      { const cl = byText(z, 'button', /^Close$/); if (cl) await hpress(cl); } await sleep(rnd(450, 800));
     }
   }
   const sellStatus = (m) => setStatus(m, 'work');
@@ -2319,13 +2420,13 @@
       const rs = lastPullRows();
       const row = rs.find((r, i) => (S.recent.indexOf(c.uid) === i) || (txt($('[class*="_pull-name_"]', r)) === c.name && (r.dataset.rarity === c.rarity || !r.dataset.rarity)));
       if (!row) { warn(`couldn't find signed ${c.name} in Recent pulls to favourite`); continue; }
-      await pause(400, 900); row.click();
+      await pause(400, 900); if (!(await hpress(row))) continue;
       const z = await waitFor(viewer, 3500);
       if (!z) continue;
       await sleep(rnd(400, 800));
       const fav = byText(z, 'button', /Favorite/);
       if (usable(fav) && fav.getAttribute('aria-pressed') !== 'true') {
-        await pause(300, 700); fav.click();
+        await pause(300, 700); if (!(await hpress(fav))) { await closeViewer(); continue; }
         S.favs.add(String(c.key));
         log(`favourited signed ${c.name}`);
         await sleep(rnd(400, 800));
@@ -2358,7 +2459,7 @@
         if (!order.length) break;
         const idx = order[0]; tried.add(idx);
         if (txt($('[class*="_pull-name_"]', rs[idx])) !== c.name) continue;
-        await pause(500, 1100); rs[idx].click();
+        await pause(500, 1100); if (!(await hpress(rs[idx]))) continue;
         const z = await waitFor(viewer, 3500); if (!z) continue;
         await sleep(rnd(500, 900));
         const v = readViewer(z);
@@ -2381,7 +2482,7 @@
       else if (!wantsToSell(c, v.price, v.shownPts, S.verCount.get(c.ver)||0)) bad = `not +EV (${p2} orbs ≈ ${(p2 * EM_PTS_PER_ORB).toFixed(1)} pts, this copy adds ${dupMarginal(v.shownPts, S.verCount.get(c.ver)||0).toFixed(1)} pts)`;
       if (bad) { warn(`not selling ${c.name}: ${bad}`); drop(c); await closeViewer(); return rnd(1500, 2500); }
       // 4) Sell · N → the site's own confirm box; it must say how many copies are left after
-      await pause(500, 1200); v.sellBtn.click();
+      await pause(500, 1200); if (!(await hpress(v.sellBtn))) { warn('the Sell button changed before the click'); drop(c); await closeViewer(); return rnd(1500, 2500); }
       const cb = await waitFor(confirmBox, 3000);
       if (!cb) { warn('no confirm box after Sell'); await closeViewer(); return rnd(1500, 2500); }
       const title = txt($('[class*="_title_"]', cb)) || txt(cb), note = txt($('[class*="_note_"]', cb));
@@ -2403,7 +2504,9 @@
       }
       const seq = S.sellSeq; S.sellBlocked = false; S.sellArm = { uid: c.uid, until: Date.now() + 25e3 };
       await pause(500, 1100);
-      byText(cb, 'button', /^Sell$/).click(); S.lastSellAt = Date.now(); S.sellTimes.push(S.lastSellAt);
+      { const sb = byText(cb, 'button', /^Sell$/);
+        if (!(await hpress(sb, () => S.sellArm && confirmBox() === cb))) { S.sellArm = null; warn('the confirm box changed before the Sell click'); drop(c); await closeViewer(); return rnd(1500, 2500); } }
+      S.lastSellAt = Date.now(); S.sellTimes.push(S.lastSellAt);
       const answered = await waitFor(() => S.sellSeq > seq || S.sellBlocked, 25e3);
       S.sellArm = null;
       const r = S.lastSell;
@@ -2648,7 +2751,7 @@
     if (s.value === v) return true;
     if (![...s.options].some((o) => o.value === v)) return false;
     await hmove(pointIn(s)); await sleep(rnd(300, 800));
-    s.focus?.(); const set = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value').set;
+    passGuard(); s.focus?.(); const set = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value').set;
     set.call(s, v); s.dispatchEvent(new Event('change', { bubbles: true })); await sleep(rnd(700, 1400));
     return s.value === v;
   }
@@ -2969,7 +3072,7 @@
       if (aucDay().fails >= 3) { S.aucNextAt = now + 60 * 60e3; return 0; }
     }
     if (live) S.aucLiveRetryAt = now + rnd(20e3, 40e3);
-    S.aucNextAt = now + rnd(20, 45) * 60e3;
+    S.aucNextAt = now + rnd(6, 12) * 60e3;   // v12: was 20-45 min
     let failed = '';
     S.aucBusy = true;
     try {
@@ -3017,7 +3120,7 @@
   // Every listing is valued by the ACTUAL print it sells (standard / foil / full-art / icon / combinations / golden), using the
   // marginal leaderboard points that print adds given the copies you own of that exact print (score.ts 1/√n per copy group).
   // A buy happens only if ALL of these hold, re-checked right before each click and again on the site's confirm box:
-  //   marginal pts / price ≥ max(0.6, 1.3 × best BASE pack pts/orb)        (David, Dec 14: only act when it gains points)
+  //   marginal pts / price ≥ max(0.45, 1.15 × best BASE pack pts/orb)        (David, Dec 14: only act when it gains points)
   //   price ≤ per-card cap 6,000, today's spend + price ≤ 14,000, and balance − price ≥ reserve (150 + next pack price)
   //   the listing is fresh (≤30 min), its version is unambiguous (plain, series 1, known modifiers, not special/signed/vintage),
   //   the collection was read successfully and is ≤3 min old, the best base rate is known, the tile/card window shows the same version,
@@ -3025,7 +3128,7 @@
   // Missing / stale / ambiguous input → do nothing. One purchase per visit; humanized timing; the only extra read is the collection
   // read the opener already does (re-read right before deciding and right before confirming).
   const MKT_PER_BUY_MAX = 6000, MKT_DAY_ORBS = Infinity, MKT_DAY_BUYS = Infinity, MKT_RESERVE = 150;   // v10.5: 30 buys / 30,000 orbs a day
-  const MKT_MIN_PPO = 0.55, MKT_EDGE = 1.15, MKT_LIST_MAX_AGE = 30 * 60e3, MKT_COL_MAX_AGE = 3 * 60e3;
+  const MKT_MIN_PPO = 0.45, MKT_EDGE = 1.15, MKT_LIST_MAX_AGE = 30 * 60e3, MKT_COL_MAX_AGE = 3 * 60e3;
   const MKT_MODS = ['foil', 'full-art', 'icon', 'golden'];
   const MD_LS = 'gdao:mktday:v1';
   function mktDay() {
@@ -3059,7 +3162,7 @@
     }
     m.at = Date.now();
   }
-  function onMarketOrder(res, j) { S.mktSeq = (S.mktSeq || 0) + 1; S.lastMkt = { ok: !!(res && res.ok) && !(j && j.error), status: res && res.status, j: j || null }; if (j && j.wallet) S.wallet = j.wallet; }
+  function onMarketOrder(res, j, reqBody) { let req = null; try { req = reqBody ? JSON.parse(reqBody) : null; } catch (_) { req = null; } S.mktSeq = (S.mktSeq || 0) + 1; S.lastMkt = { ok: !!(res && res.ok) && !(j && j.error), status: res && res.status, j: j || null, req }; if (j && j.wallet) S.wallet = j.wallet; }
   const mktCard = (e) => ({ key: e.key, rarity: e.rarity, modifiers: e.mods || [] });
   const mktVerLabel = (e) => (e.mods && e.mods.length ? e.mods.map((x) => (x === 'foil' ? 'holo' : x)).join('+') : 'standard');
   // marginal leaderboard points the next copy of this exact print adds, given current owned copies; null when unknown
@@ -3086,21 +3189,45 @@
   const MKT_BIG = 3000, MKT_BIG_GAP = 0, MKT_BIG_LS = 'gdao:mktbig:v1';
   function mktBigAt() { if (S.mktBigAt == null) { let v = 0; try { v = Number(localStorage.getItem(MKT_BIG_LS)) || 0; } catch (_) {} S.mktBigAt = v; } return S.mktBigAt; }
   function mktBigSave(t) { S.mktBigAt = t; try { localStorage.setItem(MKT_BIG_LS, String(t)); } catch (_) {} }
+  // v12 (item 9 fix): ANY POST /api/market/orders bumped S.mktSeq, so a manual Exchange sale (side 'sell') or your own manual order answering while the script
+  // waited on its Buy click was taken as the script's buy -> 'bought' -> save cleared silently -> packs. Now the answer must be the kind of request the script sent.
+  // kind 'item' = Exchange / save buy of one listing, 'spec' = rarity buy order. A body that can't be read keeps the old behaviour.
+  function mktReqMatches(req, kind) {
+    if (!req || typeof req !== 'object') return true;
+    if (req.side != null && req.side !== 'buy') return false;
+    if (kind === 'item') return req.item != null && !req.spec;
+    if (kind === 'spec') return !req.item && !!req.spec;
+    return true;
+  }
   function mktKeep() { return MKT_RESERVE + ((packInfo(S.ptsChoice?.id) || {}).price || 75); }
   function tgtMaxPrice() { const keep = mktKeep(); return Math.min(MKT_PER_BUY_MAX, orbCap() - keep, TGT_LINE_MAX - keep); }
   // awake time spent saving: rest hours (t.restMs, plus a rest in progress since t.restFrom) are not counted
   function tgtAwakeMs(t, now = Date.now()) { return now - t.armedAt - (Number(t.restMs) || 0) - (t.restFrom > 0 ? Math.max(0, now - t.restFrom) : 0); }
   const TGT_HARD_MS = 20 * 3600e3, TGT_WAKE_MS = 15 * 60e3;
-  function tgtSane(t, now = Date.now()) {
-    if (!t || typeof t !== 'object' || typeof t.item !== 'string' || !(t.price > 0) || !(t.keep > 0) || !(t.armedAt > 0)) return null;
-    if (t.restMs != null && !(Number(t.restMs) >= 0)) return null;
-    if (t.restFrom != null && t.restFrom !== 0 && !(t.restFrom >= t.armedAt - 60e3 && t.restFrom <= now + 60e3)) return null;
-    if (t.armedAt > now + 60e3 || now - t.armedAt > TGT_HARD_MS || tgtAwakeMs(t, now) > TGT_MAX_MS) return null;
-    if (!Array.isArray(t.mods) || !(t.rarity in BASE)) return null;
-    return t;
+  // v11.6: tgtSaneWhy() gives the reason a stored/armed save is not usable ('' = fine); tgtSane() keeps its old contract (the save, or null)
+  function tgtSaneWhy(t, now = Date.now()) {
+    if (!t || typeof t !== 'object' || typeof t.item !== 'string' || !(t.price > 0) || !(t.keep > 0) || !(t.armedAt > 0)) return 'the saved target is malformed';
+    if (t.restMs != null && !(Number(t.restMs) >= 0)) return 'the saved rest time is malformed';
+    if (t.restFrom != null && t.restFrom !== 0 && !(t.restFrom >= t.armedAt - 60e3 && t.restFrom <= now + 60e3)) return 'the saved rest start is malformed';
+    if (t.armedAt > now + 60e3) return 'armed in the future (clock changed)';
+    if (now - t.armedAt > TGT_HARD_MS) return 'armed more than ' + Math.round(TGT_HARD_MS / 3600e3) + ' h ago';
+    if (tgtAwakeMs(t, now) > TGT_MAX_MS) return 'saving ran over 5 h';
+    if (!Array.isArray(t.mods) || !(t.rarity in BASE)) return 'the saved card version is unknown';
+    return '';
   }
-  function tgtLoad() { try { return tgtSane(JSON.parse(localStorage.getItem(TGT_LS) || 'null')); } catch (_) { return null; } }
-  function tgtSave() { try { if (S.tgt) localStorage.setItem(TGT_LS, JSON.stringify(S.tgt)); else localStorage.removeItem(TGT_LS); } catch (_) {} }
+  function tgtSane(t, now = Date.now()) { return tgtSaneWhy(t, now) ? null : t; }
+  // v11.6: a stored save that cannot be loaded after a page reload used to vanish without a trace; it is now logged with its reason and removed
+  function tgtLoad() {
+    let raw = null; try { raw = JSON.parse(localStorage.getItem(TGT_LS) || 'null'); } catch (_) { raw = undefined; }
+    if (raw == null && raw !== undefined) return null;
+    const why = raw === undefined ? 'the saved target could not be read' : tgtSaneWhy(raw);
+    if (!why) { S.tgtShadow = JSON.parse(JSON.stringify(raw)); return raw; }
+    log('save dropped: ' + why + ' (' + ((raw && raw.name) || '?') + ', saved at ' + ((raw && raw.price) || '?') + ') — found after a page reload');
+    S.tgtLast = { name: (raw && raw.name) || '?', why, at: Date.now() };
+    try { localStorage.removeItem(TGT_LS); } catch (_) {}
+    return null;
+  }
+  function tgtSave() { try { if (S.tgt) { localStorage.setItem(TGT_LS, JSON.stringify(S.tgt)); S.tgtShadow = JSON.parse(JSON.stringify(S.tgt)); } else localStorage.removeItem(TGT_LS); } catch (_) {} }
   function tgtInit() { if (S.tgt === undefined) S.tgt = tgtLoad(); return S.tgt; }
   const tgtNeed = (t = S.tgt) => (t ? t.price + Math.max(t.keep, mktKeep()) : Infinity);
   function tgtLine() { return S.tgt ? Math.min(TGT_LINE_MAX, tgtNeed()) : 0; }
@@ -3115,10 +3242,11 @@
   function tgtRestMark(now = Date.now()) { const t = tgtInit(); if (t && !(t.restFrom > 0)) { t.restFrom = now; t.fundedAt = 0; tgtSave(); mktNote('nightly rest: keeping the save for ' + t.name + ' — no visits until it ends'); } }
   function tgtDisarm(why, { cool = true } = {}) {
     const t = S.tgt; if (!t) return;
-    S.tgt = null; tgtSave();
+    S.tgt = null; S.tgtShadow = null; tgtSave();
     if (cool) { (S.tgtCool || (S.tgtCool = {}))[t.item] = Date.now() + 2 * 3600e3; S.tgtArmAfter = Date.now() + rnd(10, 25) * 60e3; }
     S.tgtLast = { name: t.name, why, at: Date.now() };
     if (why !== 'bought') log('save dropped: ' + why + ' (' + t.name + ', saved at ' + t.price + ')');   // v10.6.1: the exact reason, always
+    else log('save done: bought ' + t.name + ' (saved at ' + t.price + ')');   // v11.6: every outcome of an armed save has a console line
     mktNote((why === 'bought' ? 'save done: ' : 'save stopped (' + why + '): ') + t.name + ' — back to packs');
   }
   // the abort rules; returns the reason it disarmed, '' if still armed (or nothing armed)
@@ -3150,6 +3278,39 @@
     return why;
   }
   // can this listing be saved for? (passes every rule except today's balance)
+  // v11.6: an armed save is re-checked FIRST whenever the balance or the collection changes (a manual sale, a refill burst, a trade, another tab), before any sell / Exchange visit / pack pick.
+  //  - the save vanished without tgtDisarm (the one path that never logged): put it back and log it, so it is bought or dropped with a reason
+  //  - balance or collection changed: re-evaluate the stored listing against the new collection with the Exchange's own rule; if it fails, drop it with the exact reason (logged);
+  //    if it passes and the wallet now covers price + reserve, pull the Exchange visit forward so it is bought before any pack opens (paid opens stay blocked while a save is armed)
+  // true while an Exchange save is armed and still valid: no paid pack may open (the buy comes first)
+  function tgtBlocksOpen() { return !!S.tgt && !tgtCheck(); }
+  function tgtSig() { const b = balance(); return [b == null ? '?' : Math.floor(b), S.colAt || 0, S.ownedCards ? S.ownedCards.length : -1].join('|'); }
+  function tgtOnChange(now = Date.now()) {
+    if (!S.tgt && S.tgtShadow) {   // vanished without a reason
+      const sh = S.tgtShadow; sh.restores = (sh.restores || 0) + 1;
+      if (sh.restores <= 2 && !tgtSaneWhy(sh, now)) { S.tgt = JSON.parse(JSON.stringify(sh)); S.tgtShadow = JSON.parse(JSON.stringify(sh)); tgtSave(); log('save lost without a reason - restored: ' + sh.name + ' at ' + sh.price + ' (re-checking it now)'); }
+      else { S.tgtShadow = null; log('save dropped: lost without a reason (' + sh.name + ', saved at ' + sh.price + ')'); S.tgtLast = { name: sh.name, why: 'lost without a reason', at: now }; }
+    }
+    const t = S.tgt; if (!t) { S.tgtSigLast = null; return ''; }
+    const sig = tgtSig(); if (S.tgtSigLast === sig) return ''; const prev = S.tgtSigLast; S.tgtSigLast = sig;
+    if (prev == null) return '';   // first look after arming / loading: nothing changed yet
+    const b = balance(), need = tgtNeed(t);
+    log('save re-check for ' + t.name + ': balance/collection changed (' + prev + ' → ' + sig + '), wallet ' + (b == null ? '?' : Math.floor(b)) + ' / needs ' + need);
+    if (!cfg.market) { tgtDisarm('Exchange buys switched off'); return 'off'; }
+    const e = S.mkt && S.mkt.list && S.mkt.list.get(t.item);
+    if (e && e.at >= (t.armedAt || 0) && now - e.at <= MKT_LIST_MAX_AGE && S.colKnown && S.own) {
+      const rv = mktEval(e, t.price, now, { arm: true });
+      if (!rv.ok) { tgtDisarm('collection or balance changed: ' + rv.why); return 'dropped'; }
+      t.marg = rv.marg; t.ppo = rv.ppo; t.need = rv.need; t.best = rv.best; tgtSave();
+    }
+    if (b != null && b >= need) {
+      if (!t.fundedAt) { t.fundedAt = now; tgtSave(); }
+      const at = now + rnd(15e3, 60e3);
+      if (t.src === 'auction') S.aucNextAt = Math.min(S.aucNextAt || Infinity, at); else S.mktNextAt = Math.min(S.mktNextAt ?? Infinity, at);
+      mktNote('funded now (' + Math.floor(b) + ' ≥ ' + need + '): buying ' + t.name + ' on the next Exchange visit, before any pack opens');
+    }
+    return 'checked';
+  }
   function tgtArmEval(e, now = Date.now()) {
     const v = mktEval(e, e && e.from, now, { arm: true });
     if (!v.ok) return v;
@@ -3245,7 +3406,7 @@
   const mktSameMods = (a, b) => !!a && !!b && a.length === b.length && a.every((x, i) => x === b[i]);
   async function mktFreshCollection() {
     if (S.colFetching) { await waitFor(() => !S.colFetching, 15000); }
-    try { S.colFetching = true; onCollection(await apiGet('/api/collection?format=split')); return S.colKnown && Date.now() - S.colAt < 60e3; }
+    try { S.colFetching = true; const t0 = Date.now(); onCollection(await apiGet('/api/collection?format=split'), t0); return S.colKnown && Date.now() - S.colAt < 60e3; }
     catch (e) { warn('collection re-read before Exchange buy failed', e && e.message || e); return false; }
     finally { S.colFetching = false; }
   }
@@ -3296,7 +3457,7 @@
     if (now < (S.mktNextAt ?? (S.mktNextAt = now + rnd(4, 12) * 60e3)) || S.breakUntil > now || agreeGate() || (nearCap() && !funded) || !S.colKnown || !(mktBestPts() > 0) || restWithin(0, now)) return 0;
     const d = mktDay();
     if (d.fails >= 3 || d.n >= MKT_DAY_BUYS || d.orbs >= MKT_DAY_ORBS) { S.mktNextAt = now + 60 * 60e3; if (armed) tgtDisarm('daily Exchange limit reached'); return 0; }
-    S.mktNextAt = now + rnd(armed ? 25 : 45, armed ? 70 : 120) * 60e3;   // v10.5: 25–70 min while saving, 45–120 otherwise
+    S.mktNextAt = now + rnd(armed ? 3 : 4, armed ? 6 : 9) * 60e3;   // v12: 4-9 min (3-6 while saving); was 45-120 / 25-70   // v10.5: 25–70 min while saving, 45–120 otherwise
     let bought = false, failed = '', tgtBuy = false;
     S.tgtSoftBuy = false;
     const stop = async (msg) => { mktNote(msg); await closeMktDialogs(); return 0; };
@@ -3397,7 +3558,7 @@
       const seq = S.mktSeq || 0;
       await pause(600, 1300);
       await hpress(byText(cb, 'button', /^Buy$/), () => cb.isConnected && !agreeGate());
-      const answered = await waitFor(() => (S.mktSeq || 0) > seq, 20e3);
+      const answered = await waitFor(() => (S.mktSeq || 0) > seq && !!S.lastMkt && mktReqMatches(S.lastMkt.req, 'item'), 20e3);
       const r = S.lastMkt;
       if (answered && r && r.ok) {
         const dd = mktDay(); dd.orbs += total; dd.n++; mktDaySave();
@@ -3420,7 +3581,7 @@
     finally {
       if (failed) { const dd = mktDay(); dd.fails = (dd.fails || 0) + 1; mktDaySave(); mktNote('visit failed: ' + failed + (dd.fails >= 3 ? ' — Exchange buys off for today' : '')); }
       if (tgtBuy && !bought && S.tgt) { if (S.tgtSoftBuy) tgtSoftMiss('the price moved while buying'); else tgtDisarm('the buy did not go through'); }   // v10.5: never keep saving after a refused/odd buy
-      if (bought && marketCandidates().length) S.mktNextAt = Date.now() + rnd(15, 40) * 60e3;
+      if (bought && marketCandidates().length) S.mktNextAt = Date.now() + rnd(4, 9) * 60e3;
       try { await closeMktDialogs(); } catch (_) {}
       await sleep(rnd(800, 2000));
       await goHome();
@@ -3430,7 +3591,7 @@
   // The site lets anyone place a standing buy order for "any <rarity> <version> card" with "Skip levels I have" ticked.
   // With that box ticked every card the order receives is a level you do not own yet, so it adds its FULL score
   // (legendary 250, mythic 1,000, legendary icon ≈ 4,055 …) — no 1/√n discount. An order is placed only when
-  //   score / price ≥ max(0.6, 1.3 × best base pack pts/orb)   (same rule as Exchange buys; David, Dec 14)
+  //   score / price ≥ max(0.45, 1.15 × best base pack pts/orb)   (same rule as Exchange buys; David, Dec 14)
   // and all of these hold: fresh read of your open orders (Orders tab), no open order of ours for the same rarity+version,
   // orbs held in open buy orders + this order ≤ ORD_HOLD_MAX, reserve for the next pack kept, daily limits, Rules gate clear.
   // The form is re-read before the click (rarity/version/"Any set"/"Skip levels I have"/price/qty, and the site's own quote
@@ -3455,7 +3616,19 @@
   function ordDaySave() { try { localStorage.setItem(OD_LS, JSON.stringify(S.ordDayV)); } catch (_) {} }
   function ordNote(t) { S.ordLog = [fmtCheckTime(Date.now()) + ' ' + t, ...(S.ordLog || [])].slice(0, 4); log('buy orders:', t); }
   const ordScore = (sp) => copyScore({ rarity: sp.rarity, modifiers: sp.combo ? [sp.combo] : [] });
-  function ordPrice(sp) { const best = mktBestPts(); if (!(best > 0)) return null; const s = ordScore(sp); if (!(s > 0)) return null; return Math.min(sp.p0, Math.floor(s / mktNeedPpo(best))); }
+  // v11.5/11.6 (David: replace the fixed price caps with the Exchange's points gate): the highest price that still passes is floor(marginal / max(MKT_MIN_PPO, MKT_EDGE x best pack pts/orb)),
+  // at most MKT_PER_BUY_MAX (6,000) per card, so every fill - at the limit or cheaper - beats the best pack by at least 15%. sp.p0 is only the legacy figure the ledger uses to recognise old orders.
+  // No held-orb cap (v11.1 removed it on purpose): orders are limited only by this gate, the 150 + next-pack reserve and the 6,000 per-card limit.
+  function ordGatePrice(sp) { const best = mktBestPts(); if (!(best > 0)) return null; const s = ordScore(sp); if (!(s > 0)) return null; return Math.min(MKT_PER_BUY_MAX, Math.floor(s / mktNeedPpo(best))); }
+  const ordPrice = ordGatePrice;
+  // pure: {price, qty} for one spec, or null. g = gate price, qmax = most copies wanted, bal = wallet, keep = reserve.
+  // The price is the gate price; it only goes lower when the wallet minus the reserve cannot pay the gate price for one card.
+  function ordSizing(g, qmax, bal, keep) {
+    const budget = bal - keep;
+    if (!(g >= 1) || !(qmax >= 1) || !(budget >= 1)) return null;
+    const q = Math.min(Math.floor(qmax), Math.floor(budget / g));
+    return q >= 1 ? { price: g, qty: q } : { price: Math.min(g, Math.floor(budget)), qty: 1 };
+  }
   // GET /api/market/mine (the Orders tab) → {open:[…], closed:[…], balance}
   function onMine(j) {
     if (!j || !Array.isArray(j.open) || !Array.isArray(j.closed)) { S.mine = { at: Date.now(), bad: true }; return; }
@@ -3515,16 +3688,23 @@
   }
   function ordPlan() {
     const out = [];
-    for (const sp of ORD_SPECS) { const p = ordPrice(sp); if (p == null) continue; const q = ordQty(sp, p); const v = ordEval(sp, p, Math.max(1, q)); out.push({ sp, price: p, qty: q, v, ok: v.ok && q >= 1 }); }
+    const held = ordCommitted(), bal = balance();
+    for (const sp of ORD_SPECS) {
+      const g = ordPrice(sp); if (g == null) continue;
+      const sz = held == null || bal == null ? null : ordSizing(g, sp.qmax, bal, ordKeep());
+      const p = sz ? sz.price : g, q = sz ? sz.qty : 0;
+      const v = ordEval(sp, p, Math.max(1, q)); out.push({ sp, price: p, qty: q, v, ok: v.ok && q >= 1 });
+    }
     return out;
   }
   // humanised typing into a React-controlled input
   async function htype(inp, str) {
+    passGuard();
     if (!inp) return false;
     const set = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
     await hpress(inp, () => inp.isConnected); await sleep(rnd(150, 350));
     let cur = '';
-    set.call(inp, ''); inp.dispatchEvent(new Event('input', { bubbles: true }));
+    passGuard(); set.call(inp, ''); inp.dispatchEvent(new Event('input', { bubbles: true }));
     for (const ch of String(str)) { cur += ch; await sleep(rnd(60, 170)); set.call(inp, cur); inp.dispatchEvent(new Event('input', { bubbles: true })); }
     await sleep(rnd(200, 500));
     return inp.value === String(str);
@@ -3653,8 +3833,8 @@
     if (now < (S.ordNextAt ?? (S.ordNextAt = now + rnd(6, 20) * 60e3)) || S.breakUntil > now || agreeGate() || !S.colKnown || !(mktBestPts() > 0)) return 0;
     const d = ordDay();
     if (d.fails >= 3 || d.n >= ORD_DAY_N) { S.ordNextAt = now + 60 * 60e3; return 0; }
-    if ((balance() || 0) < ordKeep() + 300) { S.ordNextAt = now + rnd(20, 40) * 60e3; return 0; }
-    S.ordNextAt = now + rnd(45, 150) * 60e3;
+    if ((balance() || 0) < ordKeep() + 300) { S.ordNextAt = now + rnd(8, 15) * 60e3; return 0; }
+    S.ordNextAt = now + rnd(10, 20) * 60e3;   // v12: was 45-150 min
     let failed = '', placed = false;
     const stop = async (msg) => { ordNote(msg); await closeMktDialogs(); return 0; };
     try {
@@ -3719,7 +3899,7 @@
       try {
         await pause(600, 1300);
         await hpress($$('button', cb).find((b) => /^Place buy order$/.test(txt(b))), () => cb.isConnected && !agreeGate());
-        const answered = await waitFor(() => (S.mktSeq || 0) > seq, 20e3);
+        const answered = await waitFor(() => (S.mktSeq || 0) > seq && !!S.lastMkt && mktReqMatches(S.lastMkt.req, 'spec'), 20e3);
         const r = S.lastMkt;
         if (answered && r && r.ok) {
           const dd = ordDay(); dd.n++; dd.orbs += qty * price; ordDaySave(); placed = true;
@@ -3736,7 +3916,7 @@
     } catch (e) { failed = String(e && e.message || e); return 0; }
     finally {
       if (failed) { const dd = ordDay(); dd.fails = (dd.fails || 0) + 1; ordDaySave(); ordNote('visit failed: ' + failed + (dd.fails >= 3 ? ' — buy orders off for today' : '')); }
-      if (placed) S.ordNextAt = Date.now() + rnd(20, 50) * 60e3;
+      if (placed) S.ordNextAt = Date.now() + rnd(10, 20) * 60e3;
       try { await closeMktDialogs(); } catch (_) {}
       await sleep(rnd(800, 2000));
       await goHome();
@@ -3891,7 +4071,7 @@
     const need = S.colKnown ? now - (S.colAt || 0) > COLLECTION_RESYNC_MS : now - (S.bootAt || now) > 90e3;
     if (!need) return;
     S.colFetching = true;
-    try { const j = await apiGet('/api/collection?format=split'); onCollection(j); }
+    try { const t0 = Date.now(); const j = await apiGet('/api/collection?format=split'); onCollection(j, t0); }
     catch (e) { warn('collection read failed', e?.message || e); colFailed(e); }
     finally { S.colFetching = false; }
     if (!S.progress || Date.now() - S.progress.at > COLLECTION_RESYNC_MS) {
@@ -3905,7 +4085,7 @@
     if (!S.colKnown || now - (S.colAt || 0) > PAID_COL_MAX_AGE) {
       if (!S.colFetching && now >= (S.colRetryAt || 0)) {
         S.colFetching = true;
-        try { onCollection(await apiGet('/api/collection?format=split')); }
+        try { const t0 = Date.now(); onCollection(await apiGet('/api/collection?format=split'), t0); }
         catch (e) { warn('collection refresh before open', e && e.message || e); colFailed(e); }
         finally { S.colFetching = false; }
       }
@@ -3995,6 +4175,7 @@
     try { await maybeSyncCollection(); } catch (e) { warn('collection sync', e); }
     S.phase = { what: 'choosing a pack', at: Date.now() };
 
+    tgtInit(); tgtOnChange();   // v11.6: an armed save is re-checked first on any balance / collection change
     tgtCheck();
     if (S.tgt && S.tgt.wake && cfg.market) { S.phase = { what: 'the Exchange (after the rest)', at: Date.now() }; const r = S.tgt.src === 'auction' ? await maybeAuction() : await maybeMarket(); if (r) return r; }
     if (cfg.sell) { const r = await maybeSell(); if (r) return r; }
@@ -4005,7 +4186,7 @@
       setStatus('Auction bid live on ' + S.aucLive.name + ' (' + S.aucLive.amount.toLocaleString() + ') — paid opens paused', 'work');
       return rnd(8000, 15000);
     }
-    if (S.tgt && !tgtCheck()) {   // v10.5: saving for an Exchange listing — no paid opens until it is bought or the save is stopped
+    if (tgtBlocksOpen()) {   // v10.5: saving for an Exchange listing — no paid opens until it is bought or the save is stopped
       const t = S.tgt, b = balance(), need = tgtNeed(t), eta = b == null ? 0 : orbEta(need);
       S.nextAt = t.fundedAt ? (S.mktNextAt || 0) : (eta ? Date.now() + eta : 0);
       setStatus('Saving for ' + t.name + ' on the Exchange (' + t.price.toLocaleString() + ' orbs, ' + t.ppo.toFixed(2) + ' pts/orb) · ' + (b == null ? '–' : b.toLocaleString()) + '/' + need.toLocaleString() + (t.fundedAt ? ' · buying on the next Exchange visit' + (S.mktNextAt > Date.now() ? ' (in ~' + fmtDur(S.mktNextAt - Date.now()) + ')' : '') : ''), 'idle');
@@ -4082,11 +4263,71 @@
       }
     }
     if (!packBtn(pk.name)) return setStatus(`${pk.name} isn't in the pack carousel`, 'warn'), 5000;
+    batchEnd(bal, need);
+    if (bal >= need && !signedPick && (cfg.mode === 'points' || pick.pointsPick)) { const dh = dealHold(bal, need); if (dh) return dh; const bw = batchGate(dealExcess(bal), need); if (bw) return bw; }   // v12: deal buffer first   // v11.4: paid opens in sessions
     if (bal >= need) { logDecision(pk, pick, decision); const r = await open(pk); return r === 'ok' ? openPaceDelay(pk) : r === 'failed' ? 1000 : 3000; }
     const eta = orbEta(need);
     S.nextAt = eta ? Date.now() + eta : 0;
     setStatus(`Waiting for orbs · ${bal}/${need} for ${pk.name}`, 'idle');
     return eta ? Math.max(3000, Math.min(eta / 3, 60e3)) + rnd(0, 2000) : rnd(8000, 12000);
+  }
+  // v11.4: spend in sessions. The wallet refills 1,200 orbs/h and a pack costs 75, so opening the moment a pack is affordable meant one open every ~3.75 min, all day, on the dot.
+  // Now the wallet is allowed to fill to a random 3-8 packs but never more than about 30 min of income (so a 600-orb pack cannot create a 2 h wait), and not right after an away break (never more than 50% of the cap, never above the cap-guard line), then those packs are opened back to back at the normal
+  // 1.5-4 s pace until the wallet cannot pay the next one. No orbs are lost (the wallet stays far below the cap, and the cap guard / boosted odds / signed urgency skip this), and the
+  // pack choice is unchanged. A larger resting balance also lets cheap Exchange listings be bought without saving for them.
+  // pure: may the daily Claim be pressed? waited = ms since the button became usable, delay = its random wait
+  // v11.6: it fits (lands at or under cap - 150 = 4,850) -> claim now. It does not fit: never before 20 min; after that keep holding WHILE the wallet is being spent down (at most hardMs,
+  // so the day's claim is never lost); if nothing is being spent, claim anyway - the caller logs any claim that lands over 4,850.
+  function claimMayProceed(waited, delay, bal, amt, cap, spending, hardMs = 3 * 3600e3) {
+    if (waited < delay) return false;
+    if (bal == null || bal + amt <= cap - 150) return true;
+    if (waited < 20 * 60e3) return false;
+    return !(spending && waited < hardMs);
+  }
+  // v11.5 fix: the burst flag must end as soon as the wallet cannot pay the next pack (batchGate is only reached when it can), otherwise batching never re-arms
+  function batchEnd(bal, need) { if (S.burst && !(bal >= need)) { S.burst = false; S.batchTarget = 0; } }
+  function batchGate(bal, need) {
+    if (cfg.humanPace === false || cfg.batchOpens === false) return 0;
+    if (S.skipBatch) { S.skipBatch = false; S.burst = true; return 0; }   // v11.6: an away break just ended - open now, so break + batch wait never stack
+    if (S.burst) { if (bal >= need) return 0; S.burst = false; S.batchTarget = 0; }
+    if (nearCap() || oddsBoosted() || isSignedPickUrgent() || S.tgt || S.crawling) { S.burst = true; return 0; }
+    const rateH = refillPerHour() > 0 ? refillPerHour() : 1200;   // v11.6: the extra wait is capped by TIME - about 30 min of income at any pack price
+    if (!(S.batchTarget > 0)) S.batchTarget = Math.round(Math.max(need, Math.min(need * rnd(3, 8), rateH * 0.5)));
+    const lim = Math.floor(Math.min(capGuardLine(), orbCap() * 0.5));
+    const target = Math.max(need, Math.min(S.batchTarget, lim));
+    if (bal >= target) { S.burst = true; log('opening a batch (' + Math.floor(bal / need) + ' packs\' worth in the wallet)'); return 0; }
+    const rate = refillPerHour(), eta = rate > 0 ? ((target - bal) / rate) * 3600e3 : 0;
+    S.nextAt = eta ? Date.now() + eta : 0;
+    setStatus('Letting orbs build up for the next batch · ' + bal.toLocaleString() + '/' + target.toLocaleString() + (eta ? ' · about ' + fmtDur(eta) : ''), 'idle');
+    return eta ? Math.max(5000, Math.min(eta / 3, 60e3)) + rnd(0, 3000) : rnd(8000, 12000);
+  }
+  // v12: deal buffer. Packs spend only the orbs above a held buffer (random 1,500-2,500, re-drawn every 45-120 min), raised to fund the cheapest
+  // gate-passing buy order the wallet can't place yet (buy orders were 1.35 pts/orb vs 0.39 for packs). Never above the cap-guard line - 300 or 4,550,
+  // and skipped near the cap / boosted odds / signed urgency, so the cap guard, nightly rest and claim logic are unchanged (0 orbs lost in the 72 h sim).
+  function ordPendingNeed() {
+    let need = 0;
+    try { if (cfg.orders !== false) for (const row of ordPlan()) { const v = row.v; if (!row.ok && v && v.ppo >= v.need && /reserve|balance/i.test(v.why || '')) { const n = row.price + ordKeep(); if (!need || n < need) need = n; } } } catch (_) {}
+    return need;
+  }
+  function dealBuf(now = Date.now()) {
+    if (!S.dealBuf || now > S.dealBuf.until) S.dealBuf = { v: Math.round(rnd(1500, 2500)), until: now + rnd(45, 120) * 60e3 };
+    let v = S.dealBuf.v;
+    const on = ordPendingNeed(); if (on > v) v = on;
+    return Math.max(0, Math.min(v, capGuardLine(now) - 300, orbCap() * 0.97 - 300));
+  }
+  // v12: the daily Claim is usable but would land over 4,850 -> no buffer, no batch wait, no break: spend down so it fits
+  const claimPressure = (bal = balance()) => S.claimSeenAt > 0 && bal != null && bal + REST_DAILY_ORBS > orbCap() * 0.97;
+  const dealExcess = (bal) => (cfg.dealBuffer === false || bal == null || claimPressure(bal) || nearCap() ? bal : bal - dealBuf());
+  function dealHold(bal, need) {
+    if (cfg.dealBuffer === false || bal == null) return 0;
+    if (nearCap() || oddsBoosted() || isSignedPickUrgent()) return 0;
+    if (claimPressure(bal)) return 0;   // the daily Claim is waiting: spend the buffer down so the claim lands under 4,850
+    const buf = dealBuf();
+    if (bal - need >= buf) return 0;
+    const rate = refillPerHour(), eta = rate > 0 ? ((buf + need - bal) / rate) * 3600e3 : 0;
+    S.nextAt = eta ? Date.now() + eta : 0;
+    setStatus('Holding ' + Math.round(buf).toLocaleString() + ' orbs for Exchange / buy-order / auction deals · packs use only the orbs above it · ' + bal.toLocaleString() + '/' + Math.round(buf + need).toLocaleString(), 'idle');
+    return eta ? Math.max(5000, Math.min(eta / 3, 60e3)) + rnd(0, 3000) : rnd(8000, 12000);
   }
   // v9.5.1: Retry button — drops every wait/cooldown so the next check runs immediately (no clicks on the site, no extra requests beyond the normal checks)
   function retryNow() {
@@ -4096,14 +4337,86 @@
     S.downUntil = 0; S.slowUntil = 0; S.fails = 0; S.agreeHintAt = 0; S.crawlNote = '';
     setStatus('Retrying…', 'work'); wake?.();
   }
-  async function loop() {
+  // ───────────────────────── v11.5 watchdog ─────────────────────────
+  // The loop is one `for(;;){ await step(); sleep }`: a single await that never settles (a request that never answers, a dialog that never closes, a page the script
+  // cannot leave) froze it silently, and S.inFlight / S.claiming / the interlock arms stayed set. This checks every 15 s, logs WHY, and recovers without any extra request:
+  //   - a loop pass running > 12 min (45 min during an auction bid / Exchange visit) → reset the flags and start a fresh loop (the old pass exits when it returns)
+  //   - an open request unanswered for 3 min → clear S.inFlight
+  //   - a "stuck" status (Waiting for the site / a site window is open / not on Home / Reading … / error) for 10 min → close the stray dialog, go Home, or clear the waits;
+  //     after two recoveries and 30 min → one page reload (at most 2 per 6 h, never at the Rules gate / signed out / paused)
+  // It also logs when the browser throttles this tab's timers (a hidden tab's timers are slowed: Chrome runs them about once a minute after 5 min hidden, Firefox clamps them to >= 1 s and adds a CPU-budget throttle, so every short sleep stretches).
+  const WD_STUCK_RE = /^(Waiting for the site|Waiting — a site window|Go to the Home page|Going back to Home|Reading your collection|Reading wallet|Reading pack odds|Hit an error|Waiting for sign-in)/;
+  const WD_LONG_RE = /^(Bidding on|Outbid on|Auction bid live|Checking|Next duplicate)/;
+  S.wd = { stepAt: 0, inStep: false, tick: Date.now(), stuckSince: 0, stuckRecoveries: 0, inFlightSince: 0, recoveries: 0, lastRecoveryAt: 0, lateTicks: 0, lastLateLog: 0, lateWakes: 0 };
+  let loopGen = 0;
+  // pure decision: w = watchdog state, s = {running, agree, signedOut, maintenance, inFlight, status, longOp}
+  function wdDecide(w, now, s) {
+    const none = { act: 'none' };
+    if (!s.running || s.agree || s.signedOut || s.maintenance) { w.stuckSince = 0; w.stuckRecoveries = 0; w.inFlightSince = 0; return none; }
+    if (s.inFlight > 0) { if (!w.inFlightSince) w.inFlightSince = now; } else w.inFlightSince = 0;
+    const stepMin = (now - w.stepAt) / 60e3;
+    if (w.inStep && stepMin > (s.longOp ? 45 : 12)) return { act: 'restart-loop', why: 'one loop pass has been running for ' + Math.round(stepMin) + ' min' };
+    if (w.inFlightSince && now - w.inFlightSince > 3 * 60e3) return { act: 'clear-inflight', why: 'an open request has not answered for ' + Math.round((now - w.inFlightSince) / 60e3) + ' min' };
+    if (WD_STUCK_RE.test(s.status || '')) { if (!w.stuckSince) { w.stuckSince = now; w.stuckRecoveries = 0; } } else { w.stuckSince = 0; w.stuckRecoveries = 0; return none; }
+    const d = now - w.stuckSince;
+    if (d < 10 * 60e3 || now - (w.lastRecoveryAt || 0) < 5 * 60e3) return none;
+    const why = 'stuck on "' + String(s.status).slice(0, 60) + '" for ' + Math.round(d / 60e3) + ' min';
+    if (w.stuckRecoveries >= 2 && d > 30 * 60e3) return { act: 'reload', why };
+    if (/site window/.test(s.status)) return { act: 'close-dialog', why };
+    if (/Home/.test(s.status)) return { act: 'go-home', why };
+    return { act: 'retry', why };
+  }
+  function wdDiag() {
+    try {
+      return ['tab=' + (document.visibilityState || '?'), 'status="' + String(S.status).slice(0, 70) + '"', 'inFlight=' + S.inFlight, 'packDialog=' + !!packDialog(), 'otherDialog=' + !!otherDialog(), 'onHome=' + !!onHome(),
+        'colKnown=' + !!S.colKnown, 'mktAway=' + !!S.mktAway, 'aucBusy=' + !!S.aucBusy, 'phase=' + ((S.phase && S.phase.what) || '-'), 'lastOpen=' + (S.lastOpenAt ? Math.round((Date.now() - S.lastOpenAt) / 60e3) + ' min ago' : 'never')].join(' ');
+    } catch (e) { return 'diag failed'; }
+  }
+  function wdTick() {
+    const now = Date.now(), w = S.wd, gap = now - w.tick; w.tick = now;
+    if (gap > 75e3) { w.lateTicks++; if (now - w.lastLateLog > 10 * 60e3) { w.lastLateLog = now; warn('timers ran ' + Math.round(gap / 1000) + ' s late (tab ' + (document.visibilityState || '?') + '): the browser is throttling this tab, so opens slow down until it is visible again'); } }
+    const s = { running: !!cfg.running, agree: agreeGate(), signedOut: !!S.signedOut, maintenance: inMaintenance(), inFlight: S.inFlight, status: S.status, longOp: !!S.aucBusy || WD_LONG_RE.test(S.status || '') };
+    const d = wdDecide(w, now, s); if (d.act === 'none') return d;
+    w.recoveries++; w.stuckRecoveries = (w.stuckRecoveries || 0) + 1; w.lastRecoveryAt = now;
+    warn('watchdog: ' + d.why + ' → ' + d.act + ' · ' + wdDiag());
+    S.wd.tok = S.wd.gen;   // v11.6: the watchdog's own actions run as the current generation
+    if (d.act === 'clear-inflight') { S.inFlight = 0; w.inFlightSince = 0; retryNow(); }
+    else if (d.act === 'close-dialog') { closeMktDialogs().then(() => closeViewer()).catch(() => {}); retryNow(); }
+    else if (d.act === 'go-home') { goHome().catch(() => {}); retryNow(); }
+    else if (d.act === 'retry') { retryNow(); }
+    else if (d.act === 'restart-loop') {
+      S.inFlight = 0; S.claiming = false; S.selling = false; S.sellArm = null; S.ordArm = null; S.cancelArm = null; S.aucBidArm = null; S.aucBuyArm = null; S.aucListArm = null; S.aucBusy = false; S.colFetching = false;
+      w.inStep = false; loopGen++; S.wd.gen = loopGen; S.wd.tok = loopGen;   // v11.6: retire the stuck pass first (its next sleep / click / request aborts)
+      closeMktDialogs().catch(() => {}); retryNow(); const ng = loopGen; setTimeout(() => loop(ng), 500);
+    } else if (d.act === 'reload') {
+      const k = 'gdao:wdreload'; let a = [];
+      try { a = JSON.parse(sessionStorage.getItem(k) || '[]').filter((t) => now - t < 6 * 3600e3); } catch (_) {}
+      if (a.length >= 2) { warn('watchdog: reload limit reached (2 per 6 h) — not reloading'); return d; }
+      a.push(now); try { sessionStorage.setItem(k, JSON.stringify(a)); } catch (_) {}
+      location.reload();
+    }
+    return d;
+  }
+  async function loop(gen) {
+    if (gen === undefined) gen = ++loopGen;   // a newer loop() call retires the older one
+    if (gen !== loopGen) return;
+    S.wd.gen = gen;
     for (;;) {
+      if (gen !== loopGen) return;
+      S.wd.tok = gen;   // v11.6: this pass runs under the current generation token
       let ms = 2000;
       S.loopStarted = true;
-      try { ms = await step(); } catch (e) { warn('step error', e); ms = 5000; setStatus('Hit an error — retrying: ' + String(e && e.message || e).slice(0, 80), 'warn'); }
+      S.wd.inStep = true; S.wd.stepAt = Date.now();
+      try { ms = await step(); } catch (e) { if (e === PASS_ABORT) return; warn('step error', e); ms = 5000; setStatus('Hit an error — retrying: ' + String(e && e.message || e).slice(0, 80), 'warn'); }
+      S.wd.inStep = false;
+      if (gen !== loopGen) return;
       S.phase = null;
       paint();
+      const t1 = Date.now();
       await new Promise((r) => { wake = r; setTimeout(r, ms); });
+      if (gen === loopGen) S.wd.tok = gen;
+      const woke = Date.now() - t1;
+      if (woke > ms + 120e3) { S.wd.lateWakes++; warn('loop woke ' + Math.round((woke - ms) / 1000) + ' s later than asked (tab ' + (document.visibilityState || '?') + ') — timers are being throttled or the tab was asleep'); }
     }
   }
 
@@ -4260,7 +4573,7 @@
   <section><h4>This session</h4>
     <div class="grid">
       <div class="c"><small>Packs</small><b data-k="packs">0</b></div>
-      <div class="c"><small>Points</small><b data-k="pts">+0</b></div>
+      <div class="c" title="Session leaderboard points gained from pack opens: the real marginal change of your score (duplicates at their 1/√n weight), not the cards' face values. Sales and market buys are not included."><small>Points</small><b data-k="pts">+0</b></div>
       <div class="c"><small>New cards</small><b data-k="newc">0</b></div>
     </div>
     <div class="ses" data-ses title="Successful opens in this tab session, per pack (free and paid)"></div>
@@ -4304,8 +4617,8 @@
           <label title="Also sell duplicates still listed under Recent pulls from earlier sessions"><input type="checkbox" data-c="sellOlder"> Older recent pulls</label>
         </div>
         <div class="cnt" data-sellcnt></div><div class="note" data-sellnote></div>
-        <div class="sub"><label title="Buys one card on the Exchange only when the exact print (its real version) adds marginal leaderboard points worth at least max(0.6, 1.3 × your best pack pts/orb) per orb, re-checked from a fresh collection read before each click and on the confirm box. ≤6,000 orbs each, ≤14,000 orbs/day, keeps a reserve for packs. ON by default."><input type="checkbox" data-c="market"> <b>Exchange buys</b></label></div>
-        <div class="sub"><label title="Places standing buy orders through the site's own Market → Exchange → Buy → By rarity form with &quot;Skip levels I have&quot; ticked, so every card it receives is a level you don't own (full score). Price ≤ score ÷ max(0.6, 1.3 × best pack pts/orb). One open order per rarity+version, ≤9,000 orbs held in orders, ≤6 orders / 16,000 orbs a day, keeps the pack reserve. Held orbs come back if you cancel the order on the Orders tab. ON by default."><input type="checkbox" data-c="orders"> <b>Rarity buy orders</b></label></div>
+        <div class="sub"><label title="Buys one card on the Exchange only when the exact print (its real version) adds marginal leaderboard points worth at least max(0.45, 1.15 × your best pack pts/orb) per orb, re-checked from a fresh collection read before each click and on the confirm box. ≤6,000 orbs each, ≤14,000 orbs/day, keeps a reserve for packs. ON by default."><input type="checkbox" data-c="market"> <b>Exchange buys</b></label></div>
+        <div class="sub"><label title="Places standing buy orders through the site's own Market → Exchange → Buy → By rarity form with &quot;Skip levels I have&quot; ticked, so every card it receives is a level you don't own (full score). Price ≤ score ÷ max(0.45, 1.15 × best pack pts/orb). One open order per rarity+version, ≤9,000 orbs held in orders, ≤6 orders / 16,000 orbs a day, keeps the pack reserve. Held orbs come back if you cancel the order on the Orders tab. ON by default."><input type="checkbox" data-c="orders"> <b>Rarity buy orders</b></label></div>
       </div>
     </details>
   </details>
@@ -4493,7 +4806,7 @@
           } else lines.push('<div>No spare duplicates to trade in.</div>');
           if (a.ceil) lines.push(`<div>Exchange: buy a card you don't own only below <b>C ${a.ceil.common.toFixed(1)} · U ${a.ceil.uncommon.toFixed(1)} · R ${a.ceil.rare.toFixed(0)} · E ${a.ceil.epic.toFixed(0)} · L ${Math.round(a.ceil.legendary).toLocaleString()} · M ${Math.round(a.ceil.mythic).toLocaleString()}</b> orbs (standard; foil ×3.5, full-art ×4.1). A 2nd copy is worth 71% of that.</div>`);
           { const dd = mktDay(); const best = mktBestPts(); const need = best ? mktNeedPpo(best) : null;
-            lines.push(cfg.market ? `<div>Exchange buys ON: one card per visit, only if the exact print's marginal points ÷ price ≥ <b>${need ? need.toFixed(2) : '?'}</b> pts/orb (max(0.55, 1.15 × best pack ${best ? best.toFixed(2) : '?'})); saves up for a listing up to ${tgtMaxPrice().toLocaleString()} orbs. Today: ${dd.n} bought, <b>${dd.orbs.toLocaleString()}</b> orbs (no daily limit). Trade-ins stay advice only.</div>` : '<div>Exchange buys OFF — advice only. Trade-ins stay advice only.</div>');
+            lines.push(cfg.market ? `<div>Exchange buys ON: one card per visit, only if the exact print's marginal points ÷ price ≥ <b>${need ? need.toFixed(2) : '?'}</b> pts/orb (max(${MKT_MIN_PPO}, ${MKT_EDGE} × best pack ${best ? best.toFixed(2) : '?'})); saves up for a listing up to ${tgtMaxPrice().toLocaleString()} orbs. Today: ${dd.n} bought, <b>${dd.orbs.toLocaleString()}</b> orbs (no daily limit). Trade-ins stay advice only.</div>` : '<div>Exchange buys OFF — advice only. Trade-ins stay advice only.</div>');
             if (cfg.market && S.tgt) { const t = S.tgt, b = balance(), nd = tgtNeed(t);
               lines.push(`<div data-xtgt><b>Saving for:</b> ${esc(t.name)} [${esc(t.rarity)} ${mktVerLabel(t)}] · <b>${t.price.toLocaleString()}</b> orbs · ${t.ppo.toFixed(2)} pts/orb (${t.marg.toFixed(0)} pts) · saved <b>${b == null ? '–' : Math.max(0, b - (t.bal0 || 0)).toLocaleString()}</b> orbs so far (${b == null ? '–' : b.toLocaleString()}/${nd.toLocaleString()}) · paid opens paused · gives up by ${fmtLocalTime(Date.now() + Math.max(0, TGT_MAX_MS - tgtAwakeMs(t)))}${t.restFrom > 0 ? ' + rest hours (resting now, kept over the rest)' : ''}</div>`); }
             else if (cfg.market && S.tgtLast && Date.now() - S.tgtLast.at < 3 * 3600e3) lines.push(`<div>Last save: ${esc(S.tgtLast.name)} — ${S.tgtLast.why === 'bought' ? 'bought' : 'save dropped: ' + esc(S.tgtLast.why)} (${fmtCheckTime(S.tgtLast.at)})</div>`);
@@ -4558,6 +4871,7 @@
     try { buildHud(); } catch (e) { warn('hud build', e); }
     setStatus('Starting…', 'work');
     setInterval(() => { try { paint(); } catch (_) {} }, 1000);
+    S.wd.tick = Date.now(); setInterval(() => { try { wdTick(); } catch (e) { warn('watchdog error', e); } }, 15e3);   // v11.5
     log(`ready — daily orbs → Daily/free packs → ${cfg.mode} pack pick (one at a time)`);
     try { maybeRefreshMarket().catch((e) => warn('first market refresh', e)); } catch (e) { warn('first market refresh', e); }
     try { armSignedPoll(nextSignedDelay(), false); } catch (e) { warn('signed poll', e); }
@@ -4567,7 +4881,9 @@
   }
   if (typeof window !== 'undefined' && window.__GDAO_TEST__) {
     window.__gdao = { PT_FORMULA, ledForget, ledEvent, ledHold, ledFee, ledSale, ledSold, ledUnsold, ledDay, ledTick, ledBreakdown, ledHtml, ledHeld, ledOrdersSeen, ledResetPts, pointsToday, onLoaderUpdated, confirmUnknownUpdate, maybeClearUpdateGuard, applyRemoteVersion, onMine, signedRunFactor, soleOk, readViewer, aucCeil, aucCandidates, aucBnEntry, aucPending, aucListFee, aucNet, aucGainOk, aucMinStart, aucSellProtect, aucSellCands, aucDay, aucSellMem, aucLiveInit, aucLines, onAucList, onAucDetail, onAucMine, maybeAuction, aucNow, AUC_DAY_BIDS, AUC_DAY_WINS, AUC_DAY_ORBS, AUC_CEIL_MAX, tgtAwakeMs, tgtRestMark, step, tgtCheck, tgtArmEval, tgtArm, tgtDisarm, tgtLoad, tgtSave, tgtSane, tgtInit, tgtNeed, tgtLine, tgtFunded, tgtMaxPrice, restWithin, mktKeep, mktBigAt, mktBigSave, ordReleasePlan, maybeRelease, isTradeInControl, MKT_DAY_BUYS, MKT_DAY_ORBS, MKT_BIG, TGT_LS, ORD_DAY_N, ORD_DAY_ORBS, pointsToday, ptsNow, ptDayStart, ptNyToUtc, ptNyParts, PT_LS, restGate, restSizing, restPlanNext, restFinish, restLoad, restSave, restSane, restPct, restActive, restLine, restUrgentClaim, claimPhase, REST_LS, REST_CENTER_H, REST_JITTER_H, maybeOrders, ordEval, ordPlan, ordPrice, ordQty, ordScore, ordCommitted, ordDay, onMine, onSpecQuote, ordReadForm, ordFormOk, ordQuoteOk, ORD_SPECS, ORD_HOLD_MAX, maybeMarket, mktEval, mktParseItem, mktTopTargets, mktTileMods, mktBestPts, mktNeedPpo, marketCandidates, mktCeiling, mktValue, mktDay, onMarketList, apiGet, startAwayBreak, breakGate, breakHeadroomMs, nearCap, capGuardLine, oddsBoosted, hpress, hmove, MOUSE, sellDay, wantsToSell, retryNow, openPaceDelay, balance, SCRIPT_VERSION, VIA_LOADER, cfg, S, stats, verCmp, parseMetaVersion, checkForUpdate, tryReloadNow, isIdle, loadUpd, saveUpd, maybeClearUpdateGuard, updateNotice, UPDATE_URL, UPD_LS, RELOAD_MAX, RELOAD_RETRY_MS, UPDATE_EVERY_MS, SIGNED_POLL_MS, CHANCE_MAX_AGE, inDailyDropWindow, nextSignedDelay, signedPollMinGap, trackReleases, releaseRate, releaseActive, chanceMaxAge, rollChanceEvery, logNormalBetween, openPaceDelay, isSignedPickUrgent, upcomingFromPolls, scheduleFromPolls, maybeRefreshSigned, utcMidnight, nextUtcMidnight, fmtCheckTime, lastCheckTitle, applyRemoteVersion, saveForDecision, orphanReadyText, orphanReadyEntries, maxOrbsInWindow, readyCardOfPick, SAVE_DEFAULT_MS, parseChaseCards, normName, nameMatchesChase, findActiveChase, pickBestPackForTarget, CHASE_ODDS_BAND, pickPaidPackFrom, versionTable, packPointsEV, buildOwnership, ownAdd, marginalGain, printTotalSorted, pointsTable, choosePointsPack, chooseBestPointsPack, chooseAffordablePack, historyEV, fmtEvTable, blendWeights, completionStats, blendWhy, bonusOf, onProgress, pickWhyText, signedOwnedCount, signedPullCard, signedMarginalForEntry, unsignedMarginalForEntry, splitReadySigned, readySignedPerOrb, ownedSignedPerOrb, applyReadySignedValue, applyOwnedSignedValue, DUPE_WEIGHT, NEW_CARD_BONUS, currentPoints, onCollection, isFullCollectionUrl, onPulledForEV, encodeTabs, decodeTabs, contentsStale, crawlContents, maybeSyncCollection, ensureFreshForOpen, PAID_COL_MAX_AGE, PAID_SIGNED_MAX_AGE, SWITCH_MARGIN, EV_FLOOR, copyScore, printKey, reveal, closeDialog, packDialog, selectPack, openBtn, agreeGate, AGREE_ERR_RE, orbCap, capGuardLine, nearCap, ORB_CAP_DEFAULT, inMaintenance, isTradePack, rescaleTabs, tradeInPlan, newShareOf, exchangeCeilings, tradeAdvice, markCollectionStale, onTradeInRead, freePacks, paidPacks, lastPullRows, PACK_PTS, CT_LS };
+    Object.assign(window.__gdao, { claimPressure, dealHold, dealBuf, dealExcess, ordPendingNeed, sellDest, sellRate, mktReqMatches, onMarketOrder, tgtBlocksOpen, sleep, passGuard, passResume, PASS_ABORT, hpress, apiGet, tgtOnChange, tgtSaneWhy, tgtLoad, tgtSave, tgtArm, tgtDisarm, tgtCheck, tgtNeed, tgtFunded, tgtInit, markGone, goneFromRequest, batchEnd, sellGainOk, protectReason, batchGate, claimMayProceed, ordSizing, ordGatePrice, pullsMissingFrom, onOpenedCards, forgetCopy, wdDecide, wdTick, WD_STUCK_RE, MKT_MIN_PPO, MKT_EDGE, MKT_RESERVE, MKT_PER_BUY_MAX, versionKey, ordKeep, packInfo, dupMarginal, SELL_MIN_GAIN, SELL_MIN_EDGE, loop });
   }
   document.addEventListener('gd-loader-updated', (e) => { if (S.booted) onLoaderUpdated(e); else S.pendingLoaderUpdate = e; });
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', boot); else boot();
 })();
+
