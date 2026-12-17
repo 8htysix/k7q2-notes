@@ -1,7 +1,8 @@
 // ==UserScript==
 // @name         GD Gacha - Auto Opener (Points + Signed)
 // @namespace    http://tampermonkey.net/
-// @version      12.6.6
+// @version      12.6.7
+// v12.6.7: auction + Exchange buying wait for buy orders unless regen orbs are minutes from the 5,000 cap; auction/Exchange buys need >= 0.70 pts/orb even in the cap sweep / near the cap
 // v12.6.6: cap / dump-mode checks use regen orbs only; away breaks, sells and auction bids no longer treat sale/claim orbs as near the cap; panel shows regen vs sale/claim orbs
 // v12.6.5: GitHub update checks about every 5 min (was 20), reload retry after 5 min (was 30)
 // v12.6.4: idle Orders skip no longer treats an Orders read older than 10 min as 'cannot place' (placement staleness rules unchanged)
@@ -187,7 +188,7 @@
       if (typeof window !== 'undefined' && window.__gdOpenerVersion) return String(window.__gdOpenerVersion);
       if (typeof GM_info !== 'undefined' && GM_info.script && GM_info.script.version) return String(GM_info.script.version);
     } catch (e) {}
-    return '12.6.6';
+    return '12.6.7';
   })();
   function fmtCheckTime(ts) {
     try { return new Date(ts).toLocaleTimeString('en-US', { timeZone: 'America/New_York', hour: 'numeric', minute: '2-digit' }); } catch (e) { return ''; }
@@ -3071,6 +3072,7 @@
   // subtracted again (v12.3: the second subtraction starved bids whenever an order was open)
   function aucCeil(e, now = Date.now()) {
     const no = (why) => ({ ok: false, why, C: 0 });
+    if (buyWaitForCap(now)) return no(BUY_WAIT_WHY);   // v12.6.7
     const p = aucPlain(e); if (!p) return no('not a plain card');
     const best = mktBestPts(); if (!(best > 0)) return no('best pack rate unknown');
     if (!S.colKnown || !S.own || !(S.colAt > 0) || now - S.colAt > MKT_COL_MAX_AGE) return no('collection data stale');
@@ -3082,7 +3084,7 @@
     const mine = e.myBid && e.myBid.status === 'top' ? Number(e.myBid.held) || 0 : 0;
     const ppo = marg / Math.max(1, e.min || 1);
     const held = ordCommitted() || 0;   // v12.6: open buy orders are still in the wallet until they fill - a bid must not spend them (aucOrderKeep only keeps orders NOT open yet, so nothing is subtracted twice)
-    const C = Math.floor(Math.min(marg / aucNeedPpo(best), AUC_CEIL_MAX, b - held + mine - aucSnipeKeep() - aucOrderKeep(ppo)));
+    const C = Math.floor(Math.min(marg / Math.max(BUY_FLOOR_PPO, aucNeedPpo(best)), AUC_CEIL_MAX, b - held + mine - aucSnipeKeep() - aucOrderKeep(ppo)));   // v12.6.7 floor
     return { ok: C > 0, why: C > 0 ? 'ok' : 'no orbs free to bid', C, marg, best };
   }
   // v12.3 (David 12:30 AM): open auction pages to buy only with overflow orbs above the current buy order's needs.
@@ -3982,7 +3984,8 @@
     // David: overflow-only shopping was meant to stop pointless looping, not to lose good snipes. Browse auctions whenever the wallet can pay a small
     // snipe above the next pack (affordability) and the Orders list is read; otherwise skip the visit unless a listing is due (listing-only visit).
     // Buy orders stay first: each bid still keeps the orbs for a planned order whose pts/orb beats the snipe's (aucOrderKeep).
-    const abSkip = !live && !tgtA ? aucBuyLegIconSkip(now) : '';   // an armed auction Buy-now save is never paused   // v12.6.1
+    const abWait = !live && buyWaitForCap(now) ? BUY_WAIT_WHY : '';   // v12.6.7
+    const abSkip = abWait || (!live && !tgtA ? aucBuyLegIconSkip(now) : '');   // an armed auction Buy-now save is never paused   // v12.6.1
     if (abSkip && !aucListDue(now)) {   // nothing to list: no visit at all (no hourly visit budget spent), check again in 10-20 min
       S.aucNextAt = now + rnd(10, 20) * 60e3; if (cfg.sell && aucLadder().nextAt > now) S.aucNextAt = Math.max(now + 60e3, Math.min(S.aucNextAt, aucLadder().nextAt));   // never pushes a due listing later
       aucBuyWhy(abSkip + '; no listing due - not visiting auctions'); return 0;
@@ -4015,7 +4018,8 @@
         aucNote('watching the live bid on ' + live.name); await aucSession(); return 0;
       }
       if (!(await aucReadMine())) { failed = 'could not read Orders'; return 0; }
-      if (tgtA) { await aucTgtVisit(tgtA); return 0; }
+      if (tgtA && !abWait) { await aucTgtVisit(tgtA); return 0; }   // v12.6.7: an armed auction save waits too unless regen is near the cap
+      if (tgtA && abWait && !cfg.sell) return 0;
       if (cfg.sell && !capSweepMode()) { try { await aucSellOne(); } catch (e) { warn('auction listing', e); } await closeMktDialogs(); }   // v12.6: the cap sweep only buys
       if (cfg.market && !S.aucSellOnly) await aucScan();
     } catch (e) { failed = String(e && e.message || e); }
@@ -4343,9 +4347,15 @@
     mktNote('saving for ' + e.name + ' [' + e.rarity + ' ' + mktVerLabel(e) + '] at ' + e.from + ' orbs (' + v.marg.toFixed(0) + ' pts, ' + v.ppo.toFixed(2) + ' pts/orb vs best pack ' + v.best.toFixed(2) + ') — paid opens paused until ' + v.needBal + ' orbs (~' + fmtDur(v.fundMs) + ')' + (v.carries ? '; carries over the nightly rest, bought on waking if still listed' : ''));
   }
   // the single decision function: {ok, why, marg, ppo, need, best}
+  // v12.6.7 (David, Dec 17 6:13 PM): auction + Exchange buying wait for buy orders unless regen orbs are minutes from the 5,000 cap,
+  // and never buy below BUY_FLOOR_PPO pts/orb (the cap sweep used to take anything above the ~0.40 pack floor; near the cap the gate fell to ~0.45).
+  const BUY_FLOOR_PPO = 0.70;
+  function buyWaitForCap(now = Date.now()) { try { return !(mfCapImminent() || capSweepMode(now)); } catch (_) { return true; } }
+  const BUY_WAIT_WHY = 'waiting for buy orders: regen orbs are not near the 5,000 cap';
   function mktEval(e, price, now = Date.now(), opt = {}) {
     const no = (why) => ({ ok: false, why });
     if (!e) return no('no listing');
+    if (buyWaitForCap(now)) return no(BUY_WAIT_WHY);   // v12.6.7
     const best = mktBestPts(); if (!(best > 0)) return no('best pack rate unknown');
     if (!S.colKnown || !S.own) return no('collection unknown');
     if (!(S.colAt > 0) || now - S.colAt > MKT_COL_MAX_AGE) return no('collection data stale');
@@ -4354,7 +4364,7 @@
     const marg = mktValue(e); if (marg == null) return no('marginal points unknown');
     const holdT = !!S.tgt && S.tgt.item === e.item;   // v10.6.1: 8% hysteresis once a save is armed (still >= 1.05 x best pack)
     const sw = capSweepMode(now);   // v12.6: the cap sweep takes any instant deal beating the pack floor (regen at the cap is otherwise lost)
-    const ppo = marg / price, need = sw ? capSweepNeed(best) : mktNeedPpo(best) * (holdT ? 0.92 : 1);
+    const ppo = marg / price, need = Math.max(BUY_FLOOR_PPO, sw ? capSweepNeed(best) : mktNeedPpo(best) * (holdT ? 0.92 : 1));   // v12.6.7 floor
     const r = { marg, ppo, need, best };
     if (!(ppo >= need)) return { ...r, ok: false, why: ppo.toFixed(2) + ' pts/orb < ' + need.toFixed(2) + ' needed' };
     const pmax = mktPerBuyMax(); if (price > pmax) return { ...r, ok: false, why: 'price ' + price + ' > ' + pmax + ' per card' + (pmax > MKT_PER_BUY_MAX ? ' (6,000 + sale/claim orbs)' : '') };
@@ -4494,6 +4504,7 @@
   async function maybeMarket() {
     const now = Date.now();
     if (!cfg.market) return 0;
+    if (buyWaitForCap(now)) { if (!S.exWaitNoteAt || now - S.exWaitNoteAt > 10 * 60e3) { S.exWaitNoteAt = now; mktNote('Exchange paused: ' + BUY_WAIT_WHY); } S.mktNextAt = now + rnd(8, 16) * 60e3; return 0; }   // v12.6.7
     { const xs = exLegIconSkip(now); if (xs) { if (!S.exSkipNoteAt || now - S.exSkipNoteAt > 10 * 60e3) { S.exSkipNoteAt = now; mktNote(xs); } return 0; } }
     tgtCheck(now);
     if (restWithin(0, now)) return 0;   // v10.4/10.5: no visits during the nightly rest (an armed save just carries over)
@@ -6561,7 +6572,7 @@
     window.__gdao = { ordFreeBal, ordNearCapFallback, ordLegIconOpen, ordFallbackBlocked, ordFallbackStatus, ordPlan, ordMultiCap, ordOpenIn, ordOpenN, aucOrderRate, aucSafeRate, aucDemand, aucDemTier, aucRankDemand, aucDemNoteAuc, aucDemNoteSales, aucDem, aucMinStart, aucGainOk, aucPickTile, aucTileKind, exLegIconSkip, claimPhase, claimOrbs, aucKeyCanon, aucKeySame, aucEffKey, aucSiteItems, aucNoteSiteItems, aucSkipToday, vinKeepForQuote, aucSellOne, aucSellPool, aucSellCandsQ, ordOpenN, ordOpenFor, sellOrbValDry, capLeftMs, hDelay, humanSlack, visitOk, visitNote, ordLegIconLeft, maybeSell, ordFillsFast, sellLossOk, ordFillTimed, ordFillStats, ordSink, sellDest, aucSafeRate, ordWakeOnFunds, mfOrdersHold, ordBestSpec, aucOverflowNeed, aucCeil, aucMineRef, aucOrderKeep, ordFillPrice, ordGatePrice, ordLine, ordLineAdj, ordSeen, ORD_FILL_DEFAULT, ordNeedPpo, mktDay, mfHighBal, ordDayOff, sellNowPick, sellNowOne, onSellNowResponse, isVintageCopy, vinTradeIn, vinKeepPts, vinFlags, vinLines, vinMult, aucSellPool, protectReason, readViewer, mfOrdersUnread, mfCapImminent, mfPassNeeded, mfPassBeforePacks, mfShortenBackoff, maybeOrders, maybeMarket, maybeAuction, ledObserve, ledArmSnap, PT_FORMULA, ledForget, ledEvent, ledHold, ledFee, ledSale, ledSold, ledUnsold, ledDay, ledTick, ledBreakdown, ledHtml, ledHeld, ledOrdersSeen, ledResetPts, pointsToday, onLoaderUpdated, confirmUnknownUpdate, maybeClearUpdateGuard, applyRemoteVersion, onMine, signedRunFactor, soleOk, readViewer, aucCeil, aucCandidates, aucBnEntry, aucPending, aucListFee, aucNet, aucGainOk, aucMinStart, aucSellProtect, aucSellCands, aucDay, aucSellMem, aucLiveInit, aucLines, onAucList, onAucDetail, onAucMine, maybeAuction, aucNow, AUC_DAY_BIDS, AUC_DAY_WINS, AUC_DAY_ORBS, AUC_CEIL_MAX, tgtAwakeMs, tgtRestMark, step, tgtCheck, tgtArmEval, tgtArm, tgtDisarm, tgtLoad, tgtSave, tgtSane, tgtInit, tgtNeed, tgtLine, tgtFunded, tgtMaxPrice, restWithin, mktKeep, mktBigAt, mktBigSave, ordReleasePlan, maybeRelease, isTradeInControl, MKT_DAY_BUYS, MKT_DAY_ORBS, MKT_BIG, TGT_LS, ORD_DAY_N, ORD_DAY_ORBS, pointsToday, ptsNow, ptDayStart, ptNyToUtc, ptNyParts, PT_LS, restGate, restSizing, restPlanNext, restFinish, restLoad, restSave, restSane, restPct, restActive, restLine, restUrgentClaim, claimPhase, REST_LS, REST_CENTER_H, REST_JITTER_H, maybeOrders, ordEval, ordPlan, ordPrice, ordQty, ordScore, ordCommitted, ordDay, onMine, onSpecQuote, ordReadForm, ordFormOk, ordQuoteOk, ORD_SPECS, ORD_HOLD_MAX, maybeMarket, mktEval, mktParseItem, mktTopTargets, mktTileMods, mktBestPts, mktNeedPpo, marketCandidates, mktCeiling, mktValue, mktDay, onMarketList, apiGet, startAwayBreak, breakGate, breakHeadroomMs, nearCap, capGuardLine, oddsBoosted, hpress, hmove, MOUSE, sellDay, wantsToSell, retryNow, openPaceDelay, balance, SCRIPT_VERSION, VIA_LOADER, cfg, S, stats, verCmp, parseMetaVersion, checkForUpdate, tryReloadNow, isIdle, loadUpd, saveUpd, maybeClearUpdateGuard, updateNotice, UPDATE_URL, UPD_LS, RELOAD_MAX, RELOAD_RETRY_MS, UPDATE_EVERY_MS, SIGNED_POLL_MS, CHANCE_MAX_AGE, inDailyDropWindow, nextSignedDelay, signedPollMinGap, trackReleases, releaseRate, releaseActive, chanceMaxAge, rollChanceEvery, logNormalBetween, openPaceDelay, isSignedPickUrgent, upcomingFromPolls, scheduleFromPolls, maybeRefreshSigned, utcMidnight, nextUtcMidnight, fmtCheckTime, lastCheckTitle, applyRemoteVersion, saveForDecision, orphanReadyText, orphanReadyEntries, maxOrbsInWindow, readyCardOfPick, SAVE_DEFAULT_MS, parseChaseCards, normName, nameMatchesChase, findActiveChase, pickBestPackForTarget, CHASE_ODDS_BAND, pickPaidPackFrom, versionTable, packPointsEV, buildOwnership, ownAdd, marginalGain, printTotalSorted, pointsTable, choosePointsPack, chooseBestPointsPack, chooseAffordablePack, historyEV, fmtEvTable, blendWeights, completionStats, blendWhy, bonusOf, onProgress, pickWhyText, signedOwnedCount, signedPullCard, signedMarginalForEntry, unsignedMarginalForEntry, splitReadySigned, readySignedPerOrb, ownedSignedPerOrb, applyReadySignedValue, applyOwnedSignedValue, DUPE_WEIGHT, NEW_CARD_BONUS, currentPoints, onCollection, isFullCollectionUrl, onPulledForEV, encodeTabs, decodeTabs, contentsStale, crawlContents, maybeSyncCollection, ensureFreshForOpen, PAID_COL_MAX_AGE, PAID_SIGNED_MAX_AGE, SWITCH_MARGIN, EV_FLOOR, copyScore, printKey, reveal, closeDialog, packDialog, selectPack, openBtn, agreeGate, AGREE_ERR_RE, orbCap, capGuardLine, nearCap, ORB_CAP_DEFAULT, inMaintenance, isTradePack, rescaleTabs, tradeInPlan, newShareOf, exchangeCeilings, tradeAdvice, markCollectionStale, onTradeInRead, freePacks, paidPacks, lastPullRows, PACK_PTS, CT_LS };
     Object.assign(window.__gdao, { claimPressure, dealHold, dealBuf, dealExcess, ordPendingNeed, sellDest, sellRate, mktReqMatches, onMarketOrder, tgtBlocksOpen, sleep, passGuard, passResume, PASS_ABORT, hpress, apiGet, tgtOnChange, tgtSaneWhy, tgtLoad, tgtSave, tgtArm, tgtDisarm, tgtCheck, tgtNeed, tgtFunded, tgtInit, markGone, goneFromRequest, batchEnd, sellGainOk, protectReason, batchGate, claimMayProceed, ordSizing, ordGatePrice, pullsMissingFrom, onOpenedCards, forgetCopy, wdDecide, wdTick, WD_STUCK_RE, MKT_MIN_PPO, MKT_EDGE, MKT_RESERVE, MKT_PER_BUY_MAX, versionKey, ordKeep, packInfo, dupMarginal, SELL_MIN_GAIN, SELL_MIN_EDGE, loop });
   }
-  if (typeof window !== 'undefined' && window.__GDAO_TEST__) Object.assign(window.__gdao, { mfCapImminent, ordNearCapFallback, ordCommitted, ordEval, ORD_SPECS, ordIdleSkip, aucBuyLegIconSkip, aucListDue, ordFillsStalled, ordFillsFast, exLegIconSkip, isPaidPack, paidPacksOff, capSweep, capSweepMode, capSweepNeed, capSweepMissed, mktSpendBal, packBal, marketOnlyStep, windfallWake, ordBookAt, ordBookProbe, open, maybeSell, aucPending, ordBeatsTarget, dealHoldTarget, aucOverflowNeed, aucHasOverflow, aucOrderKeep, aucSnipeKeep, ledEscrowReconcile, aucSnipeWatch, aucBnScan, aucReleasePick, aucBuyBackoff, aucScan, aucExpNet, aucPSell, AUC_PEER_K, aucDay, aucDaySave, mktOrderReserve, ordLastFill, attMarginal, attOptions, attOrderRate, attSupply, attSupplyNote, aucPx, aucPxFill, aucSellCandsQ, aucSellOne, aucWindowNext, AUC_NEVER_KEY, itemKeyOf, aucDecide, aucSellPool, aucSellCands, aucLadder, aucLadderOutcome, aucHoursFor, aucEndOk, aucQuoteMem, aucQuoteFrom, realRate, ordFillPrice, ordQuickFloor, ordStalePick, ordTouch, ordSeen, ordBookMem, ordNeedPpo, ordGatePrice, ordPlan, ordEval, ordSizing, windfall, windfallHeld, mktPerBuyMax, packCal, packCalAdd, packCalMem, ledWallet, ledRefund, ledCredit, mktBestPts, mktEval, regenBal, mktNeedPpo, nearCap });   // v12.1 tests
+  if (typeof window !== 'undefined' && window.__GDAO_TEST__) Object.assign(window.__gdao, { BUY_FLOOR_PPO, buyWaitForCap, mktEval, aucCeil, mfCapImminent, ordNearCapFallback, ordCommitted, ordEval, ORD_SPECS, ordIdleSkip, aucBuyLegIconSkip, aucListDue, ordFillsStalled, ordFillsFast, exLegIconSkip, isPaidPack, paidPacksOff, capSweep, capSweepMode, capSweepNeed, capSweepMissed, mktSpendBal, packBal, marketOnlyStep, windfallWake, ordBookAt, ordBookProbe, open, maybeSell, aucPending, ordBeatsTarget, dealHoldTarget, aucOverflowNeed, aucHasOverflow, aucOrderKeep, aucSnipeKeep, ledEscrowReconcile, aucSnipeWatch, aucBnScan, aucReleasePick, aucBuyBackoff, aucScan, aucExpNet, aucPSell, AUC_PEER_K, aucDay, aucDaySave, mktOrderReserve, ordLastFill, attMarginal, attOptions, attOrderRate, attSupply, attSupplyNote, aucPx, aucPxFill, aucSellCandsQ, aucSellOne, aucWindowNext, AUC_NEVER_KEY, itemKeyOf, aucDecide, aucSellPool, aucSellCands, aucLadder, aucLadderOutcome, aucHoursFor, aucEndOk, aucQuoteMem, aucQuoteFrom, realRate, ordFillPrice, ordQuickFloor, ordStalePick, ordTouch, ordSeen, ordBookMem, ordNeedPpo, ordGatePrice, ordPlan, ordEval, ordSizing, windfall, windfallHeld, mktPerBuyMax, packCal, packCalAdd, packCalMem, ledWallet, ledRefund, ledCredit, mktBestPts, mktEval, regenBal, mktNeedPpo, nearCap });   // v12.1 tests
   document.addEventListener('gd-loader-updated', (e) => { if (S.booted) onLoaderUpdated(e); else S.pendingLoaderUpdate = e; });
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', boot); else boot();
 })();
