@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         GD Gacha - Auto Opener (Points + Signed)
 // @namespace    http://tampermonkey.net/
-// @version      12.1
+// @version      12.1.1
 // @description  v11.2 (David Dec 16 2026: the nightly rest never wastes orbs - it ends at a jittered 90-95% of the cap (plus a small random delay, never past ~97%), the cap guard resumes as normal; skipped when the wallet is already near the cap). v11.1 (David Dec 15 2026: no daily limits on Exchange buys, buy orders or auctions - it buys whenever a market buy is worth more points per orb than packs; per-purchase safety lines, reserve, cap guard and rest unchanged; ledger: an unexplained orb drop that matches a buy-order price and a new matching card counts as "buy orders filled"). v11.0 (David Dec 15 2026: stuck "Update available" fixed (an unreadable Firefox update event no longer sets a .9999 guard; a reload happens only after a follow-up check finds a newer version); "Points today" rebases when the scoring formula changes (never shows a formula change as a gain or loss); panel section "Today: where points & orbs come from" = points / orbs / pts-per-orb per source (pack types, free packs, Exchange, auction wins, Buy-now, buy orders, sales, other/manual) + an orb ledger (spent, held in orders/bids, received, income, unexplained drops) with one "orbs: -N for <reason>" console line per spend; no pack-pick log before the first full collection read). v10.6.1 (Exchange save fix, David Dec 15 2026: a save-for listing that is repriced is re-evaluated at the new price and kept when it still clears max(0.55, 1.15 x best pack) pts/orb (8% hysteresis once armed); a failed page read gets one retry before the save is dropped; every drop logs "save dropped: <reason>" and shows on the panel; no paid open before the first full collection read). v10.6 (auctions + gain-only selling, David Dec 15 2026: max leaderboard points. Auction ceiling bidder: plain cards only (no signed/special/vintage/golden), auctions ending within 12 min, bids exactly the site's minimum next bid when it is ≤ ceiling = marginal pts ÷ max(0.75, 1.7 × best pack pts/orb), capped at 4,850 and wallet − pack reserve − held buy orders; re-bids 15–70 s after being outbid while still ≤ ceiling, ≤6 bids per auction, one auction at a time with paid opens paused while the bid is live, ≤4 wins / 25 bids / 18,000 orbs a day, late-bid +2 min extensions followed; whichever of a bid and an Exchange save is better pts/orb wins. Auction 'Buy now' prices are an extra source for the Exchange buyer and the save-for-target buyer (same rule). Gain-only seller: 1000-run signed copies and spare plain mythic copies auctioned through 'List a card' (6 h, minimum = the smallest start whose net after the 1% listing fee and 5% sale fee × best pack pts/orb beats the board loss by max(15%, 150 pts), never lowered, ≤3 open / 4 new a day, relisted once), quick-sell of sole Hard/Insane/Extreme holo/full-art rares and epics through the duplicate seller when the orbs buy ≥ max(15%, 15 pts) more than the card is worth; never cards over 2,000 pts, favourites, Not-for-trade, on-hold or fresh copies; the site's fee quote must match within 2%; open listings' proceeds lower the cap-guard line. Fixes: duplicate seller works with the site's new card window (Quick sell button, 'N left' confirm note); signed copies in runs over 25 count less (no 1× floor: of 50 ×0.71, of 100 ×0.5, of 1000 ×0.16); a full collection read that shrinks the model by more than half with no sale/trade/buy in the last 10 min is ignored (accepted after 3 matching reads)) · v10.5.1 (fix: only the site's full collection read — GET /api/collection?format=split — replaces your owned cards; the site's partial reads of the same endpoint (?recent=1 for Recent pulls, ?keys= / ?key= / ?player= for a few cards) used to be taken for your whole collection, which made "New cards" count owned cards as new and fed the points EV, pack pick, Points today and Exchange values a collection of ~40 cards until the next full read) · v10.5 (Exchange save-for-target: when a listing beats packs by the rule max(0.55, 1.15 × best pack pts/orb) but costs more than the wallet holds, paid opens pause and orbs are saved for it (price + keep ≤ 4,850), the listing is re-read through the Market UI and bought only if unchanged; aborts back to packs if the listing is gone/repriced, the balance would reach 4,900, saving runs over 5 h of awake time (rest hours not counted); a save carries over the nightly rest (no visits or buys during it, orbs build up to the cap) and on waking the listing is re-read first and bought if still there at ≤ the armed price, else the save is cleared; ≤30 buys / 30,000 orbs a day, one 3,000+ buy per 2 h; epic icon buy order ≤480 ×6, legendary icon order ≤3,000 ×2, orders cancelled through the UI only when needed to fund a save; panel warns what the site's 'Trade in duplicates' would lose, never pressed) · v10.4 (nightly rest: one long quiet block at night, start jittered 23:00–03:00 local, about 8 h, sized so refill sits unused at the 5,000 cap for ~4 h and cuts about 10% of a day's orbs, about 10.2% fewer in the 120-day simulation (Advanced: Off / 10 / 15 / 20%, default 10%); daily orbs and free packs still claimed before or after it; the orb-cap guard is paused only inside the window; survives reloads; ends by the clock and always resumes) · v10.3 (rarity buy orders through the site's own Market → Exchange → Buy → By rarity form with "Skip levels I have" ticked, so every fill is a level you don't own and adds its full score: legendary icon ≤2,350, legendary ≤320, mythic ≤1,365, legendary holo ≤1,300 orbs each, each capped at score ÷ max(0.6, 1.3 × best pack pts/orb); one open order per spec, ≤9,000 orbs held in orders, ≤6 orders/16,000 orbs a day, pack reserve kept, form + site quote + confirm box re-checked and a request interlock that only lets the exact armed order through). v10.2 (Exchange buys valued by the listing's actual version and your owned copies of that exact print; buys only when marginal pts/orb ≥ max(0.6, 1.3 × best base pack pts/orb), re-checked from a fresh collection read before each click and on the confirm box, which must show the evaluated price; per-card cap 6,000 and daily cap 14,000 orbs; looks through the site's Icon/Legendary filters; panel lists top Exchange targets and today's spend vs cap; selling always uses the +EV check, even with the 'all' policy, and never sells when the collection or best rate is unknown) · v10.1 (fix: ready signed cards no longer inflate the pack pick. In points mode the pick is pure marginal pts/orb for every pack (Easy & Medium … Extreme, List, Challenge), recomputed from your owned copies after every open, so it moves up to pricier packs on its own as duplicates drag cheap packs down. Ready signed cards are display-only (premium 0) because whether a pull of a ready card comes out signed is decided on the server and is unverified; Advanced option 'Signed value' = Off (default) / Cautious (5% × availability of the extra signed points) / Full (old best case). Selling, trade-in and Exchange thresholds always use the base pts/orb. Saving for a pricier pack gives up after 6 h and never delays a cap-guard spend) · v10.0 (fixes the stuck 'Starting…', away breaks that always resume and never waste orbs, pointer-movement clicks, duplicate selling ON by default, EV-checked Exchange buys ON by default with an orb reserve and daily caps) · v9.5.1 (fix: stuck on 'Starting…' — pack-odds reading now runs in the background with timeouts, live 'waiting on' status + Retry) · v9.5 (Dec 11 2026 market/trade-in update: Rules/TOS gate pause, live pack-odds rescale for lucky hour / Extreme mythic change, read-only trade-in + Exchange price check, orb-cap guard at 70–80% of the 5,000 cap): opens the pack with the highest real leaderboard points per orb for YOUR collection (score.ts 1/√n per copy group, including ready signed cards at their marginal value). No signed-card or i n j u r y priority unless you turn it on under Advanced. New/rare-card mix is also an advanced override, off by default. New panel. Duplicate selling and Exchange buys can each be switched off in the panel.
 // @match        https://gachagd.com/*
 // @grant        none
@@ -183,7 +183,7 @@
       if (typeof window !== 'undefined' && window.__gdOpenerVersion) return String(window.__gdOpenerVersion);
       if (typeof GM_info !== 'undefined' && GM_info.script && GM_info.script.version) return String(GM_info.script.version);
     } catch (e) {}
-    return '12.1';
+    return '12.1.1';
   })();
   function fmtCheckTime(ts) {
     try { return new Date(ts).toLocaleTimeString('en-US', { timeZone: 'America/New_York', hour: 'numeric', minute: '2-digit' }); } catch (e) { return ''; }
@@ -2724,6 +2724,7 @@
   // foil+full-art+icon|1" (est 405,000, quick 67,500) — the plain key of the same print reads est 18,000. Anything that cannot be decided exactly is refused.
   const IK_ORDER = ['foil', 'full-art', 'icon', 'golden'], IK_DE = ['name', 'song', 'description', 'difficulty', 'rarity', 'misprint'];
   const AUC_LADDER = [[1500, 3000], [3000, 5000], [5000, 8000], [8000, 12000]], AUC_LADDER_CEIL = 12000, AUC_LADDER_LS = 'gdao:aucladder:v1', AUC_QUOTE_LS = 'gdao:aucquote:v1';
+  const AUC_PX_TTL = 12 * 3600e3, AUC_PX_BATCH = 30, AUC_PX_CALLS = 6;   // v12.1.1: bulk est reads (GET /api/market/prices?items=…, the site's own call)
   const AUC_EST_START = 0.8, AUC_QUOTE_TTL = 6 * 3600e3, AUC_QUOTES_PER_PASS = 4, AUC_LONG_FROM = 5000, AUC_GAP_MIN_H = 4, AUC_GAP_MAX_H = 10;
   function ikLevel(c) {
     const b = S.levelBases && S.levelBases[c.key];
@@ -2824,16 +2825,40 @@
     return out;
   }
   // candidates with fresh exact quotes, best guaranteed gain first; fetches at most AUC_QUOTES_PER_PASS quotes per pass (spaced like a person browsing)
+  // v12.1.1: bulk estimates (in memory; one entry per exact item key) - the pool is ~15k copies, so single item reads (4 per pass) never reached the
+  // candidates (the 10 that pass were ranked 18-617 by score). One bulk read covers 30 keys; vintage and signed keys go first (every candidate was vintage).
+  function aucPx() { return S.aucPx || (S.aucPx = new Map()); }
+  async function aucPxFill(pool, now = Date.now()) {
+    const px = aucPx(), pri = (x) => (x.item.startsWith('vintage|') ? 0 : x.item.startsWith('signed|') ? 1 : 2);
+    const need = pool.filter((x) => { const p = px.get(x.item); return !(p && now - p.at < AUC_PX_TTL); }).sort((a, b) => pri(a) - pri(b) || b.score - a.score);
+    let calls = 0;
+    for (let i = 0; i < need.length && calls < AUC_PX_CALLS; i += AUC_PX_BATCH) {
+      const keys = need.slice(i, i + AUC_PX_BATCH).map((x) => x.item);
+      await sleep(rnd(900, 2800)); calls++;
+      let j = null; try { j = await apiGet('/api/market/prices?items=' + keys.map(encodeURIComponent).join(',')); } catch (_) { break; }
+      if (!j || typeof j !== 'object') break;
+      const t = Date.now();
+      for (const k of keys) { const v = j[k], n = (y) => (typeof y === 'number' && isFinite(y) ? y : null); px.set(k, v && typeof v === 'object' ? { est: n(v.est), sold: n(v.sold), sales: n(v.sales) || 0, at: t } : { est: null, sold: null, sales: 0, at: t }); }
+    }
+    const done = calls * AUC_PX_BATCH;
+    return { left: Math.max(0, need.length - done), leftPri: need.slice(done).filter((x) => pri(x) < 2).length };   // keys still without an estimate (vintage/signed ones)
+  }
   async function aucSellCandsQ(now = Date.now()) {
     const pool = aucSellPool(now);
+    S.aucScan = { pool: pool.length, left: 0, short: 0, at: now };
     if (!pool.length) { const miss = [...(S.ikMissing || [])]; S.ikMissing = new Set(); if (miss.length) { try { await ikLevelFetch(miss); } catch (_) {} } return []; }
     const r = aucSafeRate(), L = aucLadder(), rung = AUC_LADDER[Math.max(0, Math.min(AUC_LADDER.length - 1, L.rung))], m = aucQuoteMem();
-    const miss = pool.filter((x) => !(m[x.item] && now - m[x.item].at < AUC_QUOTE_TTL)).sort((a, b) => b.score - a.score || a.loss - b.loss);
+    { const f = await aucPxFill(pool, now); S.aucScan.left = f.left; S.aucScan.leftPri = f.leftPri; }
+    // shortlist from the bulk estimate (quick unknown: 0); only these get the exact single-item read, which the listing then re-checks on the sheet
+    const px = aucPx();
+    const short = pool.filter((x) => { const p = px.get(x.item); if (!p || !((p.sold || p.est) > 0)) return false; const d = aucDecide(x.loss, { est: p.est, sold: p.sold, sales: p.sales, quick: 0 }, r, rung[1]); return d.mode === 'auction'; });
+    S.aucScan.short = short.length;
+    const miss = short.filter((x) => !(m[x.item] && now - m[x.item].at < AUC_QUOTE_TTL)).sort((a, b) => a.loss - b.loss || b.score - a.score);
     const lvNeed = [...(S.ikMissing || [])]; S.ikMissing = new Set();   // copies whose level the collection read did not carry
     if (lvNeed.length) { try { await ikLevelFetch(lvNeed); } catch (_) {} }
     for (const x of miss.slice(0, AUC_QUOTES_PER_PASS)) { try { await sleep(rnd(800, 2600)); await aucQuote(x.item); } catch (_) { break; } }
     const out = [];
-    for (const x of pool) {
+    for (const x of short) {
       const q = m[x.item]; if (!q || now - q.at > AUC_QUOTE_TTL) continue;
       const d = aucDecide(x.loss, q, r, rung[1]); x.q = q; x.d = d;
       if (d.mode !== 'auction') continue;
@@ -3032,14 +3057,25 @@
   // ── seller: list one copy through "List a card" ──
   async function aucSellOne() {
     const now = Date.now();
-    const LD = aucLadder(); if (now < (LD.nextAt || 0)) return 0;   // v12.1: irregular spacing between listings (4–10 h)
-    const m = S.aucMine; if (!m || m.bad || now - m.at > 5 * 60e3) return 0;
+    const why = (t) => { S.aucSellWhy = { t, at: Date.now() }; return 0; };
+    const LD = aucLadder(); if (now < (LD.nextAt || 0)) return why('next listing check after ' + fmtLocalTime(LD.nextAt));   // v12.1: irregular spacing between listings (4–10 h)
+    const m = S.aucMine; if (!m || m.bad || now - m.at > 5 * 60e3) return why('waiting for a fresh read of your listings');
     const open = m.selling.filter((a) => a && (!a.status || a.status === 'open')).length;
-    if (open >= AUC_SELL_OPEN_MAX || aucDay().lists >= AUC_SELL_DAY_MAX) return 0;
-    if (!(await mktFreshCollection())) { aucNote('no listing: could not re-read your collection'); return 0; }
-    const cands = await aucSellCandsQ(); if (!cands.length) { LD.nextAt = now + rnd(45, 120) * 60e3; aucLadderSave(); return 0; }
-    const x = cands[0], c = x.c, b = balance(), HRS = aucHoursFor(x.S);
-    if (!aucEndOk(HRS, now) || (HRS < 24 && restWithin(HRS * 3600e3 + 30 * 60e3, now))) return 0;   // ends 13:00–23:59 ET, a 6 h one before the rest
+    if (open >= AUC_SELL_OPEN_MAX) return why(open + ' listing open (max ' + AUC_SELL_OPEN_MAX + ')');
+    if (aucDay().lists >= AUC_SELL_DAY_MAX) return why('daily limit reached (' + AUC_SELL_DAY_MAX + ' listings today)');
+    if (!(await mktFreshCollection())) { aucNote('no listing: could not re-read your collection'); return why('could not re-read your collection'); }
+    const cands = await aucSellCandsQ();
+    if (!cands.length) {
+      const sc = S.aucScan || {};
+      const more = sc.leftPri > 0 || sc.short > 0;   // vintage/signed estimates or shortlisted exact quotes still to read: come back soon (one visit = up to 6 bulk + 4 item reads); plain keys go at the normal pace
+      LD.nextAt = now + (more ? rnd(8, 20) : rnd(45, 120)) * 60e3; aucLadderSave();
+      return why(!sc.pool ? 'no candidate: no tradeable copy inside the ladder step (or the collection is not read yet)' : more ? 'pricing candidates: ' + (sc.pool - (sc.left || 0)) + '/' + sc.pool + ' copies estimated, ' + (sc.short || 0) + ' shortlisted; next check ' + fmtLocalTime(LD.nextAt) : 'no candidate: none of ' + sc.pool + ' copies clears break-even inside the ' + AUC_LADDER[Math.max(0, Math.min(AUC_LADDER.length - 1, LD.rung))][1].toLocaleString() + ' step; next check ' + fmtLocalTime(LD.nextAt));
+    }
+    const x = cands[0], c = x.c, b = balance();
+    let HRS = aucHoursFor(x.S);
+    if (!aucEndOk(HRS, now) && HRS < 24 && aucEndOk(24, now)) HRS = 24;   // v12.1.1: a 6 h listing that would end at night runs 24 h instead (ends 13:00–23:59 ET tomorrow)
+    if (!aucEndOk(HRS, now)) return why('ready to list ' + c.name + ' at ' + x.S.toLocaleString() + ': waiting so it ends 13:00–23:59 ET (6 h listings from 7 AM, 24 h ones from 1 PM)');
+    if (HRS < 24 && restWithin(HRS * 3600e3 + 30 * 60e3, now)) return why('ready to list ' + c.name + ': a 6 h listing would end inside the nightly rest');
     if (b == null) return 0;
     // v12.1: proceeds are sale orbs - the cap only limits regen, so they never wait for room under the cap
     const equiv = S.ownedCards.filter((y) => itemKeyOf(y) === x.item && versionKey(y) === x.g && !aucSellProtect(y) && Math.abs(copyScore(y) - x.score) < 0.01).map((y) => y.uid);
@@ -3254,6 +3290,7 @@
     }
     const d = aucDay();
     out.push('<div>Auctions today: ' + d.wins + ' won · ' + d.bids + ' bids · ' + d.orbs.toLocaleString() + ' orbs (no daily limit) · ' + d.lists + '/' + AUC_SELL_DAY_MAX + ' listed</div>');
+    if (cfg.sell) out.push('<div data-aucsell><b>Auction seller:</b> ' + esc(S.aucSellWhy ? S.aucSellWhy.t + ' (' + fmtCheckTime(S.aucSellWhy.at) + ')' : (restWithin(0) ? 'nightly rest - no visits' : 'not checked yet (runs on the next auction visit)')) + '</div>');
     out.push(...(S.aucLog || []).map((l) => '<div>' + esc(l) + '</div>'));
     return out;
   }
@@ -3303,6 +3340,7 @@
         from: Number(it.from), listed: Number(it.listed) || 0, sales: Number(it.sales) || 0, sold: it.sold == null ? null : Number(it.sold), at: Date.now() });
     }
     m.at = Date.now();
+    attSupplyNote(m.at);
   }
   function onMarketOrder(res, j, reqBody) { let req = null; try { req = reqBody ? JSON.parse(reqBody) : null; } catch (_) { req = null; } S.mktSeq = (S.mktSeq || 0) + 1; S.lastMkt = { ok: !!(res && res.ok) && !(j && j.error), status: res && res.status, j: j || null, req }; if (j && j.wallet) S.wallet = j.wallet; }
   const mktCard = (e) => ({ key: e.key, rarity: e.rarity, modifiers: e.mods || [] });
@@ -3334,7 +3372,67 @@
   // and with it the gate fall back by themselves (never under 0.45 / 1.15 x best pack). Simulated: k 0.9 beat 0 / 0.7 / 0.8 in all three market cases.
   const EXCH_K = 0.9;
   // ...except when the regen part is already at the cap-guard line: then the orbs' next use is packs (~0.28), so the plain gate applies.
-  const mktNeedPpo = (best) => Math.max(MKT_MIN_PPO, MKT_EDGE * best, nearCap() ? 0 : EXCH_K * (realRate() || 0));
+  // v12.1.1 (David, Dec 16 10 PM: "it visits the Exchange a lot and buys nothing - make sure the value it goes for is attainable"):
+  // v12.1 held out for 0.9 x the realised pts/orb, but the realised rate only counts deals that were good enough to buy (survivorship) and it
+  // summed every day on record, so the bar could sit above anything live supply offers. The bar is now the MARGINAL ATTAINABLE rate: rank the uses
+  // that really exist - each buy-order spec at its fill line (capacity = its fills per hour while an order was up, last 24 h, small prior) and the
+  // Exchange listings seen in the last 24 h (0.8 of their orbs, others buy too) - and fill this hour's orb income (regen + claim/24) from the top.
+  // The rate where the income runs out is the bar; when nothing is attainable it falls to the pack test (1.15 x calibrated best pack, >= 0.45).
+  // No fills / no supply for a day -> the bar decays to the pack test by itself (24 h windows).
+  const ATT_WIN_MS = 24 * 3600e3, ATT_COVER = 0.8, ATT_PRIOR_FILLS = 0.5, ATT_PRIOR_H = 4, ATT_SUPPLY_LS = 'gdao:supply:v1', ATT_SUPPLY_MAX = 400;
+  function attSupply() { if (!S.attSup) { let v = null; try { v = JSON.parse(localStorage.getItem(ATT_SUPPLY_LS) || 'null'); } catch (_) {} S.attSup = v && typeof v === 'object' ? v : {}; } return S.attSup; }
+  function attSupplyNote(now = Date.now()) {   // every listing a visit sees, once per item+price, with its pts/orb for you at that time
+    try {
+      const m = S.mkt; if (!m || !S.colKnown || !S.own) return;
+      const sup = attSupply(); let add = 0;
+      for (const e of m.list.values()) {
+        if (!(e.from > 0) || now - e.at > 5 * 60e3) continue;
+        const k = e.item + '@' + e.from; if (sup[k]) continue;
+        const marg = mktValue(e); if (marg == null || !(marg / e.from >= MKT_MIN_PPO)) continue;
+        sup[k] = [now, e.from, Math.round(marg / e.from * 1000) / 1000]; add++;
+      }
+      if (add) { const ks = Object.keys(sup).filter((k) => now - sup[k][0] < ATT_WIN_MS).sort((a, b) => sup[b][0] - sup[a][0]).slice(0, ATT_SUPPLY_MAX); const o = {}; for (const k of ks) o[k] = sup[k]; S.attSup = o; localStorage.setItem(ATT_SUPPLY_LS, JSON.stringify(o)); S.attAt = 0; }
+    } catch (_) {}
+  }
+  // fills per hour while an order of the spec was up (ordSeen: exposure intervals and fills of the last 24 h)
+  function attOrderRate(sp, now = Date.now()) {
+    const v = ordSeen(), ex = ((v.expo || {})[sp.id] || []).filter((x) => now - x[0] < ATT_WIN_MS), fl = (v.fills || []).filter((x) => now - x[0] < ATT_WIN_MS && x[1] === sp.id);
+    const h = ex.reduce((a, x) => a + x[1], 0) / 3600e3, n = fl.reduce((a, x) => a + x[2], 0);
+    return (n + ATT_PRIOR_FILLS) / (h + ATT_PRIOR_H);
+  }
+  function attOptions(now = Date.now()) {
+    const out = [];
+    if (cfg.orders !== false) for (const sp of ORD_SPECS) { const fp = ordFillPrice(sp, now), sc = ordScore(sp); if (fp > 0 && sc > 0) out.push({ src: sp.id, ppo: sc / fp, cap: attOrderRate(sp, now) * fp }); }
+    const sup = attSupply();
+    for (const k of Object.keys(sup)) { const x = sup[k]; if (now - x[0] < ATT_WIN_MS) out.push({ src: 'exchange', ppo: x[2], cap: (x[1] * ATT_COVER) / 24 }); }
+    return out.sort((a, b) => b.ppo - a.ppo);
+  }
+  function attMarginal(now = Date.now()) {
+    if (S.attAt && now - S.attAt < 10 * 60e3) return S.attM;
+    const inc = (refillPerHour() || 1200) + REST_DAILY_ORBS / 24;
+    let acc = 0, m = 0;
+    for (const o of attOptions(now)) { acc += o.cap; if (acc >= inc) { m = o.ppo; break; } }
+    S.attAt = now; S.attM = m; return m;
+  }
+  const mktNeedPpo = (best) => Math.max(MKT_MIN_PPO, MKT_EDGE * best, nearCap() ? 0 : attMarginal());
+  // orbs that keep the buy orders the bar says are worth it funded (specs at or above the bar, better than the listing, not fully up): {need, ppo, id}
+  function mktOrderReserve(now = Date.now(), ppo = 0) {
+    if (cfg.orders === false) return null;
+    const best = mktBestPts(), am = attMarginal(now);
+    if (!(best > 0) || !(am > Math.max(MKT_MIN_PPO, MKT_EDGE * best))) return null;   // the bar is not binding: orbs are plentiful, nothing to protect
+    const bar = am, m = S.mine, open = {}, v = ordSeen(), filled = new Set((v.fills || []).filter((x) => now - x[0] < ATT_WIN_MS).map((x) => x[1]));
+    if (m && !m.bad && Array.isArray(m.open)) for (const o of m.open) { const s2 = ordSpecOf(o); const sp = s2 && ORD_SPECS.find((y) => y.rarity === s2.rarity && y.combo === (s2.combo || '')); if (sp && o.side === 'buy') open[sp.id] = (open[sp.id] || 0) + Math.max(0, (Number(o.qty) || 0) - (Number(o.filled) || 0)); }
+    let need = 0, lo = Infinity, id = '';
+    for (const sp of ORD_SPECS) {
+      const fp = ordFillPrice(sp, now), sc = ordScore(sp); if (!(fp > 0 && sc > 0)) continue;
+      const q = sc / fp; if (q < bar || q <= ppo || !filled.has(sp.id)) continue;   // only specs that really filled in the last 24 h
+      const miss = Math.max(0, sp.qmax - (open[sp.id] || 0)); if (!miss) continue;
+      need += fp * miss; if (q < lo) { lo = q; id = sp.id; }
+    }
+    return need > 0 ? { need: need + ordKeep(), ppo: lo, id } : null;
+  }
+  const ORD_FILL_EVIDENCE_MS = 6 * 3600e3;
+  function ordLastFill() { try { return Number(ordSeen().lastFill) || 0; } catch (_) { return 0; } }
   // ───── v10.5: save-for-target (David, Dec 15 2026: "I just want a point optimized script") ─────
   // A listing that passes the points rule but costs more than the wallet holds is "armed": paid opens pause and refill is saved
   // until balance ≥ price + keep. The cap-guard line is raised to price + keep (never above 4,850, so price + keep ≤ 4,850).
@@ -3518,6 +3616,7 @@
     if (bal == null) return { ...r, ok: false, why: 'balance unknown' };
     if (opt.arm) return { ...r, ok: true, why: 'ok' };
     if (bal - price < keep) return { ...r, ok: false, why: 'would leave less than the ' + keep + '-orb reserve' };
+    { const ro = opt.noOrderReserve ? null : mktOrderReserve(now, ppo); if (ro && bal - price < ro.need) return { ...r, ok: false, why: 'keeping ' + ro.need + ' orbs to fund ' + ro.id + ' buy orders (' + ro.ppo.toFixed(2) + '+ pts/orb, inside the attainable bar)' }; }
     const isTgt = !!S.tgt && S.tgt.item === e.item && (S.tgt.price === price || (!!S.tgt.wake && price > 0 && price <= S.tgt.price));
     // v12.1: near the cap is no longer a reason to skip a deal - a buy only lowers the balance, which is what the cap guard wants
     if (isTgt && !S.tgt.wake && bal + refillPerHour() * 2 / 60 >= TGT_ABORT_BAL) return { ...r, ok: false, why: 'balance too close to the cap' };
@@ -3534,7 +3633,7 @@
       out.push({ ...e, ceil: mktCeiling(e), edge: v.ppo / v.need, ppo: v.ppo, marg: v.marg });
     }
     // prefer cards with recent sales, then the best points per orb
-    return out.sort((a, b) => ((b.sales > 0) - (a.sales > 0)) || b.edge - a.edge);
+    return out.sort((a, b) => b.ppo - a.ppo || ((b.sales > 0) - (a.sales > 0)));   // v12.1.1: the best pts/orb first (was: cards with sales first)
   }
   // top listings by pts/orb for the panel (ignores caps/balance so you can see what is close)
   function mktTopTargets(n = 4) {
@@ -3832,8 +3931,16 @@
       if (!o || o.side !== 'buy' || o.id == null) continue;
       const id = String(o.id), f = Number(o.filled) || 0, t0 = Date.parse(o.createdAt || o.created || o.at || '') || 0, x = v.ids[id];
       if (!x) v.ids[id] = { t: t0 > 0 ? t0 : now, f, last: t0 > 0 ? t0 : now, stale: rnd(3, 5) * 3600e3 };
-      else if (f > x.f) { if (now - x.t < 90 * 60e3 && !x.adj) { x.adj = 1; const s2 = ordSpecOf(o), sp = s2 && ORD_SPECS.find((y) => y.rarity === s2.rarity && y.combo === (s2.combo || '')); if (sp) ordLineAdj(sp, 0.97); } x.f = f; x.last = now; }
+      else if (f > x.f) { v.lastFill = now; { const s3 = ordSpecOf(o), sp3 = s3 && ORD_SPECS.find((y) => y.rarity === s3.rarity && y.combo === (s3.combo || '')); if (sp3) (v.fills || (v.fills = [])).push([now, sp3.id, f - x.f]); } if (now - x.t < 90 * 60e3 && !x.adj) { x.adj = 1; const s2 = ordSpecOf(o), sp = s2 && ORD_SPECS.find((y) => y.rarity === s2.rarity && y.combo === (s2.combo || '')); if (sp) ordLineAdj(sp, 0.97); } x.f = f; x.last = now; }
     }
+    // v12.1.1 exposure: time each spec had an open order (between two reads <= 40 min apart), for the attainable fill rate
+    const up = new Set();
+    for (const o of (j && j.open) || []) { const s4 = o && o.side === 'buy' && ordSpecOf(o), sp4 = s4 && ORD_SPECS.find((y) => y.rarity === s4.rarity && y.combo === (s4.combo || '')); if (sp4 && (Number(o.qty) || 0) > (Number(o.filled) || 0)) up.add(sp4.id); }
+    const ex = v.expo || (v.expo = {}), prev = v.upAt || 0;
+    for (const id of up) { if (prev && now - prev <= 40 * 60e3 && (v.upIds || []).includes(id)) (ex[id] || (ex[id] = [])).push([now, now - prev]); }
+    for (const id of Object.keys(ex)) ex[id] = ex[id].filter((x) => now - x[0] < ATT_WIN_MS).slice(-200);
+    v.fills = (v.fills || []).filter((x) => now - x[0] < ATT_WIN_MS).slice(-200);
+    v.upAt = now; v.upIds = [...up];
     ordSeenSave();
   }
   // the one open order (if any) to cancel now: below the fill line, above the gate (overpaying), or no fill for 3–5 h while its orbs could buy Exchange deals
@@ -3888,7 +3995,7 @@
   }
   const ordCool = (sp, now = Date.now()) => { const c = ordSeen().cool; return !!c && now < (c[sp.id] || 0); };
   // dynamic gate for orders: max(Exchange gate, 0.8 × the realised Exchange/order rate) - David: 0.47 is not the best
-  const ordNeedPpo = (best) => Math.max(MKT_MIN_PPO, MKT_EDGE * best, ORD_REAL_K * (realRate() || 0));   // orders bid their fill line; the gate only caps it
+  const ordNeedPpo = (best) => Math.max(MKT_MIN_PPO, MKT_EDGE * best, attMarginal());   // v12.1.1: the attainable bar (was >= 0.8 x the survivorship-biased realised rate)   // orders bid their fill line; the gate only caps it
 
   const ordPrice = ordGatePrice;
   // pure: {price, qty} for one spec, or null. g = gate price, qmax = most copies wanted, bal = wallet, keep = reserve.
@@ -5185,7 +5292,7 @@
     window.__gdao = { PT_FORMULA, ledForget, ledEvent, ledHold, ledFee, ledSale, ledSold, ledUnsold, ledDay, ledTick, ledBreakdown, ledHtml, ledHeld, ledOrdersSeen, ledResetPts, pointsToday, onLoaderUpdated, confirmUnknownUpdate, maybeClearUpdateGuard, applyRemoteVersion, onMine, signedRunFactor, soleOk, readViewer, aucCeil, aucCandidates, aucBnEntry, aucPending, aucListFee, aucNet, aucGainOk, aucMinStart, aucSellProtect, aucSellCands, aucDay, aucSellMem, aucLiveInit, aucLines, onAucList, onAucDetail, onAucMine, maybeAuction, aucNow, AUC_DAY_BIDS, AUC_DAY_WINS, AUC_DAY_ORBS, AUC_CEIL_MAX, tgtAwakeMs, tgtRestMark, step, tgtCheck, tgtArmEval, tgtArm, tgtDisarm, tgtLoad, tgtSave, tgtSane, tgtInit, tgtNeed, tgtLine, tgtFunded, tgtMaxPrice, restWithin, mktKeep, mktBigAt, mktBigSave, ordReleasePlan, maybeRelease, isTradeInControl, MKT_DAY_BUYS, MKT_DAY_ORBS, MKT_BIG, TGT_LS, ORD_DAY_N, ORD_DAY_ORBS, pointsToday, ptsNow, ptDayStart, ptNyToUtc, ptNyParts, PT_LS, restGate, restSizing, restPlanNext, restFinish, restLoad, restSave, restSane, restPct, restActive, restLine, restUrgentClaim, claimPhase, REST_LS, REST_CENTER_H, REST_JITTER_H, maybeOrders, ordEval, ordPlan, ordPrice, ordQty, ordScore, ordCommitted, ordDay, onMine, onSpecQuote, ordReadForm, ordFormOk, ordQuoteOk, ORD_SPECS, ORD_HOLD_MAX, maybeMarket, mktEval, mktParseItem, mktTopTargets, mktTileMods, mktBestPts, mktNeedPpo, marketCandidates, mktCeiling, mktValue, mktDay, onMarketList, apiGet, startAwayBreak, breakGate, breakHeadroomMs, nearCap, capGuardLine, oddsBoosted, hpress, hmove, MOUSE, sellDay, wantsToSell, retryNow, openPaceDelay, balance, SCRIPT_VERSION, VIA_LOADER, cfg, S, stats, verCmp, parseMetaVersion, checkForUpdate, tryReloadNow, isIdle, loadUpd, saveUpd, maybeClearUpdateGuard, updateNotice, UPDATE_URL, UPD_LS, RELOAD_MAX, RELOAD_RETRY_MS, UPDATE_EVERY_MS, SIGNED_POLL_MS, CHANCE_MAX_AGE, inDailyDropWindow, nextSignedDelay, signedPollMinGap, trackReleases, releaseRate, releaseActive, chanceMaxAge, rollChanceEvery, logNormalBetween, openPaceDelay, isSignedPickUrgent, upcomingFromPolls, scheduleFromPolls, maybeRefreshSigned, utcMidnight, nextUtcMidnight, fmtCheckTime, lastCheckTitle, applyRemoteVersion, saveForDecision, orphanReadyText, orphanReadyEntries, maxOrbsInWindow, readyCardOfPick, SAVE_DEFAULT_MS, parseChaseCards, normName, nameMatchesChase, findActiveChase, pickBestPackForTarget, CHASE_ODDS_BAND, pickPaidPackFrom, versionTable, packPointsEV, buildOwnership, ownAdd, marginalGain, printTotalSorted, pointsTable, choosePointsPack, chooseBestPointsPack, chooseAffordablePack, historyEV, fmtEvTable, blendWeights, completionStats, blendWhy, bonusOf, onProgress, pickWhyText, signedOwnedCount, signedPullCard, signedMarginalForEntry, unsignedMarginalForEntry, splitReadySigned, readySignedPerOrb, ownedSignedPerOrb, applyReadySignedValue, applyOwnedSignedValue, DUPE_WEIGHT, NEW_CARD_BONUS, currentPoints, onCollection, isFullCollectionUrl, onPulledForEV, encodeTabs, decodeTabs, contentsStale, crawlContents, maybeSyncCollection, ensureFreshForOpen, PAID_COL_MAX_AGE, PAID_SIGNED_MAX_AGE, SWITCH_MARGIN, EV_FLOOR, copyScore, printKey, reveal, closeDialog, packDialog, selectPack, openBtn, agreeGate, AGREE_ERR_RE, orbCap, capGuardLine, nearCap, ORB_CAP_DEFAULT, inMaintenance, isTradePack, rescaleTabs, tradeInPlan, newShareOf, exchangeCeilings, tradeAdvice, markCollectionStale, onTradeInRead, freePacks, paidPacks, lastPullRows, PACK_PTS, CT_LS };
     Object.assign(window.__gdao, { claimPressure, dealHold, dealBuf, dealExcess, ordPendingNeed, sellDest, sellRate, mktReqMatches, onMarketOrder, tgtBlocksOpen, sleep, passGuard, passResume, PASS_ABORT, hpress, apiGet, tgtOnChange, tgtSaneWhy, tgtLoad, tgtSave, tgtArm, tgtDisarm, tgtCheck, tgtNeed, tgtFunded, tgtInit, markGone, goneFromRequest, batchEnd, sellGainOk, protectReason, batchGate, claimMayProceed, ordSizing, ordGatePrice, pullsMissingFrom, onOpenedCards, forgetCopy, wdDecide, wdTick, WD_STUCK_RE, MKT_MIN_PPO, MKT_EDGE, MKT_RESERVE, MKT_PER_BUY_MAX, versionKey, ordKeep, packInfo, dupMarginal, SELL_MIN_GAIN, SELL_MIN_EDGE, loop });
   }
-  if (typeof window !== 'undefined' && window.__GDAO_TEST__) Object.assign(window.__gdao, { itemKeyOf, aucDecide, aucSellPool, aucSellCands, aucLadder, aucLadderOutcome, aucHoursFor, aucEndOk, aucQuoteMem, aucQuoteFrom, realRate, ordFillPrice, ordQuickFloor, ordStalePick, ordTouch, ordSeen, ordBookMem, ordNeedPpo, ordGatePrice, ordPlan, ordEval, ordSizing, windfall, windfallHeld, mktPerBuyMax, packCal, packCalAdd, packCalMem, ledWallet, ledRefund, ledCredit, mktBestPts, mktEval, regenBal, mktNeedPpo, nearCap });   // v12.1 tests
+  if (typeof window !== 'undefined' && window.__GDAO_TEST__) Object.assign(window.__gdao, { mktOrderReserve, ordLastFill, attMarginal, attOptions, attOrderRate, attSupply, attSupplyNote, aucPx, aucPxFill, aucSellCandsQ, aucSellOne, itemKeyOf, aucDecide, aucSellPool, aucSellCands, aucLadder, aucLadderOutcome, aucHoursFor, aucEndOk, aucQuoteMem, aucQuoteFrom, realRate, ordFillPrice, ordQuickFloor, ordStalePick, ordTouch, ordSeen, ordBookMem, ordNeedPpo, ordGatePrice, ordPlan, ordEval, ordSizing, windfall, windfallHeld, mktPerBuyMax, packCal, packCalAdd, packCalMem, ledWallet, ledRefund, ledCredit, mktBestPts, mktEval, regenBal, mktNeedPpo, nearCap });   // v12.1 tests
   document.addEventListener('gd-loader-updated', (e) => { if (S.booted) onLoaderUpdated(e); else S.pendingLoaderUpdate = e; });
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', boot); else boot();
 })();
