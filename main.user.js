@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         GD Gacha - Auto Opener (Points + Signed)
 // @namespace    http://tampermonkey.net/
-// @version      12.3
+// @version      12.3.1
 // @description  v11.2 (David Dec 16 2026: the nightly rest never wastes orbs - it ends at a jittered 90-95% of the cap (plus a small random delay, never past ~97%), the cap guard resumes as normal; skipped when the wallet is already near the cap). v11.1 (David Dec 15 2026: no daily limits on Exchange buys, buy orders or auctions - it buys whenever a market buy is worth more points per orb than packs; per-purchase safety lines, reserve, cap guard and rest unchanged; ledger: an unexplained orb drop that matches a buy-order price and a new matching card counts as "buy orders filled"). v11.0 (David Dec 15 2026: stuck "Update available" fixed (an unreadable Firefox update event no longer sets a .9999 guard; a reload happens only after a follow-up check finds a newer version); "Points today" rebases when the scoring formula changes (never shows a formula change as a gain or loss); panel section "Today: where points & orbs come from" = points / orbs / pts-per-orb per source (pack types, free packs, Exchange, auction wins, Buy-now, buy orders, sales, other/manual) + an orb ledger (spent, held in orders/bids, received, income, unexplained drops) with one "orbs: -N for <reason>" console line per spend; no pack-pick log before the first full collection read). v10.6.1 (Exchange save fix, David Dec 15 2026: a save-for listing that is repriced is re-evaluated at the new price and kept when it still clears max(0.55, 1.15 x best pack) pts/orb (8% hysteresis once armed); a failed page read gets one retry before the save is dropped; every drop logs "save dropped: <reason>" and shows on the panel; no paid open before the first full collection read). v10.6 (auctions + gain-only selling, David Dec 15 2026: max leaderboard points. Auction ceiling bidder: plain cards only (no signed/special/vintage/golden), auctions ending within 12 min, bids exactly the site's minimum next bid when it is ≤ ceiling = marginal pts ÷ max(0.75, 1.7 × best pack pts/orb), capped at 4,850 and wallet − pack reserve − held buy orders; re-bids 15–70 s after being outbid while still ≤ ceiling, ≤6 bids per auction, one auction at a time with paid opens paused while the bid is live, ≤4 wins / 25 bids / 18,000 orbs a day, late-bid +2 min extensions followed; whichever of a bid and an Exchange save is better pts/orb wins. Auction 'Buy now' prices are an extra source for the Exchange buyer and the save-for-target buyer (same rule). Gain-only seller: 1000-run signed copies and spare plain mythic copies auctioned through 'List a card' (6 h, minimum = the smallest start whose net after the 1% listing fee and 5% sale fee × best pack pts/orb beats the board loss by max(15%, 150 pts), never lowered, ≤3 open / 4 new a day, relisted once), quick-sell of sole Hard/Insane/Extreme holo/full-art rares and epics through the duplicate seller when the orbs buy ≥ max(15%, 15 pts) more than the card is worth; never cards over 2,000 pts, favourites, Not-for-trade, on-hold or fresh copies; the site's fee quote must match within 2%; open listings' proceeds lower the cap-guard line. Fixes: duplicate seller works with the site's new card window (Quick sell button, 'N left' confirm note); signed copies in runs over 25 count less (no 1× floor: of 50 ×0.71, of 100 ×0.5, of 1000 ×0.16); a full collection read that shrinks the model by more than half with no sale/trade/buy in the last 10 min is ignored (accepted after 3 matching reads)) · v10.5.1 (fix: only the site's full collection read — GET /api/collection?format=split — replaces your owned cards; the site's partial reads of the same endpoint (?recent=1 for Recent pulls, ?keys= / ?key= / ?player= for a few cards) used to be taken for your whole collection, which made "New cards" count owned cards as new and fed the points EV, pack pick, Points today and Exchange values a collection of ~40 cards until the next full read) · v10.5 (Exchange save-for-target: when a listing beats packs by the rule max(0.55, 1.15 × best pack pts/orb) but costs more than the wallet holds, paid opens pause and orbs are saved for it (price + keep ≤ 4,850), the listing is re-read through the Market UI and bought only if unchanged; aborts back to packs if the listing is gone/repriced, the balance would reach 4,900, saving runs over 5 h of awake time (rest hours not counted); a save carries over the nightly rest (no visits or buys during it, orbs build up to the cap) and on waking the listing is re-read first and bought if still there at ≤ the armed price, else the save is cleared; ≤30 buys / 30,000 orbs a day, one 3,000+ buy per 2 h; epic icon buy order ≤480 ×6, legendary icon order ≤3,000 ×2, orders cancelled through the UI only when needed to fund a save; panel warns what the site's 'Trade in duplicates' would lose, never pressed) · v10.4 (nightly rest: one long quiet block at night, start jittered 23:00–03:00 local, about 8 h, sized so refill sits unused at the 5,000 cap for ~4 h and cuts about 10% of a day's orbs, about 10.2% fewer in the 120-day simulation (Advanced: Off / 10 / 15 / 20%, default 10%); daily orbs and free packs still claimed before or after it; the orb-cap guard is paused only inside the window; survives reloads; ends by the clock and always resumes) · v10.3 (rarity buy orders through the site's own Market → Exchange → Buy → By rarity form with "Skip levels I have" ticked, so every fill is a level you don't own and adds its full score: legendary icon ≤2,350, legendary ≤320, mythic ≤1,365, legendary holo ≤1,300 orbs each, each capped at score ÷ max(0.6, 1.3 × best pack pts/orb); one open order per spec, ≤9,000 orbs held in orders, ≤6 orders/16,000 orbs a day, pack reserve kept, form + site quote + confirm box re-checked and a request interlock that only lets the exact armed order through). v10.2 (Exchange buys valued by the listing's actual version and your owned copies of that exact print; buys only when marginal pts/orb ≥ max(0.6, 1.3 × best base pack pts/orb), re-checked from a fresh collection read before each click and on the confirm box, which must show the evaluated price; per-card cap 6,000 and daily cap 14,000 orbs; looks through the site's Icon/Legendary filters; panel lists top Exchange targets and today's spend vs cap; selling always uses the +EV check, even with the 'all' policy, and never sells when the collection or best rate is unknown) · v10.1 (fix: ready signed cards no longer inflate the pack pick. In points mode the pick is pure marginal pts/orb for every pack (Easy & Medium … Extreme, List, Challenge), recomputed from your owned copies after every open, so it moves up to pricier packs on its own as duplicates drag cheap packs down. Ready signed cards are display-only (premium 0) because whether a pull of a ready card comes out signed is decided on the server and is unverified; Advanced option 'Signed value' = Off (default) / Cautious (5% × availability of the extra signed points) / Full (old best case). Selling, trade-in and Exchange thresholds always use the base pts/orb. Saving for a pricier pack gives up after 6 h and never delays a cap-guard spend) · v10.0 (fixes the stuck 'Starting…', away breaks that always resume and never waste orbs, pointer-movement clicks, duplicate selling ON by default, EV-checked Exchange buys ON by default with an orb reserve and daily caps) · v9.5.1 (fix: stuck on 'Starting…' — pack-odds reading now runs in the background with timeouts, live 'waiting on' status + Retry) · v9.5 (Dec 11 2026 market/trade-in update: Rules/TOS gate pause, live pack-odds rescale for lucky hour / Extreme mythic change, read-only trade-in + Exchange price check, orb-cap guard at 70–80% of the 5,000 cap): opens the pack with the highest real leaderboard points per orb for YOUR collection (score.ts 1/√n per copy group, including ready signed cards at their marginal value). No signed-card or i n j u r y priority unless you turn it on under Advanced. New/rare-card mix is also an advanced override, off by default. New panel. Duplicate selling and Exchange buys can each be switched off in the panel.
 // @match        https://gachagd.com/*
 // @grant        none
@@ -183,7 +183,7 @@
       if (typeof window !== 'undefined' && window.__gdOpenerVersion) return String(window.__gdOpenerVersion);
       if (typeof GM_info !== 'undefined' && GM_info.script && GM_info.script.version) return String(GM_info.script.version);
     } catch (e) {}
-    return '12.3';
+    return '12.3.1';
   })();
   function fmtCheckTime(ts) {
     try { return new Date(ts).toLocaleTimeString('en-US', { timeZone: 'America/New_York', hour: 'numeric', minute: '2-digit' }); } catch (e) { return ''; }
@@ -372,6 +372,7 @@
     return p;
   };
   function observe(path, method, isOpen, res, url, reqBody, t0) {
+    const ledArm0 = ledArmSnap();   // v12.3.1 ledger: was this request the script's own armed action?
     if (!path.startsWith('/api/')) return;
     if (isOpen && res.status === 401) S.signedOut = true; // other endpoints can 401 harmlessly
     if (isOpen && res.status === 429) slowDown();
@@ -379,6 +380,7 @@
     if (method === 'POST' && res.ok && /^\/api\/(cards\/sell|market|trade-in|trades?)(\/|$)/.test(path) && !/\/bid$/.test(path)) S.lastColChangeAt = Date.now();   // v10.6: cards may have changed hands
     const ct = res.headers.get('content-type') || '';
     (ct.includes('json') ? res.clone().json() : res.clone().text()).catch(() => null).then((j) => {
+      try { ledObserve(path, method, res, j, reqBody, t0, ledArm0); } catch (_) {}
       if (isOpen) {
         const cards = j && Array.isArray(j.cards) ? j.cards : null;
         S.lastOpen = { ok: res.ok && !!cards, status: res.status, error: j && typeof j === 'object' ? (j.error || j.message || null) : null };
@@ -972,7 +974,7 @@
     return d;
   }
   function ledForget() { ledMem = null; }   // tests
-  function ledCredit(n, why) { (S.ledCredits || (S.ledCredits = [])).push({ t: Date.now(), n }); try { ledNote('credit ' + Math.round(n) + (why ? ' ' + why : '')); } catch (_) {} }
+  function ledCredit(n, why) { (S.ledCredits || (S.ledCredits = [])).push({ t: Date.now(), n, why: why || '' }); try { ledNote('credit ' + Math.round(n) + (why ? ' ' + why : '')); } catch (_) {} }
   const ledN = (n) => Math.round(n).toLocaleString('en-US');
   // one scored event: kind = 'pack:<name>' | 'free' | 'exchange' | 'aucwin' | 'aucbuy' | 'orders'; cash = the orbs leave the wallet now (false when they were already held)
   function ledEvent(kind, o = {}) {
@@ -991,16 +993,18 @@
   function ledRefund(orbs, why) { try { if (!(orbs > 0)) return; const d = ledDay(); d.orbs.refunds = (d.orbs.refunds || 0) + orbs; ledSave(); log('orbs: +' + ledN(orbs) + ' back from ' + why + ' (held orbs released)'); } catch (_) {} }
   // v12.1: the wallet the SERVER last reported (poll / wallet / purchase replies). The header number is the page's own live estimate (it keeps ticking regen
   // between syncs and snaps back on the next sync, which showed up as "unexplained drops", most of all above the cap after a sale); drops are measured on this.
-  function ledWallet() { const w = S.wallet; return w && typeof w.balance === 'number' && isFinite(w.balance) ? Math.floor(w.balance) : balance(); }
+  // v12.1: the wallet the SERVER last reported (poll / wallet / purchase replies). The header number is the page's own live estimate (it keeps ticking regen
+  // between syncs and snaps back on the next sync, which showed up as "unexplained drops", most of all above the cap after a sale); drops are measured on this.
+  function ledWallet() { const W = S.ledW; if (W && W.bal != null) return W.bal; const w = S.wallet; return w && typeof w.balance === 'number' && isFinite(w.balance) ? Math.floor(w.balance) : balance(); }
   function ledNote(t) { const L = S.ledActs || (S.ledActs = []); L.push({ t: Date.now(), a: t }); while (L.length > 12) L.shift(); }
-  function ledHold(orbs, why) { try { if (!(orbs > 0)) return; ledCredit(orbs); log('orbs: −' + ledN(orbs) + ' held for ' + why + ' (comes back if it is cancelled / outbid)'); } catch (_) {} }
-  function ledFee(orbs, why) { try { if (!(orbs > 0)) return; const d = ledDay(); d.orbs.fees += orbs; ledCredit(orbs); ledSave(); log('orbs: −' + ledN(orbs) + ' for ' + why + ' (listing fee, kept)'); } catch (_) {} }
+  function ledHold(orbs, why) { try { if (!(orbs > 0)) return; ledCredit(orbs, why); log('orbs: −' + ledN(orbs) + ' held for ' + why + ' (comes back if it is cancelled / outbid)'); } catch (_) {} }
+  function ledFee(orbs, why) { try { if (!(orbs > 0)) return; const d = ledDay(); d.orbs.fees += orbs; ledCredit(orbs, why); ledSave(); log('orbs: −' + ledN(orbs) + ' for ' + why + ' (listing fee, kept)'); } catch (_) {} }
   // a card left the collection through the script's own sale / listing: points given up now, orbs received when they arrive
   function ledSale(received, loss, why) {
-    try { const d = ledDay(); const s = d.src.sales || (d.src.sales = { n: 0, pts: 0, orbs: 0 }); s.n++; s.pts -= Math.abs(loss) || 0; s.orbs += received || 0; d.orbs.received += received || 0; ledSave();
+    try { const d = ledDay(); const s = d.src.sales || (d.src.sales = { n: 0, pts: 0, orbs: 0 }); s.n++; if (received > 0) s.sold = (s.sold || 0) + 1; s.pts -= Math.abs(loss) || 0; s.orbs += received || 0; d.orbs.received += received || 0; ledSave();
       log((received > 0 ? 'orbs: +' + ledN(received) + ' from ' : 'points: −' + Math.round(Math.abs(loss) || 0) + ' for ') + why + (received > 0 ? ' · −' + (Math.abs(loss) || 0).toFixed(1) + ' pts' : '')); } catch (_) {}
   }
-  function ledSold(received, why) { try { if (!(received > 0)) return; const d = ledDay(); const s = d.src.sales || (d.src.sales = { n: 0, pts: 0, orbs: 0 }); s.orbs += received; d.orbs.received += received; ledSave(); log('orbs: +' + ledN(received) + ' from ' + why); } catch (_) {} }
+  function ledSold(received, why) { try { if (!(received > 0)) return; const d = ledDay(); const s = d.src.sales || (d.src.sales = { n: 0, pts: 0, orbs: 0 }); s.orbs += received; s.sold = (s.sold || 0) + 1; d.orbs.received += received; ledSave(); log('orbs: +' + ledN(received) + ' from ' + why); } catch (_) {} }
   function ledUnsold(loss) { try { const d = ledDay(); const s = d.src.sales; if (s) { s.n = Math.max(0, s.n - 1); s.pts += Math.abs(loss) || 0; ledSave(); log('points: +' + Math.round(Math.abs(loss) || 0) + ' back (the listing ended unsold)'); } } catch (_) {} }
   // orbs held right now, from what the script placed and tracks (null part = unknown)
   function ledHeld() { const o = ordCommitted(), b = S.aucLive && S.aucLive.amount > 0 ? S.aucLive.amount : 0; return { orders: o, bid: b, total: o == null ? null : o + b }; }
@@ -1072,37 +1076,164 @@
     }
     return false;
   }
-  // called from paint(): balance drops that nothing the script did explains are logged (after 45 s, so a slow wallet update can't cause a false alarm)
+
+  // ───── v12.3.1 ledger: every wallet change is attributed ─────
+  // Root causes of the "unexplained drops" that the earlier fixes left:
+  //  (1) replies were applied in ARRIVAL order. A poll / wallet read that left BEFORE a purchase but came back after the purchase reply put the
+  //      pre-purchase balance back; the next fresh read then showed the same spend again → a second, unexplained drop. Now every wallet-bearing
+  //      reply carries the time its request left, and a reply older than the newest one already applied is ignored by the ledger.
+  //  (2) a spend recorded by the script was only matched for 6 min. When the site was down (500s) or slow for longer, the drop showed up after the
+  //      record expired → unexplained. Records now live 45 min and are kept across a reload (sessionStorage).
+  //  (3) a drop was flagged after 90 s even when the script's own record of it had not been written yet (slow confirm / reply).
+  //  (4) one re-bid path (the wait-then-rebid branch of the auction session) never recorded the new bid.
+  //  (5) everything in memory was lost on a reload (auto-reload for an update, watchdog reload): a spend made just before it lost its record.
+  // Whatever is still unexplained is shown with a reason and a time, never as a bare total.
+  const LED_KEEP_MS = 45 * 60e3, LED_WAIT_MS = 10 * 60e3, LED_STALE_MS = 3 * 60e3, LED_SS = 'gdao:ledrt:v1231';
+  function ledArmSnap() { try { const now = Date.now(); return { ord: !!(S.ordArm && now < S.ordArm.until), cancel: !!(S.cancelArm && now < S.cancelArm.until), bid: !!(S.aucBidArm && now < S.aucBidArm.until), buy: !!(S.aucBuyArm && now < S.aucBuyArm.until), list: !!(S.aucListArm && now < S.aucListArm.until), sell: !!(S.sellArm && now < S.sellArm.until) }; } catch (_) { return null; } }
+  // called for every /api reply the page gets (read-only; no requests added)
+  function ledObserve(path, method, res, j, reqBody, t0, arm) {
+    const now = Date.now();
+    if (res && res.status >= 500) { const E = S.ledErr || (S.ledErr = []); E.push(now); while (E.length > 20) E.shift(); }
+    const o = j && typeof j === 'object' ? j : null;
+    if (method === 'POST' && res) {
+      const ok = !!res.ok && !(o && o.error);
+      let kind = null, man = false;
+      if (/^\/api\/packs\/[^/]+\/open$/.test(path)) kind = 'pack open';
+      else if (path === '/api/market/orders') { kind = 'Exchange buy / buy order'; man = !(arm && arm.ord); }
+      else if (/^\/api\/market\/orders\/[^/]+\/cancel$/.test(path)) { kind = 'buy-order cancel'; man = !(arm && arm.cancel); }
+      else if (/^\/api\/market\/auctions\/[^/]+\/bid$/.test(path)) { kind = 'auction bid'; man = !(arm && arm.bid); }
+      else if (/^\/api\/market\/auctions\/[^/]+\/buy$/.test(path)) { kind = 'auction Buy-now'; man = !(arm && arm.buy); }
+      else if (path === '/api/market/auctions') { kind = 'auction listing'; man = !(arm && arm.list); }
+      else if (path === '/api/cards/sell') { kind = 'quick-sell'; man = !(arm && arm.sell); }
+      else if (/^\/api\/trade/.test(path)) { kind = 'trade'; man = true; }
+      else if (path === '/api/daily-orbs') kind = 'daily claim';
+      if (kind) { const A = S.ledPost || (S.ledPost = []); A.push({ t: now, t0: t0 || now, kind, man, ok, st: res.status }); while (A.length > 40) A.shift(); }
+    }
+    if (!o) return;
+    let w = null;
+    if (o.wallet && typeof o.wallet === 'object' && typeof o.wallet.balance === 'number') w = o.wallet;
+    else if (method === 'GET' && path === '/api/wallet' && typeof o.balance === 'number') w = o;
+    else if (path === '/api/market/mine' && typeof o.balance === 'number') w = { balance: o.balance };
+    if (w) ledWalletObs(Math.floor(w.balance), t0 || now, now);
+  }
+  function ledWalletObs(bal, t0, now) {
+    if (!isFinite(bal)) return;
+    const W = S.ledW || (S.ledW = { bal: null, t0: 0, stale: [], back: null });
+    if (W.bal != null && t0 < W.t0) {   // an older request answered late: the page's S.wallet may now be behind; the ledger keeps the newer balance
+      W.stale.push({ t: now, b: bal }); W.stale = W.stale.filter((x) => now - x.t < LED_STALE_MS).slice(-10);
+      return;
+    }
+    W.t0 = Math.max(W.t0 || 0, t0); W.bal = bal; W.back = null;
+  }
+  function ledRtSave() {
+    try { sessionStorage.setItem(LED_SS, JSON.stringify({ v: 1, W: S.ledW || null, last: S.ledLastBal == null ? null : S.ledLastBal, cr: S.ledCredits || [], pend: S.ledPend || [], rises: S.ledRises || [], fl: S.ledFlagged || [], at: Date.now() })); } catch (_) {}
+  }
+  function ledRtLoad() {
+    if (S.ledRtLoaded) return; S.ledRtLoaded = true;
+    try {
+      const o = JSON.parse(sessionStorage.getItem(LED_SS) || 'null'); if (!o || o.v !== 1 || !(Date.now() - o.at < 2 * 3600e3)) return;
+      if (o.W && typeof o.W === 'object') S.ledW = { bal: o.W.bal == null ? null : o.W.bal, t0: 0, stale: [], back: o.W.bal == null ? null : o.W.bal };   // after a reload any reply still in flight is from before it
+      if (typeof o.last === 'number') S.ledLastBal = o.last;
+      S.ledCredits = Array.isArray(o.cr) ? o.cr : []; S.ledPend = Array.isArray(o.pend) ? o.pend : []; S.ledRises = Array.isArray(o.rises) ? o.rises : []; S.ledFlagged = Array.isArray(o.fl) ? o.fl : [];
+    } catch (_) {}
+  }
+  // a balance the page holds that the ledger skipped as stale is not a real change
+  function ledIsStaleEcho(b, now) { const W = S.ledW; return !!(W && W.stale && W.stale.some((x) => x.b === b && now - x.t < LED_STALE_MS)); }
+  function ledSyncWallet(now) {
+    // tests and any path that sets S.wallet directly: follow it unless it is a stale echo
+    const w = S.wallet; if (!w || typeof w.balance !== 'number' || !isFinite(w.balance)) return;
+    const b = Math.floor(w.balance), W = S.ledW;
+    if (!W || W.bal == null) { S.ledW = { bal: b, t0: (W && W.t0) || 0, stale: (W && W.stale) || [], back: null }; return; }
+    if (b === W.bal) return;
+    if (ledIsStaleEcho(b, now)) return;
+    W.bal = b;
+  }
+  function ledWhyUnknown(p, now) {
+    const posts = (S.ledPost || []).filter((x) => x.t >= p.t - 3 * 60e3 && x.t <= now);
+    const man = posts.filter((x) => x.man && x.ok && x.kind !== 'daily claim' && x.kind !== 'quick-sell');
+    if (man.length) return 'probable manual action on the site (' + man.map((x) => x.kind).slice(-2).join(', ') + ' not made by the script)';
+    const errs = (S.ledErr || []).filter((t) => t >= p.t - 15 * 60e3 && t <= now);
+    const retried = posts.some((x, i) => !x.ok && posts.slice(i + 1).some((y) => y.kind === x.kind && y.ok));
+    if (errs.length || posts.some((x) => !x.ok && x.st >= 500)) return 'unattributed; the site had server errors around then' + (retried ? ' and an action was retried' : '') + ' — possibly a charge the script did not see confirmed';
+    if (S.ledReloadNear) return 'unattributed; happened around a page reload';
+    return 'unattributed — probable manual action on the site (no script action recorded near it)';
+  }
+  function ledFlag(d, p, now, why) {
+    if (!(p.n > 8)) return;
+    d.unexpl += p.n; d.unexplN++;
+    const e = { t: p.t, n: p.n, why: why || ledWhyUnknown(p, now), acts: (S.ledActs || []).filter((x) => Math.abs(x.t - p.t) < 10 * 60e3).map((x) => x.a).slice(-6) };
+    (d.unexplLog || (d.unexplLog = [])).push(e); d.unexplLog = d.unexplLog.slice(-20);
+    (S.ledFlagged || (S.ledFlagged = [])).push({ t: p.t, n: p.n, left: p.n, day: d.key, e });
+    log('orbs: −' + ledN(p.n) + ' NOT explained by anything the script did — ' + e.why);
+  }
+  // a record of the script's own spend that arrives after the drop was flagged takes it back out of "unexplained"
+  function ledUnflag(d, amount, why) {
+    const F = S.ledFlagged || [];
+    for (let i = F.length - 1; i >= 0 && amount > 0; i--) {
+      const f = F[i]; if (!(f.left > 0)) continue;
+      const m = Math.min(f.left, amount); f.left -= m; amount -= m;
+      const dd = ledLoad().days[f.day] || d;
+      dd.unexpl = Math.max(0, (dd.unexpl || 0) - m); if (f.left <= 0) dd.unexplN = Math.max(0, (dd.unexplN || 0) - 1);
+      (dd.unexplLog || (dd.unexplLog = [])).push({ t: Date.now(), n: m, acts: ['later explained: ' + why] }); dd.unexplLog = dd.unexplLog.slice(-20);
+    }
+    S.ledFlagged = F.filter((f) => f.left > 0 && Date.now() - f.t < LED_KEEP_MS);
+    return amount;
+  }
+  function ledTick(now = Date.now()) {
+    try {
+      ledRtLoad();
+      ledSyncWallet(now);
+      const b = ledWallet(); if (b == null) return;
+      const d = ledDay(now);
+      let ch = false;
+      if (d.bal0 == null) { d.bal0 = b; ch = true; }
+      if (d.held0 == null) { const h = ledHeld(); if (h.total != null) { d.held0 = h.total; ch = true; } }
+      const cr = (S.ledCredits || []).filter((c) => now - c.t < LED_KEEP_MS && c.n > 0); S.ledCredits = cr;
+      const pend = S.ledPend || (S.ledPend = []);
+      const rises = S.ledRises || (S.ledRises = []);
+      if (S.ledLastBal != null && b !== S.ledLastBal) {
+        if (b < S.ledLastBal) pend.push({ t: now, n: S.ledLastBal - b, pre: S.ledLastBal });
+        else rises.push({ t: now, n: b - S.ledLastBal, from: S.ledLastBal, to: b });
+      }
+      S.ledLastBal = b;
+      // match recorded spends to drops (either order)
+      for (const p of pend) for (const c of cr) { if (p.n <= 0) break; if (!(c.n > 0)) continue; const m = Math.min(c.n, p.n); c.n -= m; p.n -= m; }
+      // a spend recorded after its drop was already flagged
+      for (const c of cr) { if (c.n > 0 && (S.ledFlagged || []).some((f) => f.left > 0 && f.t >= c.t - LED_KEEP_MS)) c.n = ledUnflag(d, c.n, c.why || 'a spend the script recorded late'); if (c.n < (c.n0 || 0)) ch = true; }
+      S.ledCredits = cr.filter((c) => c.n > 0);
+      // a drop that bounced straight back (same level ± small regen) was a stale / out-of-order balance, not a spend
+      for (let i = pend.length - 1; i >= 0; i--) {
+        const p = pend[i]; if (!(p.n > 0) || p.pre == null) continue;
+        const r = rises.find((x) => x.t >= p.t && x.from <= p.pre - p.n + 0.5 && Math.abs(x.to - p.pre) <= 2 + Math.max(0, (x.t - p.t) / 3600e3) * 1300);
+        if (r) { rises.splice(rises.indexOf(r), 1); pend.splice(i, 1); }
+      }
+      for (const f of (S.ledFlagged || []).slice()) {
+        if (!(f.left > 0)) continue;
+        const r = rises.find((x) => x.t >= f.t && x.t - f.t < LED_STALE_MS && Math.abs(x.n - f.left) <= 2 + Math.max(0, (x.t - f.t) / 3600e3) * 1300);
+        if (r) { rises.splice(rises.indexOf(r), 1); ledUnflag(d, f.left, 'the balance bounced straight back (a stale wallet reply, not a spend)'); ch = true; }
+      }
+      S.ledRises = rises.filter((x) => now - x.t < LED_KEEP_MS).slice(-30);
+      for (let i = pend.length - 1; i >= 0; i--) {
+        const p = pend[i];
+        if (p.n <= 0) { pend.splice(i, 1); continue; }
+        if (now - p.t >= LED_FLAG_MS && p.n > 8 && ledTryOrderFill(p, now)) { pend.splice(i, 1); ch = true; continue; }
+        // wait longer while the script has a recorded spend that has not shown in the wallet yet, or while the site is failing
+        const waiting = (S.ledCredits || []).some((c) => c.n > 0) || ((S.ledErr || []).length && now - S.ledErr[S.ledErr.length - 1] < 2 * 60e3);
+        if (now - p.t >= (waiting ? LED_WAIT_MS : LED_FLAG_MS)) { pend.splice(i, 1); if (p.n > 8) { ledFlag(d, p, now); ch = true; } }
+      }
+      ledMoveNote(b, now);
+      ledEscrowReconcile(d, now, () => { ch = true; });
+      ledEscrowFlagged(d, now, () => { ch = true; });
+      if (ch) ledSave();
+      ledRtSave();
+    } catch (e) { warn('ledger tick', e); }
+  }
   // recent wallet changes, recorded whether or not the Orders list has been read yet (escrow matching looks back 15 min)
   function ledMoveNote(b, now) {
     const E = S.ledEsc || (S.ledEsc = { held: null, at: 0, drops: [], rises: [] });
     if (S.ledLastBalSeen != null && b !== S.ledLastBalSeen) { if (b < S.ledLastBalSeen) E.drops.push({ t: now, n: S.ledLastBalSeen - b }); else E.rises.push({ t: now, n: b - S.ledLastBalSeen }); }
     S.ledLastBalSeen = b;
     E.drops = E.drops.filter((x) => now - x.t < LED_ESC_WIN_MS); E.rises = E.rises.filter((x) => now - x.t < LED_ESC_WIN_MS);
-  }
-  function ledTick(now = Date.now()) {
-    try {
-      const b = ledWallet(); if (b == null) return;
-      const d = ledDay(now);
-      let ch = false;
-      if (d.bal0 == null) { d.bal0 = b; ch = true; }
-      if (d.held0 == null) { const h = ledHeld(); if (h.total != null) { d.held0 = h.total; ch = true; } }
-      const cr = (S.ledCredits || []).filter((c) => now - c.t < LED_CREDIT_MS && c.n > 0); S.ledCredits = cr;
-      const pend = S.ledPend || (S.ledPend = []);
-      if (S.ledLastBal != null && b < S.ledLastBal) pend.push({ t: now, n: S.ledLastBal - b });
-      S.ledLastBal = b;
-      for (const p of pend) for (const c of cr) { if (p.n <= 0) break; const m = Math.min(c.n, p.n); c.n -= m; p.n -= m; }
-      S.ledCredits = cr.filter((c) => c.n > 0);
-      for (let i = pend.length - 1; i >= 0; i--) {
-        const p = pend[i];
-        if (p.n <= 0) { pend.splice(i, 1); continue; }
-        if (now - p.t >= LED_FLAG_MS && p.n > 8 && ledTryOrderFill(p, now)) { pend.splice(i, 1); ch = true; continue; }
-        if (now - p.t >= LED_FLAG_MS) { pend.splice(i, 1); if (p.n > 8) { d.unexpl += p.n; d.unexplN++; ch = true; (d.unexplLog || (d.unexplLog = [])).push({ t: p.t, n: p.n, acts: (S.ledActs || []).filter((x) => Math.abs(x.t - p.t) < 10 * 60e3).map((x) => x.a).slice(-6) }); d.unexplLog = d.unexplLog.slice(-20); log('orbs: −' + ledN(p.n) + ' NOT explained by anything the script did (a manual action on the site, a hold made by the site, or an old order/bid filling)'); } }
-      }
-      ledMoveNote(b, now);
-      ledEscrowReconcile(d, now, () => { ch = true; });
-      if (ch) ledSave();
-    } catch (e) { warn('ledger tick', e); }
   }
   // v12.3 ledger: a buy order's escrow leaves the wallet, and a cancel / fill returns the unused part. When the drop (or rise) shows up in the server
   // wallet later than the 6-min credit, it was counted as "unexplained" (panel 12:26 AM: unexplained 4,415 (3), up from 1,699 (2) - about one 2.7k order).
@@ -1119,8 +1250,6 @@
     for (const a of amts) {
       const p = pend.find((x) => Math.abs(x.n - a) <= 2);
       if (p) { p.n = 0; log.push({ t: Date.now(), n: a, acts: ['escrow of a buy order (matched to the open orders)'] }); mark(); return; }
-      const q = E.drops.find((x) => Math.abs(x.n - a) <= 2);
-      if (q) { d.unexpl = Math.max(0, d.unexpl - q.n); d.unexplN = Math.max(0, d.unexplN - 1); E.drops.splice(E.drops.indexOf(q), 1); log.push({ t: Date.now(), n: q.n, acts: ['was the escrow of a buy order (matched later to the open orders)'] }); mark(); return; }
     }
   }
   function ledEscrowReconcile(d, now, mark) {
@@ -1134,16 +1263,23 @@
     const dh = held - E.held; E.held = held; E.at = m.at;
     const log = d.unexplLog || [];
     if (dh > 8) {
-      // escrow grew: a drop of that size (pending or already flagged) is the escrow
       const pend = S.ledPend || [];
-      const p = pend.find((x) => Math.abs(x.n - dh) <= 2) || E.drops.find((x) => Math.abs(x.n - dh) <= 2);
-      if (p && pend.includes(p)) { p.n = 0; log.push({ t: now, n: dh, acts: ['escrow of a buy order (matched to the open orders)'] }); mark(); }
-      else if (p) { d.unexpl = Math.max(0, d.unexpl - p.n); d.unexplN = Math.max(0, d.unexplN - 1); E.drops.splice(E.drops.indexOf(p), 1); log.push({ t: now, n: p.n, acts: ['was the escrow of a buy order (matched later to the open orders)'] }); mark(); }
+      const p = pend.find((x) => Math.abs(x.n - dh) <= 2);
+      if (p) { p.n = 0; log.push({ t: now, n: dh, acts: ['escrow of a buy order (matched to the open orders)'] }); mark(); }
     } else if (dh < -8) {
       const r = E.rises.find((x) => Math.abs(x.n + dh) <= 2);
       if (r) { E.rises.splice(E.rises.indexOf(r), 1); d.orbs.refunds = (d.orbs.refunds || 0) + r.n; log.push({ t: now, n: r.n, acts: ['refund from a buy order (cancel or unused escrow)'] }); mark(); }
     }
     d.unexplLog = log.slice(-20);
+  }
+  // flagged drops that equal an open buy order's escrow (or a closed one's original escrow) are taken back out, with the reason kept
+  function ledEscrowFlagged(d, now, mark) {
+    const F = (S.ledFlagged || []).filter((f) => f.left > 0); if (!F.length) return;
+    const m = S.mine; if (!m || m.bad || !Array.isArray(m.open)) return;
+    const amts = [];
+    for (const o of [...m.open, ...(m.closed || [])]) { if (!o || o.side !== 'buy') continue; const q = Number(o.qty) || 0, p = Number(o.price) || 0; if (q * p > 8) amts.push(q * p); const h = Math.max(0, q - (Number(o.filled) || 0)) * p; if (h > 8) amts.push(h); }
+    if (amts.length > 1) amts.push(amts.reduce((a, c) => a + c, 0));
+    for (const f of F) for (const a of amts) if (Math.abs(f.left - a) <= 2) { ledUnflag(d, f.left, 'was the escrow of a buy order (matched later to the orders list)'); mark(); break; }
   }
   // rows for the panel and the tests: { rows:[{id,label,n,pts,orbs}], sum, gain, other }
   function ledBreakdown(now = Date.now()) {
@@ -1154,6 +1290,7 @@
     for (const [k, s] of Object.entries(d.src)) {
       sum += s.pts;
       const row = { id: k, label: k.startsWith('pack:') ? k.slice(5) + ' packs' : lab[k] || k, n: s.n, pts: s.pts, orbs: s.orbs };
+      if (k === 'sales') { row.sold = s.sold || 0; if (!s.n && row.sold) { row.n = row.sold; row.label = 'Sales (listed on an earlier day)'; } else if (!s.n && s.orbs > 0) row.label = 'Sales (listed on an earlier day)'; }
       (k.startsWith('pack:') ? packs : rest).push(row);
     }
     packs.sort((a, b) => b.pts - a.pts);
@@ -1168,14 +1305,15 @@
     const tr = (cells, st) => '<tr' + (st ? ' style="' + st + '"' : '') + '>' + cells.map((c, i) => '<td style="padding:1px 4px;' + (i ? 'text-align:right;' : '') + '">' + c + '</td>').join('') + '</tr>';
     let h = '<div style="font-size:11px;opacity:.8">Since ' + (pt.mid ? esc(ptNyClock(pt.at)) + ' ET' : '7:00 PM ET') + (d.rebased ? ' · restarted after a scoring-formula update' : '') + ' · built from this script\'s own records</div>';
     h += '<table style="width:100%;border-collapse:collapse;font-size:11px"><tr style="opacity:.7">' + ['Source', '#', 'Points', 'Orbs', 'pts/orb'].map((c, i) => '<td style="padding:1px 4px;' + (i ? 'text-align:right;' : '') + '">' + c + '</td>').join('') + '</tr>';
-    for (const r of B.rows) h += tr([esc(r.label), r.n, sg(r.pts), r.orbs > 0 ? ledN(r.orbs) : '—', r.id === 'sales' ? '—' : ppo(r)]);
+    for (const r of B.rows) h += tr([esc(r.label), r.id === 'sales' && !r.n && r.orbs > 0 ? '—' : r.n, sg(r.pts), r.orbs > 0 ? ledN(r.orbs) + (r.id === 'sales' ? ' received' : '') : '—', r.id === 'sales' ? '—' : ppo(r)]);
     h += tr(['Other / manual', '', B.other == null ? '—' : sg(B.other), '—', '—']);
     h += tr(['<b>Net today</b>', '', '<b>' + (B.gain == null ? '—' : sg(B.gain)) + '</b>', '', ''], 'border-top:1px solid #444');
     h += '</table>';
     const o = d.orbs, spent = o.packs + o.exchange + o.buynow + o.aucwin + o.orders + o.fees, held = ledHeld(), b = balance();
     h += '<div style="margin-top:4px;font-size:11px"><b>Orbs today</b> · spent <b>' + ledN(spent) + '</b>: packs ' + ledN(o.packs) + ' · Exchange ' + ledN(o.exchange) + ' · Buy-now ' + ledN(o.buynow) + ' · auction wins ' + ledN(o.aucwin) + ' · orders filled ' + ledN(o.orders) + ' · listing fees ' + ledN(o.fees) + '</div>';
     h += '<div style="font-size:11px">Held now: buy orders ' + (held.orders == null ? (S.mine && S.mine.bad ? 'could not be read' : 'not read yet (the Orders list has not loaded since the last reload)') : ledN(held.orders) + (S.mine && !(S.mine.at > 0) ? ' (last read; changed since, re-reading)' : '')) + ' · live bid ' + ledN(held.bid) + (S.mine && S.mine.at ? ' <span style="opacity:.7">(orders read ' + esc(fmtCheckTime(S.mine.at)) + ')</span>' : '') + '</div>';
-    h += '<div style="font-size:11px">Received from sales ' + ledN(o.received) + (d.unexpl > 0 ? ' · <span style="color:#ffb454">unexplained drops ' + ledN(d.unexpl) + ' (' + d.unexplN + ')</span>' : '') + '</div>';
+    h += '<div style="font-size:11px">Received from sales ' + ledN(o.received) + (o.refunds > 0 ? ' · refunds from orders / bids ' + ledN(o.refunds) : '') + (d.unexpl > 0 ? ' · <span style="color:#ffb454">unexplained drops ' + ledN(d.unexpl) + ' (' + d.unexplN + ')</span>' : '') + '</div>';
+    if (d.unexpl > 0) for (const e of (d.unexplLog || []).filter((x) => x && x.why).slice(-4)) h += '<div style="font-size:10px;opacity:.85;padding-left:8px">−' + ledN(e.n) + ' at ' + esc(ptNyClock(e.t)) + ' ET: ' + esc(e.why) + '</div>';
     if (b != null && d.bal0 != null && d.held0 != null && held.total != null) {
       const inc = b - d.bal0 + o.packs + o.exchange + o.buynow + o.fees + o.orders + o.aucwin + (held.total - d.held0) - o.received;
       h += '<div style="font-size:11px">Income (refill + daily claim, inferred since ' + esc(ptNyClock(d.t0)) + '): <b>' + (inc >= 0 ? '+' : '−') + ledN(Math.abs(inc)) + '</b></div>';
@@ -3127,7 +3265,7 @@
       L.rebidAt = 0; aucLiveSave();
       const rb = await aucBid(L.e);
       await closeMktDialogs();
-      if (rb && rb.ok) { L.n++; L.amount = rb.amount; L.ceil = rb.v.C; L.endsAt = rb.d.endsAt; aucLiveSave(); aucNote('re-bid ' + rb.amount + ' on ' + L.name + ' (bid ' + L.n + '/' + AUC_MAX_BIDS + ', ceiling ' + rb.v.C + ')'); }
+      if (rb && rb.ok) { L.n++; L.amount = rb.amount; L.ceil = rb.v.C; L.endsAt = rb.d.endsAt; aucLiveSave(); ledHold(rb.amount, 'a re-bid on ' + L.name); aucNote('re-bid ' + rb.amount + ' on ' + L.name + ' (bid ' + L.n + '/' + AUC_MAX_BIDS + ', ceiling ' + rb.v.C + ')'); }
       else { aucNote('stopped bidding on ' + L.name + ': ' + rb); S.aucLive = null; aucLiveSave(); return; }
     }
   }
@@ -5575,7 +5713,7 @@
     setTimeout(() => { if (!S.loopStarted) { warn('loop did not start — starting it now'); loop(); } }, 12e3);   // v9.5.1 safety net (loop() sets loopStarted on its first pass)
   }
   if (typeof window !== 'undefined' && window.__GDAO_TEST__) {
-    window.__gdao = { PT_FORMULA, ledForget, ledEvent, ledHold, ledFee, ledSale, ledSold, ledUnsold, ledDay, ledTick, ledBreakdown, ledHtml, ledHeld, ledOrdersSeen, ledResetPts, pointsToday, onLoaderUpdated, confirmUnknownUpdate, maybeClearUpdateGuard, applyRemoteVersion, onMine, signedRunFactor, soleOk, readViewer, aucCeil, aucCandidates, aucBnEntry, aucPending, aucListFee, aucNet, aucGainOk, aucMinStart, aucSellProtect, aucSellCands, aucDay, aucSellMem, aucLiveInit, aucLines, onAucList, onAucDetail, onAucMine, maybeAuction, aucNow, AUC_DAY_BIDS, AUC_DAY_WINS, AUC_DAY_ORBS, AUC_CEIL_MAX, tgtAwakeMs, tgtRestMark, step, tgtCheck, tgtArmEval, tgtArm, tgtDisarm, tgtLoad, tgtSave, tgtSane, tgtInit, tgtNeed, tgtLine, tgtFunded, tgtMaxPrice, restWithin, mktKeep, mktBigAt, mktBigSave, ordReleasePlan, maybeRelease, isTradeInControl, MKT_DAY_BUYS, MKT_DAY_ORBS, MKT_BIG, TGT_LS, ORD_DAY_N, ORD_DAY_ORBS, pointsToday, ptsNow, ptDayStart, ptNyToUtc, ptNyParts, PT_LS, restGate, restSizing, restPlanNext, restFinish, restLoad, restSave, restSane, restPct, restActive, restLine, restUrgentClaim, claimPhase, REST_LS, REST_CENTER_H, REST_JITTER_H, maybeOrders, ordEval, ordPlan, ordPrice, ordQty, ordScore, ordCommitted, ordDay, onMine, onSpecQuote, ordReadForm, ordFormOk, ordQuoteOk, ORD_SPECS, ORD_HOLD_MAX, maybeMarket, mktEval, mktParseItem, mktTopTargets, mktTileMods, mktBestPts, mktNeedPpo, marketCandidates, mktCeiling, mktValue, mktDay, onMarketList, apiGet, startAwayBreak, breakGate, breakHeadroomMs, nearCap, capGuardLine, oddsBoosted, hpress, hmove, MOUSE, sellDay, wantsToSell, retryNow, openPaceDelay, balance, SCRIPT_VERSION, VIA_LOADER, cfg, S, stats, verCmp, parseMetaVersion, checkForUpdate, tryReloadNow, isIdle, loadUpd, saveUpd, maybeClearUpdateGuard, updateNotice, UPDATE_URL, UPD_LS, RELOAD_MAX, RELOAD_RETRY_MS, UPDATE_EVERY_MS, SIGNED_POLL_MS, CHANCE_MAX_AGE, inDailyDropWindow, nextSignedDelay, signedPollMinGap, trackReleases, releaseRate, releaseActive, chanceMaxAge, rollChanceEvery, logNormalBetween, openPaceDelay, isSignedPickUrgent, upcomingFromPolls, scheduleFromPolls, maybeRefreshSigned, utcMidnight, nextUtcMidnight, fmtCheckTime, lastCheckTitle, applyRemoteVersion, saveForDecision, orphanReadyText, orphanReadyEntries, maxOrbsInWindow, readyCardOfPick, SAVE_DEFAULT_MS, parseChaseCards, normName, nameMatchesChase, findActiveChase, pickBestPackForTarget, CHASE_ODDS_BAND, pickPaidPackFrom, versionTable, packPointsEV, buildOwnership, ownAdd, marginalGain, printTotalSorted, pointsTable, choosePointsPack, chooseBestPointsPack, chooseAffordablePack, historyEV, fmtEvTable, blendWeights, completionStats, blendWhy, bonusOf, onProgress, pickWhyText, signedOwnedCount, signedPullCard, signedMarginalForEntry, unsignedMarginalForEntry, splitReadySigned, readySignedPerOrb, ownedSignedPerOrb, applyReadySignedValue, applyOwnedSignedValue, DUPE_WEIGHT, NEW_CARD_BONUS, currentPoints, onCollection, isFullCollectionUrl, onPulledForEV, encodeTabs, decodeTabs, contentsStale, crawlContents, maybeSyncCollection, ensureFreshForOpen, PAID_COL_MAX_AGE, PAID_SIGNED_MAX_AGE, SWITCH_MARGIN, EV_FLOOR, copyScore, printKey, reveal, closeDialog, packDialog, selectPack, openBtn, agreeGate, AGREE_ERR_RE, orbCap, capGuardLine, nearCap, ORB_CAP_DEFAULT, inMaintenance, isTradePack, rescaleTabs, tradeInPlan, newShareOf, exchangeCeilings, tradeAdvice, markCollectionStale, onTradeInRead, freePacks, paidPacks, lastPullRows, PACK_PTS, CT_LS };
+    window.__gdao = { ledObserve, ledArmSnap, PT_FORMULA, ledForget, ledEvent, ledHold, ledFee, ledSale, ledSold, ledUnsold, ledDay, ledTick, ledBreakdown, ledHtml, ledHeld, ledOrdersSeen, ledResetPts, pointsToday, onLoaderUpdated, confirmUnknownUpdate, maybeClearUpdateGuard, applyRemoteVersion, onMine, signedRunFactor, soleOk, readViewer, aucCeil, aucCandidates, aucBnEntry, aucPending, aucListFee, aucNet, aucGainOk, aucMinStart, aucSellProtect, aucSellCands, aucDay, aucSellMem, aucLiveInit, aucLines, onAucList, onAucDetail, onAucMine, maybeAuction, aucNow, AUC_DAY_BIDS, AUC_DAY_WINS, AUC_DAY_ORBS, AUC_CEIL_MAX, tgtAwakeMs, tgtRestMark, step, tgtCheck, tgtArmEval, tgtArm, tgtDisarm, tgtLoad, tgtSave, tgtSane, tgtInit, tgtNeed, tgtLine, tgtFunded, tgtMaxPrice, restWithin, mktKeep, mktBigAt, mktBigSave, ordReleasePlan, maybeRelease, isTradeInControl, MKT_DAY_BUYS, MKT_DAY_ORBS, MKT_BIG, TGT_LS, ORD_DAY_N, ORD_DAY_ORBS, pointsToday, ptsNow, ptDayStart, ptNyToUtc, ptNyParts, PT_LS, restGate, restSizing, restPlanNext, restFinish, restLoad, restSave, restSane, restPct, restActive, restLine, restUrgentClaim, claimPhase, REST_LS, REST_CENTER_H, REST_JITTER_H, maybeOrders, ordEval, ordPlan, ordPrice, ordQty, ordScore, ordCommitted, ordDay, onMine, onSpecQuote, ordReadForm, ordFormOk, ordQuoteOk, ORD_SPECS, ORD_HOLD_MAX, maybeMarket, mktEval, mktParseItem, mktTopTargets, mktTileMods, mktBestPts, mktNeedPpo, marketCandidates, mktCeiling, mktValue, mktDay, onMarketList, apiGet, startAwayBreak, breakGate, breakHeadroomMs, nearCap, capGuardLine, oddsBoosted, hpress, hmove, MOUSE, sellDay, wantsToSell, retryNow, openPaceDelay, balance, SCRIPT_VERSION, VIA_LOADER, cfg, S, stats, verCmp, parseMetaVersion, checkForUpdate, tryReloadNow, isIdle, loadUpd, saveUpd, maybeClearUpdateGuard, updateNotice, UPDATE_URL, UPD_LS, RELOAD_MAX, RELOAD_RETRY_MS, UPDATE_EVERY_MS, SIGNED_POLL_MS, CHANCE_MAX_AGE, inDailyDropWindow, nextSignedDelay, signedPollMinGap, trackReleases, releaseRate, releaseActive, chanceMaxAge, rollChanceEvery, logNormalBetween, openPaceDelay, isSignedPickUrgent, upcomingFromPolls, scheduleFromPolls, maybeRefreshSigned, utcMidnight, nextUtcMidnight, fmtCheckTime, lastCheckTitle, applyRemoteVersion, saveForDecision, orphanReadyText, orphanReadyEntries, maxOrbsInWindow, readyCardOfPick, SAVE_DEFAULT_MS, parseChaseCards, normName, nameMatchesChase, findActiveChase, pickBestPackForTarget, CHASE_ODDS_BAND, pickPaidPackFrom, versionTable, packPointsEV, buildOwnership, ownAdd, marginalGain, printTotalSorted, pointsTable, choosePointsPack, chooseBestPointsPack, chooseAffordablePack, historyEV, fmtEvTable, blendWeights, completionStats, blendWhy, bonusOf, onProgress, pickWhyText, signedOwnedCount, signedPullCard, signedMarginalForEntry, unsignedMarginalForEntry, splitReadySigned, readySignedPerOrb, ownedSignedPerOrb, applyReadySignedValue, applyOwnedSignedValue, DUPE_WEIGHT, NEW_CARD_BONUS, currentPoints, onCollection, isFullCollectionUrl, onPulledForEV, encodeTabs, decodeTabs, contentsStale, crawlContents, maybeSyncCollection, ensureFreshForOpen, PAID_COL_MAX_AGE, PAID_SIGNED_MAX_AGE, SWITCH_MARGIN, EV_FLOOR, copyScore, printKey, reveal, closeDialog, packDialog, selectPack, openBtn, agreeGate, AGREE_ERR_RE, orbCap, capGuardLine, nearCap, ORB_CAP_DEFAULT, inMaintenance, isTradePack, rescaleTabs, tradeInPlan, newShareOf, exchangeCeilings, tradeAdvice, markCollectionStale, onTradeInRead, freePacks, paidPacks, lastPullRows, PACK_PTS, CT_LS };
     Object.assign(window.__gdao, { claimPressure, dealHold, dealBuf, dealExcess, ordPendingNeed, sellDest, sellRate, mktReqMatches, onMarketOrder, tgtBlocksOpen, sleep, passGuard, passResume, PASS_ABORT, hpress, apiGet, tgtOnChange, tgtSaneWhy, tgtLoad, tgtSave, tgtArm, tgtDisarm, tgtCheck, tgtNeed, tgtFunded, tgtInit, markGone, goneFromRequest, batchEnd, sellGainOk, protectReason, batchGate, claimMayProceed, ordSizing, ordGatePrice, pullsMissingFrom, onOpenedCards, forgetCopy, wdDecide, wdTick, WD_STUCK_RE, MKT_MIN_PPO, MKT_EDGE, MKT_RESERVE, MKT_PER_BUY_MAX, versionKey, ordKeep, packInfo, dupMarginal, SELL_MIN_GAIN, SELL_MIN_EDGE, loop });
   }
   if (typeof window !== 'undefined' && window.__GDAO_TEST__) Object.assign(window.__gdao, { ordBeatsTarget, dealHoldTarget, aucOverflowNeed, aucHasOverflow, aucOrderKeep, aucSnipeKeep, ledEscrowReconcile, aucSnipeWatch, aucBnScan, aucReleasePick, aucBuyBackoff, aucScan, aucExpNet, aucPSell, AUC_PEER_K, aucDay, aucDaySave, mktOrderReserve, ordLastFill, attMarginal, attOptions, attOrderRate, attSupply, attSupplyNote, aucPx, aucPxFill, aucSellCandsQ, aucSellOne, itemKeyOf, aucDecide, aucSellPool, aucSellCands, aucLadder, aucLadderOutcome, aucHoursFor, aucEndOk, aucQuoteMem, aucQuoteFrom, realRate, ordFillPrice, ordQuickFloor, ordStalePick, ordTouch, ordSeen, ordBookMem, ordNeedPpo, ordGatePrice, ordPlan, ordEval, ordSizing, windfall, windfallHeld, mktPerBuyMax, packCal, packCalAdd, packCalMem, ledWallet, ledRefund, ledCredit, mktBestPts, mktEval, regenBal, mktNeedPpo, nearCap });   // v12.1 tests
