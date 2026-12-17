@@ -1,7 +1,8 @@
 // ==UserScript==
 // @name         GD Gacha - Auto Opener (Points + Signed)
 // @namespace    http://tampermonkey.net/
-// @version      12.6.5
+// @version      12.6.6
+// v12.6.6: cap / dump-mode checks use regen orbs only; away breaks, sells and auction bids no longer treat sale/claim orbs as near the cap; panel shows regen vs sale/claim orbs
 // v12.6.5: GitHub update checks about every 5 min (was 20), reload retry after 5 min (was 30)
 // v12.6.4: idle Orders skip no longer treats an Orders read older than 10 min as 'cannot place' (placement staleness rules unchanged)
 // @description  v11.2 (David Dec 16 2026: the nightly rest never wastes orbs - it ends at a jittered 90-95% of the cap (plus a small random delay, never past ~97%), the cap guard resumes as normal; skipped when the wallet is already near the cap). v11.1 (David Dec 15 2026: no daily limits on Exchange buys, buy orders or auctions - it buys whenever a market buy is worth more points per orb than packs; per-purchase safety lines, reserve, cap guard and rest unchanged; ledger: an unexplained orb drop that matches a buy-order price and a new matching card counts as "buy orders filled"). v11.0 (David Dec 15 2026: stuck "Update available" fixed (an unreadable Firefox update event no longer sets a .9999 guard; a reload happens only after a follow-up check finds a newer version); "Points today" rebases when the scoring formula changes (never shows a formula change as a gain or loss); panel section "Today: where points & orbs come from" = points / orbs / pts-per-orb per source (pack types, free packs, Exchange, auction wins, Buy-now, buy orders, sales, other/manual) + an orb ledger (spent, held in orders/bids, received, income, unexplained drops) with one "orbs: -N for <reason>" console line per spend; no pack-pick log before the first full collection read). v10.6.1 (Exchange save fix, David Dec 15 2026: a save-for listing that is repriced is re-evaluated at the new price and kept when it still clears max(0.55, 1.15 x best pack) pts/orb (8% hysteresis once armed); a failed page read gets one retry before the save is dropped; every drop logs "save dropped: <reason>" and shows on the panel; no paid open before the first full collection read). v10.6 (auctions + gain-only selling, David Dec 15 2026: max leaderboard points. Auction ceiling bidder: plain cards only (no signed/special/vintage/golden), auctions ending within 12 min, bids exactly the site's minimum next bid when it is ≤ ceiling = marginal pts ÷ max(0.75, 1.7 × best pack pts/orb), capped at 4,850 and wallet − pack reserve − held buy orders; re-bids 15–70 s after being outbid while still ≤ ceiling, ≤6 bids per auction, one auction at a time with paid opens paused while the bid is live, ≤4 wins / 25 bids / 18,000 orbs a day, late-bid +2 min extensions followed; whichever of a bid and an Exchange save is better pts/orb wins. Auction 'Buy now' prices are an extra source for the Exchange buyer and the save-for-target buyer (same rule). Gain-only seller: 1000-run signed copies and spare plain mythic copies auctioned through 'List a card' (6 h, minimum = the smallest start whose net after the 1% listing fee and 5% sale fee × best pack pts/orb beats the board loss by max(15%, 150 pts), never lowered, ≤3 open / 4 new a day, relisted once), quick-sell of sole Hard/Insane/Extreme holo/full-art rares and epics through the duplicate seller when the orbs buy ≥ max(15%, 15 pts) more than the card is worth; never cards over 2,000 pts, favourites, Not-for-trade, on-hold or fresh copies; the site's fee quote must match within 2%; open listings' proceeds lower the cap-guard line. Fixes: duplicate seller works with the site's new card window (Quick sell button, 'N left' confirm note); signed copies in runs over 25 count less (no 1× floor: of 50 ×0.71, of 100 ×0.5, of 1000 ×0.16); a full collection read that shrinks the model by more than half with no sale/trade/buy in the last 10 min is ignored (accepted after 3 matching reads)) · v10.5.1 (fix: only the site's full collection read — GET /api/collection?format=split — replaces your owned cards; the site's partial reads of the same endpoint (?recent=1 for Recent pulls, ?keys= / ?key= / ?player= for a few cards) used to be taken for your whole collection, which made "New cards" count owned cards as new and fed the points EV, pack pick, Points today and Exchange values a collection of ~40 cards until the next full read) · v10.5 (Exchange save-for-target: when a listing beats packs by the rule max(0.55, 1.15 × best pack pts/orb) but costs more than the wallet holds, paid opens pause and orbs are saved for it (price + keep ≤ 4,850), the listing is re-read through the Market UI and bought only if unchanged; aborts back to packs if the listing is gone/repriced, the balance would reach 4,900, saving runs over 5 h of awake time (rest hours not counted); a save carries over the nightly rest (no visits or buys during it, orbs build up to the cap) and on waking the listing is re-read first and bought if still there at ≤ the armed price, else the save is cleared; ≤30 buys / 30,000 orbs a day, one 3,000+ buy per 2 h; epic icon buy order ≤480 ×6, legendary icon order ≤3,000 ×2, orders cancelled through the UI only when needed to fund a save; panel warns what the site's 'Trade in duplicates' would lose, never pressed) · v10.4 (nightly rest: one long quiet block at night, start jittered 23:00–03:00 local, about 8 h, sized so refill sits unused at the 5,000 cap for ~4 h and cuts about 10% of a day's orbs, about 10.2% fewer in the 120-day simulation (Advanced: Off / 10 / 15 / 20%, default 10%); daily orbs and free packs still claimed before or after it; the orb-cap guard is paused only inside the window; survives reloads; ends by the clock and always resumes) · v10.3 (rarity buy orders through the site's own Market → Exchange → Buy → By rarity form with "Skip levels I have" ticked, so every fill is a level you don't own and adds its full score: legendary icon ≤2,350, legendary ≤320, mythic ≤1,365, legendary holo ≤1,300 orbs each, each capped at score ÷ max(0.6, 1.3 × best pack pts/orb); one open order per spec, ≤9,000 orbs held in orders, ≤6 orders/16,000 orbs a day, pack reserve kept, form + site quote + confirm box re-checked and a request interlock that only lets the exact armed order through). v10.2 (Exchange buys valued by the listing's actual version and your owned copies of that exact print; buys only when marginal pts/orb ≥ max(0.6, 1.3 × best base pack pts/orb), re-checked from a fresh collection read before each click and on the confirm box, which must show the evaluated price; per-card cap 6,000 and daily cap 14,000 orbs; looks through the site's Icon/Legendary filters; panel lists top Exchange targets and today's spend vs cap; selling always uses the +EV check, even with the 'all' policy, and never sells when the collection or best rate is unknown) · v10.1 (fix: ready signed cards no longer inflate the pack pick. In points mode the pick is pure marginal pts/orb for every pack (Easy & Medium … Extreme, List, Challenge), recomputed from your owned copies after every open, so it moves up to pricier packs on its own as duplicates drag cheap packs down. Ready signed cards are display-only (premium 0) because whether a pull of a ready card comes out signed is decided on the server and is unverified; Advanced option 'Signed value' = Off (default) / Cautious (5% × availability of the extra signed points) / Full (old best case). Selling, trade-in and Exchange thresholds always use the base pts/orb. Saving for a pricier pack gives up after 6 h and never delays a cap-guard spend) · v10.0 (fixes the stuck 'Starting…', away breaks that always resume and never waste orbs, pointer-movement clicks, duplicate selling ON by default, EV-checked Exchange buys ON by default with an orb reserve and daily caps) · v9.5.1 (fix: stuck on 'Starting…' — pack-odds reading now runs in the background with timeouts, live 'waiting on' status + Retry) · v9.5 (Dec 11 2026 market/trade-in update: Rules/TOS gate pause, live pack-odds rescale for lucky hour / Extreme mythic change, read-only trade-in + Exchange price check, orb-cap guard at 70–80% of the 5,000 cap): opens the pack with the highest real leaderboard points per orb for YOUR collection (score.ts 1/√n per copy group, including ready signed cards at their marginal value). No signed-card or i n j u r y priority unless you turn it on under Advanced. New/rare-card mix is also an advanced override, off by default. New panel. Duplicate selling and Exchange buys can each be switched off in the panel.
@@ -186,7 +187,7 @@
       if (typeof window !== 'undefined' && window.__gdOpenerVersion) return String(window.__gdOpenerVersion);
       if (typeof GM_info !== 'undefined' && GM_info.script && GM_info.script.version) return String(GM_info.script.version);
     } catch (e) {}
-    return '12.6.5';
+    return '12.6.6';
   })();
   function fmtCheckTime(ts) {
     try { return new Date(ts).toLocaleTimeString('en-US', { timeZone: 'America/New_York', hour: 'numeric', minute: '2-digit' }); } catch (e) { return ''; }
@@ -523,11 +524,32 @@
   const ORB_CAP_DEFAULT = 5000;
   // v12.0.3: the 5,000 cap only limits passive regen. The site's wallet carries `pending` = regen still to come, so the regen-filled part is cap - pending
   // (claim and sale orbs don't count). Cap guard and nightly rest use this instead of the raw balance. Falls back to the balance when the field is missing.
+  // v12.6.6: only used when the wallet reply has no pending field (regen still to come). Tracks non-regen orbs (daily claim, sales) from balance changes:
+  // a rise bigger than the possible refill is non-regen; spends take non-regen orbs first. Persisted in localStorage so a reload keeps it.
+  const RG_LS = 'gdao:regentrack:v1';
+  function regenTrackFallback(bal, now = Date.now()) {
+    let t = S.rgTrack;
+    if (!t) { try { t = JSON.parse(localStorage.getItem(RG_LS) || 'null'); } catch (_) { t = null; } if (!t || typeof t.non !== 'number') t = { non: 0, bal: null, at: 0 }; S.rgTrack = t; }
+    const rate = refillPerHour() > 0 ? refillPerHour() : 1200;
+    if (t.bal != null) {
+      const d = bal - t.bal;
+      if (d > 0) { const maxRegen = rate * Math.max(0, now - t.at) / 3600e3 + 3; if (d > maxRegen) t.non += d - maxRegen; }
+      else if (d < 0) t.non = Math.max(0, t.non + d);   // spends take non-regen orbs first
+    }
+    t.non = Math.max(0, Math.min(t.non, bal));
+    t.bal = bal; t.at = now;
+    try { localStorage.setItem(RG_LS, JSON.stringify(t)); } catch (_) {}
+    return Math.min(bal - t.non, orbCap());
+  }
   function regenBal(bal = balance()) {
-    const w = S.wallet; if (bal == null || !w || typeof w.pending !== 'number' || !(Number(w.cap) > 0)) return bal;
+    const w = S.wallet;
+    if (bal != null && (!w || typeof w.pending !== 'number' || !(Number(w.cap) > 0))) return regenTrackFallback(bal);
+    if (bal == null || !w || typeof w.pending !== 'number' || !(Number(w.cap) > 0)) return bal;
     const el = Math.max(0, (Date.now() - Date.parse(w.at || '')) / 3600e3) || 0;
     const left = Math.max(0, w.pending - el * (Number(w.perHour) || 0));
-    return Math.min(bal, Math.round(Number(w.cap) - left));
+    const r = Math.min(bal, Math.round(Number(w.cap) - left));
+    try { const t = { non: Math.max(0, bal - r), bal, at: Date.now() }; S.rgTrack = t; localStorage.setItem(RG_LS, JSON.stringify(t)); } catch (_) {}
+    return r;
   }
   function orbCap() { const c = S.wallet && Number(S.wallet.cap); return c > 0 ? c : ORB_CAP_DEFAULT; }
   function capGuardLine(now = Date.now()) {
@@ -1389,7 +1411,7 @@
     const r = Math.random();
     const kind = r < 0.55 ? 'short' : r < 0.88 ? 'medium' : 'long';
     const want = (kind === 'short' ? rnd(3, 12) : kind === 'medium' ? rnd(12, 35) : rnd(35, 62)) * 60e3;
-    const ms = Math.min(want, breakHeadroomMs(balance()));
+    const ms = Math.min(want, breakHeadroomMs(regenBal(balance())));   // v12.6.6: regen orbs only
     if (ms < 3 * 60e3) { S.nextBreakAt = now + rnd(8, 20) * 60e3; return 0; }   // not enough orb headroom: keep working, try again later
     S.breakUntil = now + ms; S.breakKind = kind; S.breakStartedAt = now; S.breakCount = (S.breakCount || 0) + 1;
     S.nextBreakAt = S.breakUntil + rnd(20, 80) * 60e3;
@@ -1400,12 +1422,12 @@
   // true = wait (returns ms), false = carry on
   function breakGate(now) {
     if (!S.breakUntil) return 0;
-    const bal = balance();
+    const bal = balance(), rb = regenBal(bal);   // v12.6.6: regen orbs only for the cap checks
     let why = '';
     if (!cfg.running || cfg.awayBreaks === false || cfg.humanPace === false) why = 'settings';
     else if (nearCap()) why = 'orbs are near the cap';
     else if (claimPressure(bal)) why = 'the daily claim needs room under the cap';
-    else if (bal != null && bal + refillPerHour() * ((S.breakUntil - now) / 3600e3) > Math.min(capGuardLine(), orbCap() * 0.85) + 1) why = 'refill would reach the cap guard before the break ends';
+    else if (rb != null && rb + refillPerHour() * ((S.breakUntil - now) / 3600e3) > Math.min(capGuardLine(), orbCap() * 0.85) + 1) why = 'refill would reach the cap guard before the break ends';
     else if (oddsBoosted()) why = 'boosted odds';
     else if (isSignedPickUrgent()) why = 'a signed card is ready';
     if (why || now >= S.breakUntil) {
@@ -2767,7 +2789,7 @@
       const q = S.queue[0], why = protectReason(q), have = S.verCount.get(q.ver) || 0;
       if (why || (S.colKnown && have < 2 && !(have === 1 && soleOk(q))) || !wantsToSell(q, sellPrice(q), copyScore(q), have)) { drop(q); continue; }
       const cap = S.wallet?.cap, bal = balance();
-      if (cfg.sellPolicy !== 'all' && cap && bal != null && bal + sellPrice(q) > cap * 0.98) return -1; // wallet nearly full: orbs would be wasted, wait
+      if (cfg.sellPolicy !== 'all' && cap && bal != null && regenBal(bal) + sellPrice(q) > cap * 0.98) return -1;   // v12.6.6: regen orbs only // wallet nearly full: orbs would be wasted, wait
       c = q; break;
     }
     if (!c) return 0;
@@ -2874,7 +2896,7 @@
       const item = itemKeyOf(c); if (!item || !item.startsWith('plain|')) return 0;
       if (!wantsToSell(c, v.snNet, v.shownPts, nHave)) return 0;
       const cap = S.wallet?.cap, bal = balance();
-      if (cap && bal != null && bal + v.snNet > cap * 0.98) return 0;   // cap guard: these orbs would be wasted → quick sell (or wait) instead
+      if (cap && bal != null && regenBal(bal) + v.snNet > cap * 0.98) return 0;   // v12.6.6: regen orbs only   // cap guard: these orbs would be wasted → quick sell (or wait) instead
       return v.snNet;
     } catch (_) { return 0; }
   }
@@ -3870,7 +3892,7 @@
       for (const c of aucCandidates(Date.now(), rar).slice(0, 2)) {
         if (!aucTilesFor(aucPlain(c.e)).length) continue;
         if (S.tgt && S.tgt.ppo >= c.ppo) { aucNote('no bid on ' + c.e.name + ': saving for ' + S.tgt.name + ' gives more pts/orb'); continue; }
-        const b = balance(), rate = refillPerHour(), left = c.e.endsAt - aucNow();
+        const b = regenBal(balance()), rate = refillPerHour(), left = c.e.endsAt - aucNow();   // v12.6.6: regen orbs only
         if (b == null || (b - c.e.min) + rate * (left / 3600e3 + 0.1) >= orbCap() * 0.95) { aucNote('no bid on ' + c.e.name + ': the wallet would sit near the cap while bidding'); continue; }
         if (S.tgt) tgtDisarm('an auction bid gives more pts/orb', { cool: false });
         const r = await aucBid(c.e);
@@ -6383,6 +6405,9 @@
     h.querySelector('[data-dot]').className = 'dot ' + (cfg.running ? S.tone : 'idle');
     const now = Date.now(), bal = balance();
     set('orbs', bal == null ? '–' : bal.toLocaleString());
+    { const ob = h.querySelector('.orbs > span'), rb = bal == null ? null : regenBal(bal), non = rb == null ? 0 : Math.max(0, Math.round(bal - rb));   // v12.6.6
+      const lab = non > 0 ? 'orbs · ~' + Math.round(rb).toLocaleString() + ' regen / ' + non.toLocaleString() + ' sale/claim' : 'orbs';
+      if (ob && ob.textContent !== lab) { ob.textContent = lab; ob.title = non > 0 ? 'Only regen orbs count toward the 5,000 cap; sale and daily-claim orbs do not' : ''; } }
     set('next', !cfg.running ? 'paused' : S.nextAt > now ? fmtDur(S.nextAt - now) : S.tone === 'work' ? 'now' : '–');
     set('packs', stats.free ? `${stats.paid}+${stats.free}` : String(stats.paid));
     set('pts', '+' + Math.round(stats.points).toLocaleString());
@@ -6536,7 +6561,7 @@
     window.__gdao = { ordFreeBal, ordNearCapFallback, ordLegIconOpen, ordFallbackBlocked, ordFallbackStatus, ordPlan, ordMultiCap, ordOpenIn, ordOpenN, aucOrderRate, aucSafeRate, aucDemand, aucDemTier, aucRankDemand, aucDemNoteAuc, aucDemNoteSales, aucDem, aucMinStart, aucGainOk, aucPickTile, aucTileKind, exLegIconSkip, claimPhase, claimOrbs, aucKeyCanon, aucKeySame, aucEffKey, aucSiteItems, aucNoteSiteItems, aucSkipToday, vinKeepForQuote, aucSellOne, aucSellPool, aucSellCandsQ, ordOpenN, ordOpenFor, sellOrbValDry, capLeftMs, hDelay, humanSlack, visitOk, visitNote, ordLegIconLeft, maybeSell, ordFillsFast, sellLossOk, ordFillTimed, ordFillStats, ordSink, sellDest, aucSafeRate, ordWakeOnFunds, mfOrdersHold, ordBestSpec, aucOverflowNeed, aucCeil, aucMineRef, aucOrderKeep, ordFillPrice, ordGatePrice, ordLine, ordLineAdj, ordSeen, ORD_FILL_DEFAULT, ordNeedPpo, mktDay, mfHighBal, ordDayOff, sellNowPick, sellNowOne, onSellNowResponse, isVintageCopy, vinTradeIn, vinKeepPts, vinFlags, vinLines, vinMult, aucSellPool, protectReason, readViewer, mfOrdersUnread, mfCapImminent, mfPassNeeded, mfPassBeforePacks, mfShortenBackoff, maybeOrders, maybeMarket, maybeAuction, ledObserve, ledArmSnap, PT_FORMULA, ledForget, ledEvent, ledHold, ledFee, ledSale, ledSold, ledUnsold, ledDay, ledTick, ledBreakdown, ledHtml, ledHeld, ledOrdersSeen, ledResetPts, pointsToday, onLoaderUpdated, confirmUnknownUpdate, maybeClearUpdateGuard, applyRemoteVersion, onMine, signedRunFactor, soleOk, readViewer, aucCeil, aucCandidates, aucBnEntry, aucPending, aucListFee, aucNet, aucGainOk, aucMinStart, aucSellProtect, aucSellCands, aucDay, aucSellMem, aucLiveInit, aucLines, onAucList, onAucDetail, onAucMine, maybeAuction, aucNow, AUC_DAY_BIDS, AUC_DAY_WINS, AUC_DAY_ORBS, AUC_CEIL_MAX, tgtAwakeMs, tgtRestMark, step, tgtCheck, tgtArmEval, tgtArm, tgtDisarm, tgtLoad, tgtSave, tgtSane, tgtInit, tgtNeed, tgtLine, tgtFunded, tgtMaxPrice, restWithin, mktKeep, mktBigAt, mktBigSave, ordReleasePlan, maybeRelease, isTradeInControl, MKT_DAY_BUYS, MKT_DAY_ORBS, MKT_BIG, TGT_LS, ORD_DAY_N, ORD_DAY_ORBS, pointsToday, ptsNow, ptDayStart, ptNyToUtc, ptNyParts, PT_LS, restGate, restSizing, restPlanNext, restFinish, restLoad, restSave, restSane, restPct, restActive, restLine, restUrgentClaim, claimPhase, REST_LS, REST_CENTER_H, REST_JITTER_H, maybeOrders, ordEval, ordPlan, ordPrice, ordQty, ordScore, ordCommitted, ordDay, onMine, onSpecQuote, ordReadForm, ordFormOk, ordQuoteOk, ORD_SPECS, ORD_HOLD_MAX, maybeMarket, mktEval, mktParseItem, mktTopTargets, mktTileMods, mktBestPts, mktNeedPpo, marketCandidates, mktCeiling, mktValue, mktDay, onMarketList, apiGet, startAwayBreak, breakGate, breakHeadroomMs, nearCap, capGuardLine, oddsBoosted, hpress, hmove, MOUSE, sellDay, wantsToSell, retryNow, openPaceDelay, balance, SCRIPT_VERSION, VIA_LOADER, cfg, S, stats, verCmp, parseMetaVersion, checkForUpdate, tryReloadNow, isIdle, loadUpd, saveUpd, maybeClearUpdateGuard, updateNotice, UPDATE_URL, UPD_LS, RELOAD_MAX, RELOAD_RETRY_MS, UPDATE_EVERY_MS, SIGNED_POLL_MS, CHANCE_MAX_AGE, inDailyDropWindow, nextSignedDelay, signedPollMinGap, trackReleases, releaseRate, releaseActive, chanceMaxAge, rollChanceEvery, logNormalBetween, openPaceDelay, isSignedPickUrgent, upcomingFromPolls, scheduleFromPolls, maybeRefreshSigned, utcMidnight, nextUtcMidnight, fmtCheckTime, lastCheckTitle, applyRemoteVersion, saveForDecision, orphanReadyText, orphanReadyEntries, maxOrbsInWindow, readyCardOfPick, SAVE_DEFAULT_MS, parseChaseCards, normName, nameMatchesChase, findActiveChase, pickBestPackForTarget, CHASE_ODDS_BAND, pickPaidPackFrom, versionTable, packPointsEV, buildOwnership, ownAdd, marginalGain, printTotalSorted, pointsTable, choosePointsPack, chooseBestPointsPack, chooseAffordablePack, historyEV, fmtEvTable, blendWeights, completionStats, blendWhy, bonusOf, onProgress, pickWhyText, signedOwnedCount, signedPullCard, signedMarginalForEntry, unsignedMarginalForEntry, splitReadySigned, readySignedPerOrb, ownedSignedPerOrb, applyReadySignedValue, applyOwnedSignedValue, DUPE_WEIGHT, NEW_CARD_BONUS, currentPoints, onCollection, isFullCollectionUrl, onPulledForEV, encodeTabs, decodeTabs, contentsStale, crawlContents, maybeSyncCollection, ensureFreshForOpen, PAID_COL_MAX_AGE, PAID_SIGNED_MAX_AGE, SWITCH_MARGIN, EV_FLOOR, copyScore, printKey, reveal, closeDialog, packDialog, selectPack, openBtn, agreeGate, AGREE_ERR_RE, orbCap, capGuardLine, nearCap, ORB_CAP_DEFAULT, inMaintenance, isTradePack, rescaleTabs, tradeInPlan, newShareOf, exchangeCeilings, tradeAdvice, markCollectionStale, onTradeInRead, freePacks, paidPacks, lastPullRows, PACK_PTS, CT_LS };
     Object.assign(window.__gdao, { claimPressure, dealHold, dealBuf, dealExcess, ordPendingNeed, sellDest, sellRate, mktReqMatches, onMarketOrder, tgtBlocksOpen, sleep, passGuard, passResume, PASS_ABORT, hpress, apiGet, tgtOnChange, tgtSaneWhy, tgtLoad, tgtSave, tgtArm, tgtDisarm, tgtCheck, tgtNeed, tgtFunded, tgtInit, markGone, goneFromRequest, batchEnd, sellGainOk, protectReason, batchGate, claimMayProceed, ordSizing, ordGatePrice, pullsMissingFrom, onOpenedCards, forgetCopy, wdDecide, wdTick, WD_STUCK_RE, MKT_MIN_PPO, MKT_EDGE, MKT_RESERVE, MKT_PER_BUY_MAX, versionKey, ordKeep, packInfo, dupMarginal, SELL_MIN_GAIN, SELL_MIN_EDGE, loop });
   }
-  if (typeof window !== 'undefined' && window.__GDAO_TEST__) Object.assign(window.__gdao, { ordCommitted, ordEval, ORD_SPECS, ordIdleSkip, aucBuyLegIconSkip, aucListDue, ordFillsStalled, ordFillsFast, exLegIconSkip, isPaidPack, paidPacksOff, capSweep, capSweepMode, capSweepNeed, capSweepMissed, mktSpendBal, packBal, marketOnlyStep, windfallWake, ordBookAt, ordBookProbe, open, maybeSell, aucPending, ordBeatsTarget, dealHoldTarget, aucOverflowNeed, aucHasOverflow, aucOrderKeep, aucSnipeKeep, ledEscrowReconcile, aucSnipeWatch, aucBnScan, aucReleasePick, aucBuyBackoff, aucScan, aucExpNet, aucPSell, AUC_PEER_K, aucDay, aucDaySave, mktOrderReserve, ordLastFill, attMarginal, attOptions, attOrderRate, attSupply, attSupplyNote, aucPx, aucPxFill, aucSellCandsQ, aucSellOne, aucWindowNext, AUC_NEVER_KEY, itemKeyOf, aucDecide, aucSellPool, aucSellCands, aucLadder, aucLadderOutcome, aucHoursFor, aucEndOk, aucQuoteMem, aucQuoteFrom, realRate, ordFillPrice, ordQuickFloor, ordStalePick, ordTouch, ordSeen, ordBookMem, ordNeedPpo, ordGatePrice, ordPlan, ordEval, ordSizing, windfall, windfallHeld, mktPerBuyMax, packCal, packCalAdd, packCalMem, ledWallet, ledRefund, ledCredit, mktBestPts, mktEval, regenBal, mktNeedPpo, nearCap });   // v12.1 tests
+  if (typeof window !== 'undefined' && window.__GDAO_TEST__) Object.assign(window.__gdao, { mfCapImminent, ordNearCapFallback, ordCommitted, ordEval, ORD_SPECS, ordIdleSkip, aucBuyLegIconSkip, aucListDue, ordFillsStalled, ordFillsFast, exLegIconSkip, isPaidPack, paidPacksOff, capSweep, capSweepMode, capSweepNeed, capSweepMissed, mktSpendBal, packBal, marketOnlyStep, windfallWake, ordBookAt, ordBookProbe, open, maybeSell, aucPending, ordBeatsTarget, dealHoldTarget, aucOverflowNeed, aucHasOverflow, aucOrderKeep, aucSnipeKeep, ledEscrowReconcile, aucSnipeWatch, aucBnScan, aucReleasePick, aucBuyBackoff, aucScan, aucExpNet, aucPSell, AUC_PEER_K, aucDay, aucDaySave, mktOrderReserve, ordLastFill, attMarginal, attOptions, attOrderRate, attSupply, attSupplyNote, aucPx, aucPxFill, aucSellCandsQ, aucSellOne, aucWindowNext, AUC_NEVER_KEY, itemKeyOf, aucDecide, aucSellPool, aucSellCands, aucLadder, aucLadderOutcome, aucHoursFor, aucEndOk, aucQuoteMem, aucQuoteFrom, realRate, ordFillPrice, ordQuickFloor, ordStalePick, ordTouch, ordSeen, ordBookMem, ordNeedPpo, ordGatePrice, ordPlan, ordEval, ordSizing, windfall, windfallHeld, mktPerBuyMax, packCal, packCalAdd, packCalMem, ledWallet, ledRefund, ledCredit, mktBestPts, mktEval, regenBal, mktNeedPpo, nearCap });   // v12.1 tests
   document.addEventListener('gd-loader-updated', (e) => { if (S.booted) onLoaderUpdated(e); else S.pendingLoaderUpdate = e; });
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', boot); else boot();
 })();
