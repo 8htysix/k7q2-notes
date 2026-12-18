@@ -1,7 +1,8 @@
 // ==UserScript==
 // @name         GD Gacha - Auto Opener (Points + Signed)
 // @namespace    http://tampermonkey.net/
-// @version      13.0.3
+// @version      13.1.0
+// v13.1.0: on-demand deep-spare quick-seller (Collection -> Sell custom) — idle while a leg-icon buy order is open, tops up to next leg-icon threshold using lowest-marginal-cost spares (base/sqrt(n) < 0.80 * R), fail-closed protections, per-row Sell now + 1s confirm lock, session-based pacing (48/day)
 // v13.0.3: Firefox auto-reload - gd-loader-updated with an unreadable detail (Firefox hides event.detail) now does a guarded one-shot reload, since the loader only fires it after caching a different version; Copy Status "Today: net" uses the same figure as the HUD card
 // v13.0.2: buy orders only hold cheaper specs back for an OPEN leg-icon order (v13.0.0/13.0.1 also held them back while an open leg-std was the dynamic #1, e.g. when leg-icon was over the points gate, starving epic-icon/myth-std and overflowing the regen cap); Auction Seller card shows the card name and never +NaN
 // v13.0.1: lag-free HUD buttons - aucSkipToday no longer formats the ET date once per owned card (5 s paint with 66k cards), owned-key set cached for ordSpecLeft/ordLegIconLeft, no backdrop-filter blur, clicks update the panel instantly and repaint right after (never rebuild buttons)
@@ -159,7 +160,7 @@
   const EM_PTS_PER_ORB = 0.478117;                       // first-copy Easy & Medium EV (still 0.855 after the Nov 29 update). A filled binder earns closer to 0.58/orb.
   // 'ev' (default): sell a duplicate only if sellPrice * 0.855 > copyScore.  'all': every extra copy beyond one per version.
   // sell:false = OFF.  Simulation (sell_policy_sim.py): keeping everything is best for Easy & Medium; 'ev' never loses and 'all' loses points.
-  const cfg = { running: true, freePacks: true, reserve: 0, pack: DEFAULT_PACK, mode: 'points', goal: 'points', stockRule: 'ready', huntTarget: '', huntBudget: 0, favSigned: false, autoReload: true, humanPace: true, awayBreaks: true, restPct: 10, market: true, saveForSigned: true, saveMaxHours: 6, chaseCards: ['i n j u r y'], sell: true, sellPolicy: 'ev', protectHigh: true, sellOlder: false, sellNow: true, sellOrbVal: false };
+  const cfg = { running: true, freePacks: true, reserve: 0, pack: DEFAULT_PACK, mode: 'points', goal: 'points', stockRule: 'ready', huntTarget: '', huntBudget: 0, favSigned: false, autoReload: true, humanPace: true, awayBreaks: true, restPct: 10, market: true, saveForSigned: true, saveMaxHours: 6, chaseCards: ['i n j u r y'], sell: true, sellPolicy: 'ev', protectHigh: true, sellOlder: false, sellNow: true, sellOrbVal: false, deepQuickSell: true };
   try { Object.assign(cfg, JSON.parse(localStorage.getItem(LS_KEY) || '{}')); } catch (_) {}
   if (cfg.mode === 'balanced' && cfg.migratedAuto86 !== true) { cfg.mode = 'auto'; cfg.migratedAuto86 = true; }
   // v9.1: points over everything. One-time switch off signed priority and the new/rare mix; both stay available under Advanced.
@@ -177,6 +178,7 @@
   cfg.freePacks = cfg.freePacks !== false;
   cfg.noPaidPacks = cfg.noPaidPacks !== false;   // v12.6 (David, Dec 17 12:37 PM: "there are always cards in the auction house better than .39 points per orb"): paid packs OFF by default (market-only); free / daily packs still open
   cfg.autoReload = cfg.autoReload !== false;
+  cfg.deepQuickSell = cfg.deepQuickSell !== false;
   cfg.humanPace = cfg.humanPace !== false;
   cfg.awayBreaks = cfg.awayBreaks !== false;
   cfg.restPct = cfg.restPct == null || cfg.restPct === '' ? 10 : ([0, 10, 15, 20].includes(Number(cfg.restPct)) ? Number(cfg.restPct) : 10);   // v10.4: nightly rest target cut, 0 = Off; unset (incl. upgrade from v10.3) = 10%, a saved choice is kept
@@ -195,7 +197,7 @@
       if (typeof window !== 'undefined' && window.__gdOpenerVersion) return String(window.__gdOpenerVersion);
       if (typeof GM_info !== 'undefined' && GM_info.script && GM_info.script.version) return String(GM_info.script.version);
     } catch (e) {}
-    return '13.0.3';
+    return '13.1.0';
   })();
   function fmtCheckTime(ts) {
     try { return new Date(ts).toLocaleTimeString('en-US', { timeZone: 'America/New_York', hour: 'numeric', minute: '2-digit' }); } catch (e) { return ''; }
@@ -347,20 +349,37 @@
     let url = '', method = 'GET';
     try { url = typeof input === 'string' ? input : (input && input.url) || String(input); method = ((init && init.method) || (input && input.method) || 'GET').toUpperCase(); } catch (_) {}
     const path = url.replace(/^https?:\/\/[^/]+/, '').split('?')[0];
-    // Safety interlock: while the script is selling ONE specific copy, refuse any sell request that is not exactly that copy.
+    // Safety interlock: while the script is selling ONE specific copy (or a verified deep quick-sell batch), refuse any unverified sell request.
     if (method === 'POST' && path === '/api/cards/sell' && S.sellArm) {
       let ok = false;
-      try { const b = JSON.parse(typeof init?.body === 'string' ? init.body : ''); ok = Array.isArray(b.uids) && b.uids.length === 1 && b.uids[0] === S.sellArm.uid && Date.now() < S.sellArm.until; } catch (_) {}
-      if (!ok) { warn('BLOCKED a sell request that is not the one copy the script verified'); S.sellBlocked = true; return Promise.reject(new TypeError('blocked by GD Opener safety check')); }
+      try {
+        const b = JSON.parse(typeof init?.body === 'string' ? init.body : '');
+        if (S.sellArm.deep) {
+          if (Date.now() < S.sellArm.until && b && typeof b === 'object') {
+            if (Array.isArray(b.uids) && b.uids.length > 0 && b.uids.length <= S.sellArm.maxCopies) {
+              ok = b.uids.every((u) => S.sellArm.allowedUids.has(u));
+            } else if (Array.isArray(b.picks) && b.picks.length > 0) {
+              const tot = b.picks.reduce((a, p) => a + (Number(p && p.qty) || 0), 0);
+              ok = tot > 0 && tot <= S.sellArm.maxCopies && b.picks.every((p) => p && S.sellArm.allowedKeys.has(String(p.key)));
+            }
+          }
+        } else {
+          ok = Array.isArray(b.uids) && b.uids.length === 1 && b.uids[0] === S.sellArm.uid && Date.now() < S.sellArm.until;
+        }
+      } catch (_) {}
+      if (!ok) { warn('BLOCKED a sell request that is not verified by the script'); S.sellBlocked = true; return Promise.reject(new TypeError('blocked by GD Opener safety check')); }
     }
-    // v12.5 interlock: "Sell now" (fill another player's buy order). While the script sells one duplicate this way, only that exact item at the
-    // exact quoted net may leave the browser; an unarmed Sell now within 5 s of a script click is refused (your own manual Sell now is untouched).
+    // v12.5 interlock: "Sell now" (fill another player's buy order). Supports single-copy Sell now or verified deep quick-sell items.
     if (method === 'POST' && path === '/api/market/sell-now') {
-      const a = S.sellNowArm;
+      const a = S.sellNowArm, dArm = S.sellArm && S.sellArm.deep ? S.sellArm : null;
       if (a) {
         let ok = false;
         try { const b = JSON.parse(typeof init?.body === 'string' ? init.body : ''); ok = Date.now() < a.until && !!b && b.item === a.item && b.expect === a.expect && (b.uid == null || b.uid === a.uid); } catch (_) {}
         if (!ok) { warn('BLOCKED a Sell now request that is not the one the script verified'); S.sellNowBlocked = true; return Promise.reject(new TypeError('blocked by GD Opener safety check')); }
+      } else if (dArm) {
+        let ok = false;
+        try { const b = JSON.parse(typeof init?.body === 'string' ? init.body : ''); ok = Date.now() < dArm.until && !!b && typeof b.item === 'string' && dArm.allowedItems.has(b.item); } catch (_) {}
+        if (!ok) { warn('BLOCKED a deep Sell now request that is not in the verified batch'); S.sellNowBlocked = true; return Promise.reject(new TypeError('blocked by GD Opener safety check')); }
       } else if (S.lastPressAt && Date.now() - S.lastPressAt < 5000) {
         warn('BLOCKED an unarmed Sell now right after a script click'); S.sellNowBlocked = true; return Promise.reject(new TypeError('blocked by GD Opener safety check'));
       }
@@ -2757,7 +2776,7 @@
     return `Update v${S.updateAvail} available — reloading after this pack`;
   }
   function isIdle() {
-    return !S.inFlight && !S.claiming && !S.selling && !S.sellArm && !packDialog() && !viewer() && !confirmBox();
+    return !S.inFlight && !S.claiming && !S.selling && !S.dqsBusy && !S.sellArm && !packDialog() && !viewer() && !confirmBox();
   }
   function doReload() {
     if (typeof window !== 'undefined' && typeof window.__gdaoReload === 'function') return window.__gdaoReload();
@@ -3065,6 +3084,504 @@
     return S.sellDayV;
   }
   function sellDaySave() { try { localStorage.setItem(SD_LS, JSON.stringify(S.sellDayV)); } catch (_) {} }
+  // ───── v13.1.0: on-demand deep-spare quick-seller (Collection -> Sell custom) ─────
+  // Stays completely idle while a leg-icon buy order is open. As soon as no leg-icon buy order is open
+  // and balance() < targetThreshold, quick-sells just enough lowest-marginal-cost eligible deep spares
+  // (cost = (base / sqrt(n)) / qsOrbs < 0.80 * R) in 1 clean Sell custom batch to top back up to targetThreshold.
+  const DQS_LS = 'gdao:dqs:v1';
+  const DQS_EV_MARGIN = 0.80;            // 20% safety buffer: strictly require cost < 0.80 * R
+  const DQS_AUC_VAL_FLOOR = 500;         // never quick-sell auction-eligible cards (est/sold >= 500 orbs)
+  const DQS_DAILY_MAX_SESSIONS = 48;     // session-based daily cap (~2 leg-icon fills/hr * 24h)
+  const DQS_SESSION_COOLDOWN_MS = [60e3, 180e3];   // 1-3 min natural cooldown between top-up sessions
+  const DQS_SESSION_MAX_COPIES = 2500;   // per-session safety ceiling (easily covers ~3.3k+ orbs in 1 batch)
+  const DQS_SESSION_MAX_ROWS = 250;      // per-session distinct row safety ceiling
+  const DQS_CB_MAX_FAILS = 3;
+  const DQS_CB_PAUSE_MS = 45 * 60e3;     // circuit breaker: 3 consecutive failures pause for 45 min
+  const DQS_MOD_ORDER = ['foil', 'full-art', 'icon', 'special', 'golden'];
+  const DQS_MOD_LABELS = { foil: 'Holo', 'full-art': 'Full art', icon: 'Icon', special: 'Special', golden: 'Gold' };
+  const DQS_RAR_LABELS = { common: 'Common', uncommon: 'Uncommon', rare: 'Rare', epic: 'Epic', legendary: 'Legendary', mythic: 'Mythic', impossible: 'Supreme' };
+
+  function dqsDay(now = Date.now()) {
+    const k = new Date(now).toLocaleDateString('en-CA', { timeZone: 'America/New_York' });
+    if (!S.dqsDayV || S.dqsDayV.k !== k) {
+      let v = null;
+      try { v = JSON.parse(localStorage.getItem(DQS_LS) || 'null'); } catch (_) {}
+      S.dqsDayV = v && v.k === k ? v : { k, sessions: 0, copies: 0, orbs: 0, loss: 0, net: 0, lastAt: 0 };
+    }
+    return S.dqsDayV;
+  }
+  function dqsDaySave() { try { localStorage.setItem(DQS_LS, JSON.stringify(S.dqsDayV)); } catch (_) {} }
+
+  function dqsModKey(mods) {
+    const a = Array.isArray(mods) ? mods : [];
+    return DQS_MOD_ORDER.filter((m) => a.includes(m)).join('+');
+  }
+  function dqsModLabel(mods) {
+    const a = Array.isArray(mods) ? DQS_MOD_ORDER.filter((m) => mods.includes(m)) : [];
+    return a.length ? a.map((m) => DQS_MOD_LABELS[m] || m).join(' · ') : 'Standard';
+  }
+  function dqsQuickSellOrbs(c) {
+    if (!c || c.artistCopy || c.valueless || c.unsellable) return 0;
+    const direct = Number(c.sellValue ?? c.quickSell ?? c.quickSellValue);
+    if (Number.isFinite(direct) && direct > 0) return Math.round(direct);
+    const v = sellPrice(c);
+    return Number.isFinite(v) && v > 0 ? Math.round(v) : 0;
+  }
+  function dqsRate(now = Date.now()) {
+    try {
+      const o = aucOrderRate(now);
+      if (o && Number.isFinite(o.r) && o.r > 0) return o.r;
+      const s = aucSafeRate();
+      return Number.isFinite(s) && s > 0 ? s : 0;
+    } catch (_) { return 0; }
+  }
+  function dqsTargetOrbs(now = Date.now()) {
+    let base = 3250;
+    try {
+      const sp = ORD_SPECS.find((q) => q.id === 'leg-icon');
+      const fp = sp ? ordFillPrice(sp, now) : 0;
+      if (Number.isFinite(fp) && fp >= 2000 && fp <= 8000) base = Math.round(fp);
+    } catch (_) {}
+    if (!(S.dqsCushion >= 80 && S.dqsCushion <= 280)) S.dqsCushion = Math.round(rnd(80, 280));
+    let keep = 0;
+    try { keep = Math.max(0, Math.round(ordKeep() || 0)); } catch (_) { keep = Math.max(0, Number(cfg.reserve) || 0); }
+    const target = base + S.dqsCushion + keep;
+    return { target, base, cushion: S.dqsCushion, reserve: keep };
+  }
+  function dqsListedUidSet() {
+    const set = new Set();
+    try {
+      const selling = (S.aucMine && !S.aucMine.bad && Array.isArray(S.aucMine.selling)) ? S.aucMine.selling : [];
+      for (const a of selling) {
+        if (!a || (a.status && a.status !== 'open')) continue;
+        if (a.uid) set.add(String(a.uid));
+        if (a.card && a.card.uid) set.add(String(a.card.uid));
+      }
+    } catch (_) {}
+    try {
+      const open = (S.mine && !S.mine.bad && Array.isArray(S.mine.open)) ? S.mine.open : [];
+      for (const o of open) {
+        if (!o || (o.status && o.status !== 'open')) continue;
+        if (o.uid) set.add(String(o.uid));
+        if (Array.isArray(o.uids)) for (const u of o.uids) if (u) set.add(String(u));
+      }
+    } catch (_) {}
+    try { if (S.aucLive && S.aucLive.uid) set.add(String(S.aucLive.uid)); } catch (_) {}
+    return set;
+  }
+  function dqsCardMarketVal(c, ctx) {
+    if (!c) return 0;
+    const direct = Number(c.soldPrice ?? c.marketValue ?? c.estValue);
+    if (Number.isFinite(direct) && direct > 0) return direct;
+    let item = null;
+    try { item = itemKeyOf(c); } catch (_) {}
+    if (!item && c.key != null) item = 'plain|' + c.key + '|' + dqsModKey(c.modifiers) + '|' + (Number(c.series) > 0 ? Number(c.series) : 1);
+    if (!item) return 0;
+    try {
+      const pxMap = (ctx && ctx.px) || aucPx();
+      const p = pxMap && typeof pxMap.get === 'function' ? pxMap.get(item) : (pxMap ? pxMap[item] : null);
+      if (p) {
+        if (p.sales > 0 && Number(p.sold) > 0) return Number(p.sold);
+        if (Number(p.est) > 0) return Number(p.est);
+      }
+    } catch (_) {}
+    try {
+      const qm = (ctx && ctx.qm) || aucQuoteMem();
+      const q = qm && qm[item];
+      if (q) {
+        if (q.sales > 0 && Number(q.sold) > 0) return Number(q.sold);
+        if (Number(q.est) > 0) return Number(q.est);
+      }
+    } catch (_) {}
+    return 0;
+  }
+  // Fail-closed protection check for deep-spare quick-selling.
+  function dqsProtectReason(c, ctx = null) {
+    if (!c || typeof c !== 'object') return 'unverifiable card';
+    if (!c.uid || !c.key || !c.name || !c.rarity) return 'missing card fields';
+    if (String(c.key) === AUC_NEVER_KEY) return 'Zorin';
+    if (c.rarity === 'legendary' || c.rarity === 'mythic' || c.rarity === 'impossible') return 'Legendary/Mythic/Supreme';
+    const baseProt = protectReason(c);
+    if (baseProt) return baseProt;
+    if (c.held || c.locked || c.cantSell || c.listed || c.onMarket || c.inAuction || c.inTrade) return 'held/listed';
+    if (S.gone && S.gone.has(c.uid)) return 'already gone';
+    const listedUids = ctx && ctx.listedUids ? ctx.listedUids : dqsListedUidSet();
+    if (listedUids.has(String(c.uid))) return 'listed on auction/exchange';
+    const mv = dqsCardMarketVal(c, ctx);
+    if (mv >= DQS_AUC_VAL_FLOOR) return 'auction-eligible (>=' + DQS_AUC_VAL_FLOOR + 'o)';
+    const qs = dqsQuickSellOrbs(c);
+    if (!(qs > 0)) return 'zero quick-sell orbs';
+    const sc = copyScore(c);
+    if (!(Number.isFinite(sc) && sc > 0)) return 'unverifiable score';
+    return null;
+  }
+  function dqsMineKnown() {
+    if (S.mine && !S.mine.bad && Array.isArray(S.mine.open)) return true;
+    try { const m = aucMineRef(); return !!(m && !m.bad && Array.isArray(m.open)); } catch (_) { return false; }
+  }
+  function dqsShouldRun(now = Date.now()) {
+    const tgt = dqsTargetOrbs(now);
+    const r = dqsRate(now);
+    const bal = balance();
+    if (cfg.deepQuickSell === false) return { ok: false, why: 'disabled', need: 0, target: tgt.target, r, bal };
+    if (!cfg.running) return { ok: false, why: 'paused', need: 0, target: tgt.target, r, bal };
+    try { if (restGate(now)) return { ok: false, why: 'overnight rest', need: 0, target: tgt.target, r, bal }; } catch (_) {}
+    try { if (breakGate(now)) return { ok: false, why: 'away break', need: 0, target: tgt.target, r, bal }; } catch (_) {}
+    if (now < (S.dqsPausedUntil || 0)) return { ok: false, why: 'circuit breaker (' + fmtDur(S.dqsPausedUntil - now) + ')', need: 0, target: tgt.target, r, bal };
+    if (now < (S.dqsCooldownUntil || 0)) return { ok: false, why: 'cooldown (' + fmtDur(S.dqsCooldownUntil - now) + ')', need: 0, target: tgt.target, r, bal };
+    if (!S.colKnown || !Array.isArray(S.ownedCards) || S.colSuspect) return { ok: false, why: 'collection not ready', need: 0, target: tgt.target, r, bal };
+    if (!dqsMineKnown()) return { ok: false, why: 'waiting on orders state', need: 0, target: tgt.target, r, bal };
+    if (ordLegIconOpen()) return { ok: false, why: 'waiting on open leg-icon order', need: 0, target: tgt.target, r, bal };
+    if (!(r > 0)) return { ok: false, why: 'reinvestment rate unknown', need: 0, target: tgt.target, r: 0, bal };
+    const day = dqsDay(now);
+    if (day.sessions >= DQS_DAILY_MAX_SESSIONS) return { ok: false, why: 'daily session cap (' + day.sessions + '/' + DQS_DAILY_MAX_SESSIONS + ')', need: 0, target: tgt.target, r, bal };
+    if (bal == null || !Number.isFinite(bal)) return { ok: false, why: 'wallet unknown', need: 0, target: tgt.target, r, bal };
+    const need = Math.ceil(tgt.target - bal);
+    if (need <= 0) return { ok: false, why: 'topped up', need: 0, target: tgt.target, r, bal };
+    return { ok: true, why: 'top-up needed', need, target: tgt.target, r, bal };
+  }
+  // Exact per-copy stack recounting planner: sorts eligible spares ascending by marginal_pts / qsOrbs < 0.80 * R.
+  function dqsPlanBatch(needOrbs, r, opts = {}) {
+    const cards = Array.isArray(opts.cards) ? opts.cards : (Array.isArray(S.ownedCards) ? S.ownedCards : []);
+    const margin = Number(opts.margin) > 0 ? Number(opts.margin) : DQS_EV_MARGIN;
+    const maxCopies = Number(opts.maxCopies) > 0 ? Number(opts.maxCopies) : DQS_SESSION_MAX_COPIES;
+    const maxRows = Number(opts.maxRows) > 0 ? Number(opts.maxRows) : DQS_SESSION_MAX_ROWS;
+    const empty = { rows: [], copies: 0, orbs: 0, loss: 0, netEst: 0, totalEligibleCopies: 0, totalEligibleOrbs: 0, r: r || 0, needOrbs: Math.max(0, needOrbs || 0), cutoff: (r || 0) * margin };
+    if (!(r > 0) || !(needOrbs > 0) || !cards.length) return empty;
+    const cutoff = margin * r;
+    const ctx = {
+      listedUids: opts.listedUids || dqsListedUidSet(),
+      px: opts.px || aucPx(),
+      qm: opts.qm || aucQuoteMem(),
+    };
+    const groups = new Map();
+    const rowOwned = new Map();
+    for (const c of cards) {
+      if (!c || !c.key || !c.rarity) continue;
+      const pk = versionKey(c);
+      let arr = groups.get(pk);
+      if (!arr) { arr = []; groups.set(pk, arr); }
+      arr.push(c);
+      const rk = String(c.key) + '|' + c.rarity + '|' + dqsModKey(c.modifiers) + '|' + (c.series ?? 1);
+      rowOwned.set(rk, (rowOwned.get(rk) || 0) + 1);
+    }
+    const candidates = [];
+    for (const [, arr] of groups) {
+      if (arr.length < 2) continue;   // ALWAYS keep at least 1 copy of every print
+      const sorted = arr.slice().sort((a, b) => (copyScore(b) - copyScore(a)) || String(a.mintedAt || '').localeCompare(String(b.mintedAt || '')));
+      for (let i = sorted.length - 1; i >= 1; i--) {
+        const c = sorted[i];
+        if (dqsProtectReason(c, ctx)) continue;
+        const pos = i + 1;
+        const base = copyScore(c);
+        const dpts = base / Math.sqrt(pos);
+        const qs = dqsQuickSellOrbs(c);
+        if (!(qs > 0)) continue;
+        const cost = dpts / qs;
+        if (!(cost < cutoff)) continue;
+        const mods = dqsModKey(c.modifiers);
+        const series = c.series ?? 1;
+        const rowKey = String(c.key) + '|' + c.rarity + '|' + mods + '|' + series;
+        let item = null;
+        try { item = itemKeyOf(c); } catch (_) {}
+        candidates.push({ c, uid: c.uid, key: String(c.key), name: c.name, rarity: c.rarity, mods, modLabel: dqsModLabel(c.modifiers), rarLabel: DQS_RAR_LABELS[c.rarity] || c.rarity, series, rowKey, item, pos, dpts, orbs: qs, cost });
+      }
+    }
+    candidates.sort((a, b) => (a.cost - b.cost) || (b.orbs - a.orbs) || a.key.localeCompare(b.key) || (b.pos - a.pos));
+    const totalEligibleCopies = candidates.length;
+    const totalEligibleOrbs = candidates.reduce((s, x) => s + x.orbs, 0);
+    const byRow = new Map();
+    let copies = 0, orbs = 0, loss = 0;
+    for (const x of candidates) {
+      if (orbs >= needOrbs) break;
+      if (copies >= maxCopies) break;
+      let row = byRow.get(x.rowKey);
+      if (!row) {
+        if (byRow.size >= maxRows) continue;
+        const totalOwned = rowOwned.get(x.rowKey) || 0;
+        if (totalOwned < 2) continue;
+        row = { rowKey: x.rowKey, key: x.key, name: x.name, rarity: x.rarity, mods: x.mods, modLabel: x.modLabel, rarLabel: x.rarLabel, series: x.series, item: x.item, totalOwned, qty: 0, orbs: 0, loss: 0, maxCost: 0, uids: [] };
+        byRow.set(x.rowKey, row);
+      }
+      if (row.qty >= row.totalOwned - 1) continue;   // HARD INVARIANT: never sell the last copy of a row
+      row.qty++;
+      row.orbs += x.orbs;
+      row.loss += x.dpts;
+      if (x.cost > row.maxCost) row.maxCost = x.cost;
+      row.uids.push(x.uid);
+      copies++;
+      orbs += x.orbs;
+      loss += x.dpts;
+    }
+    const rows = [...byRow.values()];
+    return { rows, copies, orbs, loss, netEst: orbs * r - loss, totalEligibleCopies, totalEligibleOrbs, r, needOrbs, cutoff };
+  }
+
+  // Match a planned item to its EXACT DOM row in Collection list view (fail-closed on any mismatch or ambiguity).
+  function dqsMatchDomRow(rowEls, item) {
+    if (!rowEls || !item) return null;
+    const norm = (x) => String(x || '').replace(/\s+/g, ' ').trim().toLowerCase();
+    const wantName = norm(item.name);
+    const wantMod = norm(item.modLabel);
+    const wantRar = norm(item.rarLabel);
+    const matches = [];
+    for (const el of rowEls) {
+      if (!el || el.getAttribute('role') !== 'row') continue;
+      if (el.querySelector('span') && !el.querySelector('button')) continue;
+      const bEl = el.querySelector('button b');
+      if (!bEl || norm(txt(bEl)) !== wantName) continue;
+      const stepperMore = el.querySelector('button[aria-label="More"]');
+      const outEl = el.querySelector('output[aria-label="Selling"]');
+      if (!stepperMore || !outEl) continue;
+      if (el.querySelector('[aria-label="Locked"]') || /\bLocked\b/i.test(txt(el))) continue;
+      const rowText = norm(txt(el));
+      const smallEl = el.querySelector('button small');
+      const smallText = smallEl ? norm(txt(smallEl)) : '';
+      const hasRar = smallText ? smallText.includes(wantRar) : rowText.includes(wantRar);
+      if (!hasRar) continue;
+      let verOk = false;
+      if (smallText) {
+        const verPart = smallText.split('·').slice(0, -1).join('·').trim();
+        verOk = verPart === wantMod;
+      } else {
+        verOk = rowText.includes(wantMod);
+      }
+      if (!verOk) continue;
+      const ownMatch = /[×x]\s*([\d,]+)/i.exec(txt(el));
+      const domOwned = ownMatch ? Number(ownMatch[1].replace(/,/g, '')) : NaN;
+      if (!(Number.isFinite(domOwned) && domOwned >= 2)) continue;
+      matches.push({ el, domOwned, stepperMore, outEl });
+    }
+    if (matches.length !== 1) return null;
+    return matches[0];
+  }
+
+  async function goCollection() {
+    if (location.pathname === '/collection' || location.pathname.startsWith('/collection/')) return true;
+    const a = navLink(/^Collection$/);
+    if (!a) return false;
+    await pause(350, 750);
+    await hpress(a);
+    return !!(await waitFor(() => (location.pathname === '/collection' || location.pathname.startsWith('/collection/')) && document.querySelector('input[type="search"], button[aria-label="Sell"]'), 10000));
+  }
+
+  // Pure UI-driven execution of a verified deep-spare quick-sell batch via Collection -> Sell -> Sell custom.
+  async function dqsExecuteBatch(plan) {
+    if (!plan || !plan.rows || !plan.rows.length || !(plan.copies > 0)) return { ok: false, why: 'empty plan', sold: 0, amount: 0 };
+    S.dqsBusy = true;
+    S.mktAway = true;
+    let selectedCopies = 0, selectedOrbs = 0, selectedLoss = 0;
+    const selectedRows = [];
+    const allowedUids = new Set();
+    const allowedKeys = new Set();
+    const allowedItems = new Set();
+    try {
+      setStatus('Deep quick-sell: opening Collection (' + plan.copies + ' spares, ~' + plan.orbs.toLocaleString() + 'o)…', 'work');
+      if (agreeGate()) return { ok: false, why: 'agree gate active', sold: 0, amount: 0 };
+      if (!(await goCollection())) return { ok: false, why: 'could not open Collection', sold: 0, amount: 0 };
+      await pause(450, 900);
+      if (agreeGate()) return { ok: false, why: 'agree gate active', sold: 0, amount: 0 };
+
+      const sellMenuBtn = document.querySelector('button[aria-label="Sell"]') || byText(document, 'button', /^Sell$/);
+      if (!usable(sellMenuBtn)) return { ok: false, why: 'Sell menu button not found', sold: 0, amount: 0 };
+      await hpress(sellMenuBtn);
+      const customOpt = await waitFor(() => byText(document, 'button, [role="menuitem"], [role="option"]', /Sell custom/i), 4000);
+      if (!usable(customOpt)) return { ok: false, why: 'Sell custom option not found', sold: 0, amount: 0 };
+      await pause(200, 480);
+      await hpress(customOpt);
+
+      const searchInp = await waitFor(() => document.querySelector('input[type="search"]'), 6000);
+      if (!searchInp) return { ok: false, why: 'Collection search input not found', sold: 0, amount: 0 };
+      await waitFor(() => document.querySelector('[role="table"] [role="row"]'), 6000);
+      await pause(300, 650);
+
+      for (const item of plan.rows) {
+        passGuard();
+        if (agreeGate()) return { ok: false, why: 'agree gate active', sold: 0, amount: 0 };
+        const typed = await htype(searchInp, item.name);
+        if (!typed) { warn('deep quick-sell: search input mismatch for ' + item.name + ', skipping row'); continue; }
+        await pause(380, 780);
+        const matched = await waitFor(() => {
+          const rows = $$('[role="table"] [role="row"]');
+          return dqsMatchDomRow(rows, item);
+        }, 3500);
+        if (!matched) { warn('deep quick-sell: row mismatch or locked for ' + item.name + ' (' + item.modLabel + ' ' + item.rarLabel + '), skipping'); continue; }
+
+        const safeQty = Math.min(item.qty, matched.domOwned - 1);
+        if (!(safeQty > 0)) continue;
+
+        const howGroup = matched.el.querySelector('[role="group"][aria-label="How"]');
+        if (howGroup) {
+          const sellNowBtn = byText(howGroup, 'button', /^Sell now$/i);
+          if (!sellNowBtn) { warn('deep quick-sell: missing Sell now button for ' + item.name + ', skipping'); continue; }
+          if (sellNowBtn.getAttribute('aria-pressed') !== 'true') {
+            await hpress(sellNowBtn);
+            await sleep(rnd(120, 260));
+            if (sellNowBtn.getAttribute('aria-pressed') !== 'true') {
+              warn('deep quick-sell: could not switch ' + item.name + ' to Sell now, skipping');
+              continue;
+            }
+          }
+        }
+
+        let curQty = Number(txt(matched.outEl).replace(/[^\d]/g, '')) || 0;
+        let stepFails = 0;
+        while (curQty < safeQty && stepFails < 4) {
+          passGuard();
+          if (matched.stepperMore.disabled) break;
+          await hpress(matched.stepperMore);
+          await sleep(rnd(80, 190));
+          const nextQty = Number(txt(matched.outEl).replace(/[^\d]/g, '')) || 0;
+          if (nextQty > curQty) { curQty = nextQty; stepFails = 0; } else { stepFails++; await sleep(150); }
+        }
+        if (curQty <= 0) continue;
+        const frac = curQty / item.qty;
+        selectedCopies += curQty;
+        selectedOrbs += Math.round(item.orbs * frac);
+        selectedLoss += item.loss * frac;
+        selectedRows.push({ item, qty: curQty });
+        for (const u of item.uids.slice(0, curQty)) allowedUids.add(u);
+        allowedKeys.add(item.key);
+        if (item.item) allowedItems.add(item.item);
+      }
+
+      if (selectedCopies <= 0) return { ok: false, why: 'no rows matched safely', sold: 0, amount: 0 };
+
+      const actionSellBtn = await waitFor(() => {
+        const b = $$('button').find((x) => /^Sell\s+(\d[\d,]*\s+)?for\b/i.test(txt(x)) && !x.disabled);
+        return b && usable(b) ? b : null;
+      }, 6000);
+      if (!actionSellBtn) return { ok: false, why: 'actionbar Sell button unavailable', sold: 0, amount: 0 };
+
+      await pause(300, 700);
+      await hpress(actionSellBtn);
+
+      const dlg = await waitFor(() => $$('[role="alertdialog"], [role="dialog"]').find((d) => byText(d, 'button', /^Cancel$/) && byText(d, 'button', /^Sell\b/i)), 5000);
+      if (!dlg) return { ok: false, why: 'confirm modal did not open', sold: 0, amount: 0 };
+
+      const qsChoice = byText(dlg, 'button, [role="radio"], [role="tab"], label', /^Quick sell$/i);
+      if (qsChoice) {
+        await pause(180, 380);
+        await hpress(qsChoice);
+        await sleep(rnd(150, 300));
+      }
+
+      const confirmBtn = await waitFor(() => {
+        const b = byText(dlg, 'button', /^Sell(\s+[\d,]+)?$/i);
+        return b && !b.disabled && usable(b) ? b : null;
+      }, 4500);
+      if (!confirmBtn) return { ok: false, why: 'confirm Sell button stayed locked', sold: 0, amount: 0 };
+
+      await pause(260, 560);
+      const seqBefore = S.sellSeq || 0;
+      const snSeqBefore = S.sellNowSeq || 0;
+      const balBefore = balance();
+      S.sellArm = { deep: true, until: Date.now() + 25000, maxCopies: selectedCopies, allowedUids, allowedKeys, allowedItems };
+      await hpress(confirmBtn);
+
+      await waitFor(() => (S.sellSeq || 0) > seqBefore || (S.sellNowSeq || 0) > snSeqBefore, 12000);
+      await sleep(rnd(400, 800));
+
+      const ls = S.lastSell;
+      const gotSell = (S.sellSeq || 0) > seqBefore && ls && ls.ok;
+      const soldUids = gotSell && Array.isArray(ls.sold) ? ls.sold : [];
+      let soldCount = soldUids.length;
+      let amount = gotSell ? (Number(ls.amount) || 0) : 0;
+      const balAfter = balance();
+      if (!soldCount && balBefore != null && balAfter != null && balAfter > balBefore) {
+        amount = Math.max(amount, Math.round(balAfter - balBefore));
+        soldCount = selectedCopies;
+      }
+      if (!(soldCount > 0) && !(amount > 0)) {
+        return { ok: false, why: (ls && ls.error) || 'sale did not confirm', sold: 0, amount: 0 };
+      }
+
+      const toForget = soldUids.length ? soldUids : [...allowedUids].slice(0, soldCount);
+      let actualLoss = 0;
+      if (soldUids.length) {
+        for (const u of soldUids) {
+          const c = Array.isArray(S.ownedCards) ? S.ownedCards.find((x) => x && x.uid === u) : null;
+          if (c) { const g = versionKey(c), n = S.verCount.get(g) || 1; actualLoss += copyScore(c) / Math.sqrt(Math.max(1, n)); }
+          forgetCopy(u);
+        }
+      } else {
+        actualLoss = selectedLoss * Math.min(1, soldCount / Math.max(1, selectedCopies));
+        for (const u of toForget) forgetCopy(u);
+      }
+      if (actualLoss <= 0) actualLoss = selectedLoss;
+
+      try { ledSale(amount, actualLoss, 'deep quick-sell'); } catch (_) {}
+      const day = dqsDay();
+      day.sessions = (day.sessions || 0) + 1;
+      day.copies = (day.copies || 0) + soldCount;
+      day.orbs = (day.orbs || 0) + amount;
+      day.loss = (day.loss || 0) + actualLoss;
+      day.net = (day.net || 0) + (amount * plan.r - actualLoss);
+      day.lastAt = Date.now();
+      dqsDaySave();
+
+      if (soldCount < selectedCopies) {
+        warn('deep quick-sell partial sale: ' + soldCount + '/' + selectedCopies + ' copies sold (+' + amount.toLocaleString() + 'o); marking collection stale');
+        markCollectionStale('deep quick-sell partial sale');
+      }
+      log('deep quick-sell: sold ' + soldCount + ' spares (+' + amount.toLocaleString() + ' orbs, -' + Math.round(actualLoss).toLocaleString() + ' pts, est +' + Math.round(amount * plan.r - actualLoss).toLocaleString() + ' net pts)');
+      return { ok: true, why: 'sold', sold: soldCount, amount, loss: actualLoss, net: amount * plan.r - actualLoss, selectedCopies };
+    } catch (e) {
+      if (e && e.passAborted) throw e;
+      return { ok: false, why: e && e.message ? e.message : String(e), sold: 0, amount: 0 };
+    } finally {
+      S.sellArm = null;
+      try {
+        const cb = confirmBox();
+        if (cb) { const cx = byText(cb, 'button', /^Cancel$/); if (cx) await hpress(cx); }
+        const clr = byText(document, 'button', /^Clear$/);
+        if (clr && usable(clr)) await hpress(clr);
+      } catch (_) {}
+      try { await goHome(); } catch (_) {}
+      S.mktAway = false;
+      S.dqsBusy = false;
+    }
+  }
+
+  async function maybeDeepQuickSell(now = Date.now()) {
+    const chk = dqsShouldRun(now);
+    if (!chk.ok) return 0;
+    const plan = dqsPlanBatch(chk.need, chk.r);
+    if (!plan.rows.length || !(plan.copies > 0)) {
+      S.dqsNoCandsAt = now;
+      return 0;
+    }
+    const res = await dqsExecuteBatch(plan);
+    if (res.ok) {
+      S.dqsFails = 0;
+      const bal = balance();
+      if (bal != null && bal >= chk.target) {
+        S.dqsCooldownUntil = Date.now() + rnd(DQS_SESSION_COOLDOWN_MS[0], DQS_SESSION_COOLDOWN_MS[1]);
+        S.dqsCushion = 0;
+        try { ordWakeOnFunds(); } catch (_) {}
+      } else {
+        S.dqsCooldownUntil = Date.now() + rnd(20e3, 45e3);
+      }
+      paint();
+      return rnd(1200, 2400);
+    }
+    S.dqsFails = (S.dqsFails || 0) + 1;
+    warn('deep quick-sell failed (' + S.dqsFails + '/' + DQS_CB_MAX_FAILS + '): ' + res.why);
+    if (S.dqsFails >= DQS_CB_MAX_FAILS) {
+      S.dqsPausedUntil = Date.now() + DQS_CB_PAUSE_MS;
+      warn('deep quick-sell circuit breaker tripped — pausing for 45 min');
+    } else {
+      S.dqsCooldownUntil = Date.now() + rnd(90e3, 180e3);
+    }
+    paint();
+    return rnd(2000, 4000);
+  }
+
+  function dqsStatusShort(now = Date.now()) {
+    const chk = dqsShouldRun(now);
+    if (chk.ok) return 'Ready (need ' + chk.need.toLocaleString() + 'o to ~' + chk.target.toLocaleString() + 'o)';
+    return chk.why;
+  }
 
   // ───── v10.6: auctions — ceiling bidder, auction "Buy now" as a save-buyer source, gain-only seller (David, Dec 15 2026: max points) ─────
   // Everything goes through the site's own Market → Auctions UI (tiles, the auction window, its Bid / Buy now buttons and confirm boxes,
@@ -6139,6 +6656,7 @@
     tgtCheck();
     if (S.tgt && S.tgt.wake && cfg.market) { S.phase = { what: 'the Exchange (after the rest)', at: Date.now() }; const r = S.tgt.src === 'auction' ? await maybeAuction() : await maybeMarket(); if (r) return r; }
     if (cfg.sell) { const r = await maybeSell(); if (r) return r; }
+    if (cfg.deepQuickSell !== false) { S.phase = { what: 'deep spare quick-sell', at: Date.now() }; const r = await maybeDeepQuickSell(); if (r) return r; }
     windfallWake();   // v12.6: a sale / claim jump moves the next market visits up
     mfShortenBackoff();   // v12.4: high spendable balance -> market visits come sooner
     ordWakeOnFunds();   // v12.5: the top order is funded -> visit within ~0.5-2 min
@@ -6477,6 +6995,7 @@
         `Status: ${S.status || '-'} | Running: ${!!cfg.running} | PaidPacks: ${cfg.noPaidPacks === false ? 'ON' : 'OFF'}`,
         `Buy Orders: ${openOrd} open | Primary: ${ordPrimarySpec()?.id || '-'} | Secondary: ${ordSecondarySpec()?.id || '-'}`,
         `Auctions: ${aucOpen}/4 open`,
+        `Deep Quick-Sell: ${cfg.deepQuickSell !== false ? 'ON' : 'OFF'} | Today: ${dqsDay().copies} sold (${dqsDay().sessions}/${DQS_DAILY_MAX_SESSIONS} sessions), +${dqsDay().orbs.toLocaleString()} orbs, +${Math.round(dqsDay().net).toLocaleString()} net pts | ${dqsStatusShort()}`,
         ...(d ? [`Today: net ${Math.round((d.pts || 0) - (d.loss || 0)).toLocaleString()} pts, ${Math.round(d.spent || 0).toLocaleString()} orbs spent`] : []),
         `Recent log:`,
         ...(S.uiLog || []).slice(0, 12).map((e) => `  [${new Date(e.t).toTimeString().slice(0, 8)}][${e.cat}] ${e.msg}`)
@@ -6648,6 +7167,10 @@
       <div class="ch"><h4>Auction Seller</h4><span class="chip" data-aucbadge>Proven first</span></div>
       <div class="auc-line" data-aucintel></div>
     </div>
+    <div class="card">
+      <div class="ch"><h4>Deep Spare Quick-Sell</h4><span class="chip" data-dqsbadge>Idle</span></div>
+      <div class="auc-line" data-dqsintel></div>
+    </div>
     <details data-led open><summary>Today: Points &amp; Orbs Breakdown</summary><div data-ledgr style="margin-top:5px"></div></details>
     <details data-details-extra><summary>Packs, Collection &amp; Market Checks</summary>
       <div style="margin-top:6px">
@@ -6687,6 +7210,7 @@
       <label class="tg-row"><span>Keep Mythic &amp; Supreme</span><input type="checkbox" data-c="protectHigh"></label>
       <label class="tg-row"><span>Also sell older spares</span><input type="checkbox" data-c="sellOlder"></label>
       <label class="tg-row"><span>Sell spares for leg-icon orders</span><input type="checkbox" data-c="sellOrbVal"></label>
+      <label class="tg-row"><span>Deep spare quick-sell</span><input type="checkbox" data-c="deepQuickSell"></label>
     </div>
     <details data-adv><summary>Advanced Pack &amp; Signed Overrides</summary>
       <div class="row"><label class="fl">Pack value<select data-c="goal"><option value="points">Leaderboard points / orb</option><option value="mix">Auto mix (points + new/rare)</option></select></label></div>
@@ -6772,6 +7296,7 @@
     sh.addEventListener('change', () => { cfg.protectHigh = sh.checked; save(); });
     so.addEventListener('change', () => { cfg.sellOlder = so.checked; S.olderQueued = false; save(); });
     { const sov = q('sellOrbVal'); if (sov) { sov.checked = !!cfg.sellOrbVal; sov.addEventListener('change', () => { cfg.sellOrbVal = sov.checked; S.queue = []; S.queued.clear(); S.olderQueued = false; save(); log('sell for leg-icon orders →', cfg.sellOrbVal ? 'ON' : 'OFF'); paint(); }); } }
+    { const dqs = q('deepQuickSell'); if (dqs) { dqs.checked = cfg.deepQuickSell !== false; dqs.addEventListener('change', () => { cfg.deepQuickSell = dqs.checked; if (cfg.deepQuickSell) { S.dqsFails = 0; S.dqsPausedUntil = 0; S.dqsCooldownUntil = 0; } save(); log('deep spare quick-sell →', cfg.deepQuickSell ? 'ON' : 'OFF'); paintSoon(); wake?.(); }); } }
     { const snc = q('sellNow'); if (snc) { snc.checked = cfg.sellNow !== false; snc.addEventListener('change', () => { cfg.sellNow = snc.checked; if (snc.checked) { S.sellNowOffUntil = 0; S.sellNowFails = 0; } save(); log('sell to buy orders →', cfg.sellNow ? 'ON' : 'OFF'); }); } }
     // v13.0.1: clicks change the panel instantly and never run the heavy data refresh inside the click handler;
     // the refresh runs right after the click has been painted (setTimeout 0), coalesced if several clicks arrive together.
@@ -6989,6 +7514,14 @@
     set('aucsub', `${aucD.lists || 0}/4 listed today`);
     const aucCands = uiAucTop(now);   // v13.0.1: cached; the 66k-card scan runs off the paint path
     const topA = aucCands[0];
+    { const dqsD = dqsDay(now), dqsChk = dqsShouldRun(now), db = h.querySelector('[data-dqsbadge]');
+      if (db) {
+        const lab = cfg.deepQuickSell === false ? 'OFF' : dqsChk.ok ? 'Top-up ready' : /open leg-icon/i.test(dqsChk.why) ? 'Order open' : /circuit/i.test(dqsChk.why) ? 'Paused' : 'Idle';
+        db.textContent = lab;
+        db.className = 'chip ' + (dqsChk.ok ? 'good' : /circuit/i.test(dqsChk.why) ? 'warn' : '');
+      }
+      html('[data-dqsintel]', 'Today: <b>' + dqsD.copies.toLocaleString() + '</b> sold (' + dqsD.sessions + '/' + DQS_DAILY_MAX_SESSIONS + ') · <b>+' + dqsD.orbs.toLocaleString() + 'o</b> · <b>+' + Math.round(dqsD.net).toLocaleString() + ' net pts</b><br>' + esc(dqsStatusShort(now)));
+    }
     html('[data-aucintel]', topA
       ? `${esc(aucRungLine())}<br>Top: <b>${esc(aucCandLabel(topA))}</b> · ${aucInBand(topA) ? 'in band' : 'below band'} · ${aucCandVal(topA)} · ${aucCandPts(topA)} · T${topA.dem} (${topA.opp ? topA.opp.toFixed(1) : '?'} o/pt)`
       : `${esc(aucRungLine())}<br>No card worth a listing slot right now (needs ≥ 500o value and ≥ +150 net pts) · ${aucOpen}/4 open`);
@@ -7033,7 +7566,7 @@
     window.__gdao = { ordFreeBal, ordNearCapFallback, ordLegIconOpen, ordFallbackBlocked, ordFallbackStatus, ordPlan, ordMultiCap, ordOpenIn, ordOpenN, aucOrderRate, aucSafeRate, aucDemand, aucDemTier, aucRankDemand, aucDemNoteAuc, aucDemNoteSales, aucDem, aucMinStart, aucGainOk, aucPickTile, aucTileKind, exLegIconSkip, claimPhase, claimOrbs, aucKeyCanon, aucKeySame, aucEffKey, aucSiteItems, aucNoteSiteItems, aucSkipToday, vinKeepForQuote, aucSellOne, aucSellPool, aucSellCandsQ, ordOpenN, ordOpenFor, sellOrbValDry, capLeftMs, hDelay, humanSlack, visitOk, visitNote, ordLegIconLeft, maybeSell, ordFillsFast, sellLossOk, ordFillTimed, ordFillStats, ordSink, sellDest, aucSafeRate, ordWakeOnFunds, mfOrdersHold, ordBestSpec, aucOverflowNeed, aucCeil, aucMineRef, aucOrderKeep, ordFillPrice, ordGatePrice, ordLine, ordLineAdj, ordSeen, ORD_FILL_DEFAULT, ordNeedPpo, mktDay, mfHighBal, ordDayOff, sellNowPick, sellNowOne, onSellNowResponse, isVintageCopy, vinTradeIn, vinKeepPts, vinFlags, vinLines, vinMult, aucSellPool, protectReason, readViewer, mfOrdersUnread, mfCapImminent, mfPassNeeded, mfPassBeforePacks, mfShortenBackoff, maybeOrders, maybeMarket, maybeAuction, ledObserve, ledArmSnap, PT_FORMULA, ledForget, ledEvent, ledHold, ledFee, ledSale, ledSold, ledUnsold, ledDay, ledTick, ledBreakdown, ledHtml, ledHeld, ledOrdersSeen, ledResetPts, pointsToday, onLoaderUpdated, confirmUnknownUpdate, maybeClearUpdateGuard, applyRemoteVersion, onMine, signedRunFactor, soleOk, readViewer, aucCeil, aucCandidates, aucBnEntry, aucPending, aucListFee, aucNet, aucGainOk, aucMinStart, aucSellProtect, aucSellCands, aucDay, aucSellMem, aucLiveInit, aucLines, onAucList, onAucDetail, onAucMine, maybeAuction, aucNow, AUC_DAY_BIDS, AUC_DAY_WINS, AUC_DAY_ORBS, AUC_CEIL_MAX, tgtAwakeMs, tgtRestMark, step, tgtCheck, tgtArmEval, tgtArm, tgtDisarm, tgtLoad, tgtSave, tgtSane, tgtInit, tgtNeed, tgtLine, tgtFunded, tgtMaxPrice, restWithin, mktKeep, mktBigAt, mktBigSave, ordReleasePlan, maybeRelease, isTradeInControl, MKT_DAY_BUYS, MKT_DAY_ORBS, MKT_BIG, TGT_LS, ORD_DAY_N, ORD_DAY_ORBS, pointsToday, ptsNow, ptDayStart, ptNyToUtc, ptNyParts, PT_LS, restGate, restSizing, restPlanNext, restFinish, restLoad, restSave, restSane, restPct, restActive, restLine, restUrgentClaim, claimPhase, REST_LS, REST_CENTER_H, REST_JITTER_H, maybeOrders, ordEval, ordPlan, ordPrice, ordQty, ordScore, ordCommitted, ordDay, onMine, onSpecQuote, ordReadForm, ordFormOk, ordQuoteOk, ORD_SPECS, ORD_HOLD_MAX, maybeMarket, mktEval, mktParseItem, mktTopTargets, mktTileMods, mktBestPts, mktNeedPpo, marketCandidates, mktCeiling, mktValue, mktDay, onMarketList, apiGet, startAwayBreak, breakGate, breakHeadroomMs, nearCap, capGuardLine, oddsBoosted, hpress, hmove, MOUSE, sellDay, wantsToSell, retryNow, openPaceDelay, balance, SCRIPT_VERSION, VIA_LOADER, cfg, S, stats, verCmp, parseMetaVersion, checkForUpdate, tryReloadNow, isIdle, loadUpd, saveUpd, maybeClearUpdateGuard, updateNotice, UPDATE_URL, UPD_LS, RELOAD_MAX, RELOAD_RETRY_MS, UPDATE_EVERY_MS, SIGNED_POLL_MS, CHANCE_MAX_AGE, inDailyDropWindow, nextSignedDelay, signedPollMinGap, trackReleases, releaseRate, releaseActive, chanceMaxAge, rollChanceEvery, logNormalBetween, openPaceDelay, isSignedPickUrgent, upcomingFromPolls, scheduleFromPolls, maybeRefreshSigned, utcMidnight, nextUtcMidnight, fmtCheckTime, lastCheckTitle, applyRemoteVersion, saveForDecision, orphanReadyText, orphanReadyEntries, maxOrbsInWindow, readyCardOfPick, SAVE_DEFAULT_MS, parseChaseCards, normName, nameMatchesChase, findActiveChase, pickBestPackForTarget, CHASE_ODDS_BAND, pickPaidPackFrom, versionTable, packPointsEV, buildOwnership, ownAdd, marginalGain, printTotalSorted, pointsTable, choosePointsPack, chooseBestPointsPack, chooseAffordablePack, historyEV, fmtEvTable, blendWeights, completionStats, blendWhy, bonusOf, onProgress, pickWhyText, signedOwnedCount, signedPullCard, signedMarginalForEntry, unsignedMarginalForEntry, splitReadySigned, readySignedPerOrb, ownedSignedPerOrb, applyReadySignedValue, applyOwnedSignedValue, DUPE_WEIGHT, NEW_CARD_BONUS, currentPoints, onCollection, isFullCollectionUrl, onPulledForEV, encodeTabs, decodeTabs, contentsStale, crawlContents, maybeSyncCollection, ensureFreshForOpen, PAID_COL_MAX_AGE, PAID_SIGNED_MAX_AGE, SWITCH_MARGIN, EV_FLOOR, copyScore, printKey, reveal, closeDialog, packDialog, selectPack, openBtn, agreeGate, AGREE_ERR_RE, orbCap, capGuardLine, nearCap, ORB_CAP_DEFAULT, inMaintenance, isTradePack, rescaleTabs, tradeInPlan, newShareOf, exchangeCeilings, tradeAdvice, markCollectionStale, onTradeInRead, freePacks, paidPacks, lastPullRows, PACK_PTS, CT_LS };
     Object.assign(window.__gdao, { claimPressure, dealHold, dealBuf, dealExcess, ordPendingNeed, sellDest, sellRate, mktReqMatches, onMarketOrder, tgtBlocksOpen, sleep, passGuard, passResume, PASS_ABORT, hpress, apiGet, tgtOnChange, tgtSaneWhy, tgtLoad, tgtSave, tgtArm, tgtDisarm, tgtCheck, tgtNeed, tgtFunded, tgtInit, markGone, goneFromRequest, batchEnd, sellGainOk, protectReason, batchGate, claimMayProceed, ordSizing, ordGatePrice, pullsMissingFrom, onOpenedCards, forgetCopy, wdDecide, wdTick, WD_STUCK_RE, MKT_MIN_PPO, MKT_EDGE, MKT_RESERVE, MKT_PER_BUY_MAX, versionKey, ordKeep, packInfo, dupMarginal, SELL_MIN_GAIN, SELL_MIN_EDGE, loop });
   }
-  if (typeof window !== 'undefined' && window.__GDAO_TEST__) Object.assign(window.__gdao, { onLoaderUpdated, tryReloadNow, copyDiagText, isIdle, aucInBand, aucBandNow, aucMineMatch, onAucMine, aucSellMem, aucRungLine, aucCandVal, aucCandLabel, aucCandPts, uiAucTop, buildHud, paint, sporadicPick, nonRepeatGap, sporadicOrder, aucEffScore, realRate, ordSpecLeft, ordRankSpecs, ordPrimarySpec, ordSecondarySpec, ordSpecStalled, aucListGapMs, updateTick, directUpdateCheck, applyRemoteVersion, tryReloadNow, ordLegIconStalled, ordLegIconOpenAge, ordPlan, BUY_FLOOR_PPO, buyWaitForCap, mktEval, aucCeil, mfCapImminent, ordNearCapFallback, ordCommitted, ordEval, ORD_SPECS, ordIdleSkip, aucBuyLegIconSkip, aucListDue, ordFillsStalled, ordFillsFast, exLegIconSkip, isPaidPack, paidPacksOff, capSweep, capSweepMode, capSweepNeed, capSweepMissed, mktSpendBal, packBal, marketOnlyStep, windfallWake, ordBookAt, ordBookProbe, open, maybeSell, aucPending, ordBeatsTarget, dealHoldTarget, aucOverflowNeed, aucHasOverflow, aucOrderKeep, aucSnipeKeep, ledEscrowReconcile, aucSnipeWatch, aucBnScan, aucReleasePick, aucBuyBackoff, aucScan, aucExpNet, aucPSell, AUC_PEER_K, aucDay, aucDaySave, mktOrderReserve, ordLastFill, attMarginal, attOptions, attOrderRate, attSupply, attSupplyNote, aucPx, aucPxFill, aucSellCandsQ, aucSellOne, aucWindowNext, AUC_NEVER_KEY, itemKeyOf, aucDecide, aucSellPool, aucSellCands, aucLadder, aucLadderOutcome, aucHoursFor, aucEndOk, aucQuoteMem, aucQuoteFrom, realRate, ordFillPrice, ordQuickFloor, ordStalePick, ordTouch, ordSeen, ordBookMem, ordNeedPpo, ordGatePrice, ordPlan, ordEval, ordSizing, windfall, windfallHeld, mktPerBuyMax, packCal, packCalAdd, packCalMem, ledWallet, ledRefund, ledCredit, mktBestPts, mktEval, regenBal, mktNeedPpo, nearCap });   // v12.1 tests
+  if (typeof window !== 'undefined' && window.__GDAO_TEST__) Object.assign(window.__gdao, { dqsTargetOrbs, dqsRate, dqsQuickSellOrbs, dqsCardMarketVal, dqsProtectReason, dqsShouldRun, dqsPlanBatch, dqsMatchDomRow, dqsExecuteBatch, maybeDeepQuickSell, dqsDay, dqsStatusShort, DQS_EV_MARGIN, DQS_AUC_VAL_FLOOR, DQS_DAILY_MAX_SESSIONS, DQS_SESSION_MAX_COPIES, onLoaderUpdated, tryReloadNow, copyDiagText, isIdle, aucInBand, aucBandNow, aucMineMatch, onAucMine, aucSellMem, aucRungLine, aucCandVal, aucCandLabel, aucCandPts, uiAucTop, buildHud, paint, sporadicPick, nonRepeatGap, sporadicOrder, aucEffScore, realRate, ordSpecLeft, ordRankSpecs, ordPrimarySpec, ordSecondarySpec, ordSpecStalled, aucListGapMs, updateTick, directUpdateCheck, applyRemoteVersion, tryReloadNow, ordLegIconStalled, ordLegIconOpenAge, ordPlan, BUY_FLOOR_PPO, buyWaitForCap, mktEval, aucCeil, mfCapImminent, ordNearCapFallback, ordCommitted, ordEval, ORD_SPECS, ordIdleSkip, aucBuyLegIconSkip, aucListDue, ordFillsStalled, ordFillsFast, exLegIconSkip, isPaidPack, paidPacksOff, capSweep, capSweepMode, capSweepNeed, capSweepMissed, mktSpendBal, packBal, marketOnlyStep, windfallWake, ordBookAt, ordBookProbe, open, maybeSell, aucPending, ordBeatsTarget, dealHoldTarget, aucOverflowNeed, aucHasOverflow, aucOrderKeep, aucSnipeKeep, ledEscrowReconcile, aucSnipeWatch, aucBnScan, aucReleasePick, aucBuyBackoff, aucScan, aucExpNet, aucPSell, AUC_PEER_K, aucDay, aucDaySave, mktOrderReserve, ordLastFill, attMarginal, attOptions, attOrderRate, attSupply, attSupplyNote, aucPx, aucPxFill, aucSellCandsQ, aucSellOne, aucWindowNext, AUC_NEVER_KEY, itemKeyOf, aucDecide, aucSellPool, aucSellCands, aucLadder, aucLadderOutcome, aucHoursFor, aucEndOk, aucQuoteMem, aucQuoteFrom, realRate, ordFillPrice, ordQuickFloor, ordStalePick, ordTouch, ordSeen, ordBookMem, ordNeedPpo, ordGatePrice, ordPlan, ordEval, ordSizing, windfall, windfallHeld, mktPerBuyMax, packCal, packCalAdd, packCalMem, ledWallet, ledRefund, ledCredit, mktBestPts, mktEval, regenBal, mktNeedPpo, nearCap });   // v12.1 tests
   document.addEventListener('gd-loader-updated', (e) => { if (S.booted) onLoaderUpdated(e); else S.pendingLoaderUpdate = e; });
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', boot); else boot();
 })();
