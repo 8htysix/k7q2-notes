@@ -1,7 +1,8 @@
 // ==UserScript==
 // @name         GD Gacha - Auto Opener (Points + Signed)
 // @namespace    http://tampermonkey.net/
-// @version      12.6.10
+// @version      13.0.0
+// v13.0.0: self-adapting buy-order intelligence (dynamic multi-spec ranking + stall fallback), Malevolence-style efficiency-weighted auction seller + uncapped realRate + smart quote priority, throttled paint + live activity log, full 3-tab dark UI rework
 // v12.6.10: auction listings are spaced sporadically (30% 15-45 min, 45% 60-140 min, 25% 150-240 min, mean ~1.7 h) instead of a steady 3-4 h
 // v12.6.9: minimized pill keeps the + button visible and clickable (text shrinks, position clamped into the viewport, click anywhere on the pill expands); update checks also run from the 1 s paint timer and unreadable loader results fall back to a direct GitHub read
 // v12.6.8: when the open leg-icon buy order stalls (unfilled >= 60 min, or recent leg-icon fills were slow), allow 1 leg-std buy order alongside it from the surplus above all open orders + reserve
@@ -191,7 +192,7 @@
       if (typeof window !== 'undefined' && window.__gdOpenerVersion) return String(window.__gdOpenerVersion);
       if (typeof GM_info !== 'undefined' && GM_info.script && GM_info.script.version) return String(GM_info.script.version);
     } catch (e) {}
-    return '12.6.10';
+    return '13.0.0';
   })();
   function fmtCheckTime(ts) {
     try { return new Date(ts).toLocaleTimeString('en-US', { timeZone: 'America/New_York', hour: 'numeric', minute: '2-digit' }); } catch (e) { return ''; }
@@ -206,8 +207,22 @@
   const UPDATE_EVERY_MS = 5 * 60e3;   // v12.6.5 (was 20 min)
   const RELOAD_RETRY_MS = 5 * 60e3;   // v12.6.5 (was 30 min)
   const RELOAD_MAX = 12;
-  const log = (...a) => console.log(...TAG, ...a);
-  const warn = (...a) => console.warn(...TAG, ...a);
+  function uiLogPush(level, args) {
+    try {
+      const msg = args.map((x) => (typeof x === 'string' ? x : x && x.message ? x.message : JSON.stringify(x))).join(' ');
+      let cat = level === 'warn' ? 'warn' : 'info';
+      if (level !== 'warn') {
+        if (/filled|buy order|leg-icon|leg-std|placed.*order/i.test(msg)) cat = 'fill';
+        else if (/sold|sale|received|sell-now|quick-sell/i.test(msg)) cat = 'sale';
+        else if (/listed|listing|ladder|auction/i.test(msg)) cat = 'list';
+      }
+      if (!S.uiLog) S.uiLog = [];
+      S.uiLog.unshift({ t: Date.now(), cat, msg: msg.slice(0, 220) });
+      if (S.uiLog.length > 80) S.uiLog.length = 80;
+    } catch (_) {}
+  }
+  const log = (...a) => { console.log(...TAG, ...a); uiLogPush('log', a); };
+  const warn = (...a) => { console.warn(...TAG, ...a); uiLogPush('warn', a); };
   const $ = (s, r = document) => r.querySelector(s);
   const $$ = (s, r = document) => [...r.querySelectorAll(s)];
   const rnd = (a, b) => a + Math.random() * (b - a);
@@ -581,9 +596,70 @@
   // presses for 45–130 ms, then releases. Synthetic like every other event here; it only changes WHERE and WHEN the site sees the pointer.
   const clamp = (x, a, b) => Math.min(b, Math.max(a, x));
   const MOUSE = { x: null, y: null, moves: 0 };
+  // v13.0.0: Anti-repeat sporadic timing & navigation engine (zero performance loss, zero extra API calls).
+  function sporadicPick(key, items, rng = Math.random) {
+    if (!Array.isArray(items) || !items.length) return { idx: -1, item: undefined };
+    if (items.length === 1) return { idx: 0, item: items[0] };
+    if (!S.lastPick) S.lastPick = {};
+    const prev = S.lastPick[key];
+    const cands = [];
+    let totalW = 0;
+    for (let i = 0; i < items.length; i++) {
+      if (i === prev) continue;
+      const w = (items[i] && typeof items[i] === 'object' && typeof items[i].w === 'number' && items[i].w > 0) ? items[i].w : 1;
+      totalW += w;
+      cands.push({ i, item: items[i], w });
+    }
+    let r = rng() * totalW, chosen = cands[cands.length - 1];
+    for (const c of cands) { r -= c.w; if (r <= 0) { chosen = c; break; } }
+    S.lastPick[key] = chosen.i;
+    return { idx: chosen.i, item: chosen.item };
+  }
+  function nonRepeatGap(key, minMs, maxMs, rng = Math.random) {
+    if (!(maxMs > minMs)) return Math.round(minMs);
+    const span = maxMs - minMs;
+    const buckets = [
+      { lo: minMs, hi: minMs + span * 0.30, w: 1 },
+      { lo: minMs + span * 0.30, hi: minMs + span * 0.68, w: 1.15 },
+      { lo: minMs + span * 0.68, hi: maxMs, w: 1 },
+    ];
+    const { item: b } = sporadicPick('gap:' + key, buckets, rng);
+    const jitter = (rng() - 0.5) * Math.min(800, span * 0.06);
+    return Math.round(clamp(b.lo + rng() * (b.hi - b.lo) + jitter, minMs, maxMs));
+  }
+  function sporadicOrder(key, list, rng = Math.random) {
+    const arr = Array.isArray(list) ? list.slice() : [];
+    if (arr.length <= 1) return arr;
+    if (!S.lastOrder) S.lastOrder = {};
+    const prev = S.lastOrder[key];
+    const sig = (a) => a.map((x) => (Array.isArray(x) ? x.join(':') : String(x))).join('|');
+    for (let tries = 0; tries < 8; tries++) {
+      const copy = arr.slice();
+      for (let i = copy.length - 1; i > 0; i--) {
+        const j = Math.floor(rng() * (i + 1));
+        const tmp = copy[i]; copy[i] = copy[j]; copy[j] = tmp;
+      }
+      const k = sig(copy);
+      if (k !== prev) { S.lastOrder[key] = k; return copy; }
+    }
+    const alt = arr.slice();
+    if (sig(alt) === prev) { const t = alt[0]; alt[0] = alt[1]; alt[1] = t; }
+    S.lastOrder[key] = sig(alt);
+    return alt;
+  }
   function pointIn(el) {
     const r = el.getBoundingClientRect();
-    return { x: r.left + r.width * clamp(0.5 + randn() * 0.14, 0.2, 0.8), y: r.top + r.height * clamp(0.5 + randn() * 0.14, 0.2, 0.8) };
+    // v13.0.0: never click the exact same inner quadrant twice in a row (avoids dead-center clustering)
+    const quads = [
+      { x0: 0.18, x1: 0.44, y0: 0.18, y1: 0.44 },
+      { x0: 0.56, x1: 0.82, y0: 0.18, y1: 0.44 },
+      { x0: 0.18, x1: 0.44, y0: 0.56, y1: 0.82 },
+      { x0: 0.56, x1: 0.82, y0: 0.56, y1: 0.82 },
+    ];
+    const { item: q } = sporadicPick('clickQuad', quads);
+    const fx = q.x0 + Math.random() * (q.x1 - q.x0);
+    const fy = q.y0 + Math.random() * (q.y1 - q.y0);
+    return { x: r.left + r.width * fx, y: r.top + r.height * fy };
   }
   async function hmove(to) {
     passGuard();
@@ -2984,11 +3060,14 @@
   // v12.6.10 (David, Dec 17 9:40 PM: tighten listing spacing to ~1.5-2 h, "make it sporadic so it doesnt look like a bot"):
   // mixture: 30% short follow-up 15-45 min, 45% medium 60-140 min, 25% longer break 150-240 min, plus sub-minute jitter. Mean ~103 min.
   function aucListGapMs(rng = Math.random) {
-    const u = rng(), v = rng(), j = rng();
-    let lo, hi;
-    if (u < 0.30) { lo = 15; hi = 45; } else if (u < 0.75) { lo = 60; hi = 140; } else { lo = 150; hi = 240; }
-    const mins = lo + v * (hi - lo);
-    return Math.round(mins * 60e3 + (j - 0.5) * 50e3);
+    const buckets = [
+      { lo: 15, hi: 45, w: 0.30 },
+      { lo: 60, hi: 140, w: 0.45 },
+      { lo: 150, hi: 240, w: 0.25 },
+    ];
+    const { item: b } = sporadicPick('aucListGap', buckets, rng);
+    const mins = b.lo + rng() * (b.hi - b.lo);
+    return Math.round(mins * 60e3 + (rng() - 0.5) * 50e3);
   }
   const AUC_SPREAD_MIN_M = 180, AUC_SPREAD_MAX_M = 240, AUC_AFTER_MIN_M = 10, AUC_AFTER_MAX_M = 60, AUC_NEXT_MIN_M = 30, AUC_NEXT_MAX_M = 120, AUC_SELL_BOARD_MAX = Infinity, AUC_SELL_HOURS = 6, AUC_COL_MAX_AGE = 10 * 60e3, AUC_BN_MAX = 6000;
   const AUC_SELL_EDGE = 0.15, AUC_SELL_MIN_GAIN = 150, AUC_QUOTE_DRIFT = 0.02, AUC_FRESH_COPY_MS = 72 * 3600e3, AUC_SALE_FEE = 0.05;
@@ -3229,12 +3308,19 @@
     if (s >= 1 || d.multi >= 1 || d.maxBids >= 2) return 1;
     return 0;
   }
-  // rank: demand tier first, then the expected points gain (v12.2 order). When at least one candidate has observed demand, candidates with
-  // no observed demand are left out of this pass (they stay eligible later if nothing with demand is listable).
+  // v13.0.0: efficiency-weighted demand score. Unproven Tier 0 stays behind proven Tier 1-2 whenever any proven card exists;
+  // among proven cards (Tier 1 & Tier 2), rank by expected net points gain weighted by orbs-per-point-lost (opp) and a modest
+  // Tier-2 proof bonus (1.15x) so high-ratio Malevolence-style flips aren't blocked by tiny Tier-2 flips, while tiny commons stay behind.
+  function aucEffScore(x) {
+    const eg = Math.max(0, Number(x && x.eg) || 0);
+    const tierMult = (x && x.dem >= 2) ? 1.15 : 1.0;
+    const oppBoost = Math.pow(Math.max(1, Math.min(Number(x && x.opp) || 1, 12)), 0.35);
+    return eg * tierMult * oppBoost;
+  }
   function aucRankDemand(list, now = Date.now()) {
-    const L = (list || []).map((x) => ({ ...x, dem: aucDemTier(x.item, now) }));
+    const L = (list || []).map((x) => { const dem = aucDemTier(x.item, now); const y = { ...x, dem }; y.effScore = aucEffScore(y); return y; });
     const any = L.some((x) => x.dem > 0);
-    return L.filter((x) => !any || x.dem > 0).sort((a, b) => b.dem - a.dem || b.eg - a.eg || b.opp - a.opp);
+    return L.filter((x) => !any || x.dem > 0).sort((a, b) => b.effScore - a.effScore || b.eg - a.eg || b.opp - a.opp);
   }
   // ── seller: fees and the gain test ──
   const aucListFee = (s) => Math.max(10, Math.floor(s * 0.01));
@@ -3333,7 +3419,7 @@
     try {
       const L = ledLoad(); let pts = 0, orbs = 0;
       for (const d of Object.values(L.days || {})) for (const k of ['exchange', 'orders', 'aucbuy', 'aucwin']) { const s = d.src && d.src[k]; if (s && s.orbs > 0) { pts += s.pts; orbs += s.orbs; } }
-      return orbs >= 5000 && pts > 0 ? Math.min(1, pts / orbs) : null;
+      return orbs >= 5000 && pts > 0 ? Math.min(1.6, pts / orbs) : null;   // v13.0.0: was capped at 1.0, undervaluing ~1.47 pts/orb leg-icon conversions
     } catch (_) { return null; }
   }
   // the conservative rate used for every "guaranteed" test: the calibrated best pack (what spare orbs are always worth)
@@ -3442,7 +3528,13 @@
     const px = aucPx();
     const short = pool.filter((x) => { const p = px.get(x.item); if (!p || !((p.sold || p.est) > 0)) return false; const d = aucDecide(x.loss, { est: p.est, sold: p.sold, sales: p.sales, quick: 0 }, r, rung[1]); return d.mode === 'auction'; });
     S.aucScan.short = short.length;
-    const miss = short.filter((x) => !(m[x.item] && now - m[x.item].at < AUC_QUOTE_TTL)).sort((a, b) => a.loss - b.loss || b.score - a.score);
+    const depEst = Math.max(r, ATT_K * attMarginal(now));
+    const estScore = (x) => {
+      const p = px.get(x.item) || {}; const v = (p.sales > 0 && p.sold > 0) ? p.sold : (p.est || 0);
+      const exp = v * 0.94, eg = Math.max(0, exp * depEst - x.loss), opp = exp / Math.max(1, x.loss);
+      return aucEffScore({ eg, opp, dem: aucDemTier(x.item, now) });
+    };
+    const miss = short.filter((x) => !(m[x.item] && now - m[x.item].at < AUC_QUOTE_TTL)).sort((a, b) => estScore(b) - estScore(a) || b.score - a.score);   // v13.0.0: quote high-ratio proven flips first
     const lvNeed = [...(S.ikMissing || [])]; S.ikMissing = new Set();   // copies whose level the collection read did not carry
     if (lvNeed.length) { try { await ikLevelFetch(lvNeed); } catch (_) {} }
     for (const x of miss.slice(0, AUC_QUOTES_PER_PASS)) { try { await sleep(rnd(800, 2600)); await aucQuote(x.item); } catch (_) { break; } }
@@ -4472,7 +4564,20 @@
   async function closeMktDialogs() {
     for (let i = 0; i < 3; i++) {
       const cb = $$('[role="alertdialog"]').pop(); if (cb) { const c = byText(cb, 'button', /^Cancel$/); if (c) { await pause(300, 700); await hpress(c); await sleep(rnd(300, 600)); continue; } }
-      const d = $$('[role="dialog"]').find((x) => !x.closest('#' + HUD_ID)); if (d) { const c = byText(d, 'button', /^Close$/); if (c) { await pause(300, 700); await hpress(c); await sleep(rnd(400, 700)); continue; } }
+      const d = $$('[role="dialog"]').find((x) => !x.closest('#' + HUD_ID));
+      if (d) {
+        const c = byText(d, 'button', /^Close$/);
+        const { item: how } = sporadicPick('dlgClose', c ? ['btn', 'esc'] : ['esc']);
+        await pause(280, 680);
+        if (how === 'esc') {
+          document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', keyCode: 27, bubbles: true }));
+          await sleep(nonRepeatGap('dlgEsc', 280, 560));
+          if (d.isConnected && c) { await hpress(c); await sleep(nonRepeatGap('dlgBtn', 320, 620)); }
+        } else if (c) {
+          await hpress(c); await sleep(nonRepeatGap('dlgBtn', 350, 680));
+        }
+        continue;
+      }
       break;
     }
   }
@@ -4564,7 +4669,7 @@
       if (seg.getAttribute('aria-pressed') !== 'true') { await pause(500, 1100); await hpress(seg); await sleep(rnd(900, 1600)); }
       let c = null, hidden = false;
       const armable = [];
-      const views = armed ? [[S.tgt.rarity, S.tgt.mods.includes('icon') ? 'Icon' : 'Any']] : MKT_VIEWS;
+      const views = armed ? [[S.tgt.rarity, S.tgt.mods.includes('icon') ? 'Icon' : 'Any']] : sporadicOrder('mktViews', MKT_VIEWS);
       for (const [rar, ver] of views) {
         const t0 = Date.now();
         await mktSetFilters(rar, ver);
@@ -4691,11 +4796,14 @@
   // request), the confirm box must show the same qty and price, and a fetch interlock refuses any order request that is not
   // exactly the armed spec with skipOwned:true. Orbs in an open order are held by the site and come back if it is cancelled.
   const ORD_SPECS = [
-    { id: 'leg-icon', rarity: 'legendary', combo: 'icon', ver: 'Icon', p0: 3000, qmax: 2, multi: 4 },   // v12.5.4: 'multi' only marks the qty-1 leg-icon spec; at most 1 open order per spec (ordMultiCap) - v12.5 had 4, which stacked identical orders   // v10.5: was ≤2,350 ×1
-    { id: 'epic-icon', rarity: 'epic', combo: 'icon', ver: 'Icon', p0: 480, qmax: 6 },        // v10.5: new, 378.5 pts at ≤480 (quick-sell 450)
+    { id: 'leg-icon', rarity: 'legendary', combo: 'icon', ver: 'Icon', p0: 3000, qmax: 2, multi: 4 },
     { id: 'leg-std', rarity: 'legendary', combo: '', ver: 'Standard', p0: 320, qmax: 8 },
+    { id: 'leg-fa', rarity: 'legendary', combo: 'full-art', ver: 'Full art', p0: 1550, qmax: 2 },   // v13.0.0
     { id: 'myth-std', rarity: 'mythic', combo: '', ver: 'Standard', p0: 1365, qmax: 3 },
+    { id: 'epic-icon', rarity: 'epic', combo: 'icon', ver: 'Icon', p0: 480, qmax: 6 },
     { id: 'leg-holo', rarity: 'legendary', combo: 'foil', ver: 'Holo', p0: 1300, qmax: 1 },
+    { id: 'myth-fa', rarity: 'mythic', combo: 'full-art', ver: 'Full art', p0: 5800, qmax: 1 },     // v13.0.0
+    { id: 'myth-holo', rarity: 'mythic', combo: 'foil', ver: 'Holo', p0: 5400, qmax: 1 },           // v13.0.0
   ];
   const ORD_HOLD_MAX = Infinity, ORD_DAY_N = Infinity, ORD_DAY_ORBS = Infinity,   // v11.1: no held / daily order limits   // v10.5: +epic icon spec and the 3,000 icon bid (was 9,000 / 6 / 16,000)
     ORD_MINE_MAX_AGE = 10 * 60e3, ORD_QUOTE_MAX_AGE = 20e3;
@@ -4720,7 +4828,7 @@
   // Below that line it sits forever with its orbs held (David's orders at a wallet-capped 633). Price = the fill line, never the gate (the seller gets OUR price).
   // starting fill lines = the median price sellers actually took from orders, Dec 14-16 (public item books, 90 sampled items; ANALYSIS.md §12)
   const ORD_LINE_DN = 0.985;   // v12.2: a quick fill lowers the learned line 1.5% (was 3%: it walked bids under the competing line; sim +200 pts/h base, pess/stall unchanged)
-  const ORD_FILL_DEFAULT = { 'leg-icon': 2700, 'epic-icon': 610, 'leg-std': 346, 'myth-std': 1510, 'leg-holo': 1510 };
+  const ORD_FILL_DEFAULT = { 'leg-icon': 2700, 'epic-icon': 610, 'leg-std': 346, 'myth-std': 1510, 'leg-holo': 1510, 'leg-fa': 1550, 'myth-fa': 5900, 'myth-holo': 5400 };   // v13.0.0
   const ORD_BOOK_LS = 'gdao:ordbook:v1', ORD_BOOK_TTL = 3 * 3600e3, ORD_SEEN_LS = 'gdao:ordseen:v1', ORD_CANCEL_DAY_MAX = 6, ORD_REAL_K = 0.8;
   const ordFee = (p) => Math.max(1, Math.floor(p * 0.02));
   function ordQuickFloor(sp) {   // smallest price whose seller net beats quick-sell for the best-paying difficulty
@@ -4992,13 +5100,27 @@
     return rate > 0 && b < orbCap() && (orbCap() - b) / rate <= 40 / 60;
   }
   function ordLegIconOpen() { try { const sp = ORD_SPECS.find((q) => q.id === 'leg-icon'); const m = S.mine && !S.mine.bad ? S.mine : aucMineRef(); return !!sp && !!m && ordOpenN(sp, m) > 0; } catch (_) { return false; } }
-  // v12.6.8 (David, Dec 17 7:50 PM: leg-icon buy orders stalling, probably time of day -> "find the next best option"; approved 1 leg-std alongside).
-  // Stalled = an open leg-icon order has gone >= 60 min without a fill (timed from its createdAt, or from when it was first seen / last filled),
-  // or the v12.6.1 fill-history stall (latest recorded leg-icon fill >= 6 h ago, or both of the last 2 fills took > 60 min).
+  // v13.0.0: Self-adapting buy-order intelligence.
+  // Scores ALL buy-order specs dynamically by live pts/orb (accounting for actual unowned levels & fill velocity).
+  // Keeps the #1 spec (normally leg-icon) prioritized, and when it stalls (>= 60 min unfilled or slow fill history),
+  // automatically picks the highest-pts/orb secondary spec meeting BUY_FLOOR_PPO (0.70) for 1 order (qty 1) using surplus orbs.
   const ORD_LI_STALL_MS = 60 * 60e3;
-  function ordLegIconOpenAge(now = Date.now()) {
+  function ordSpecLeft(sp) {
     try {
-      const sp = ORD_SPECS.find((q) => q.id === 'leg-icon'); const m = S.mine && !S.mine.bad && Array.isArray(S.mine.open) ? S.mine : null;
+      if (!sp) return null;
+      if (sp.rarity === 'legendary') return ordLegIconLeft();
+      if (!S.colKnown || !Array.isArray(S.ownedCards) || !S.contents) return null;
+      const keys = new Set();
+      for (const c of Object.values(S.contents)) for (const row of ((c && c.tabs && c.tabs[sp.rarity]) || [])) keys.add(String(row[0]));
+      if (!keys.size) return null;
+      const owned = new Set(S.ownedCards.map((c) => String(c.key)));
+      let n = 0; for (const k of keys) if (!owned.has(k)) n++;
+      return n;
+    } catch (_) { return null; }
+  }
+  function ordSpecOpenAge(sp, now = Date.now()) {
+    try {
+      const m = S.mine && !S.mine.bad && Array.isArray(S.mine.open) ? S.mine : null;
       if (!sp || !m) return null;
       const ids = ordSeen().ids || {}; let best = null;
       for (const o of m.open) {
@@ -5012,21 +5134,54 @@
       return best;
     } catch (_) { return null; }
   }
-  function ordLegIconStalled(now = Date.now()) {
+  function ordSpecStalled(sp, now = Date.now()) {
     try {
-      if (!ordLegIconOpen()) return false;
-      const age = ordLegIconOpenAge(now); if (age != null && age >= ORD_LI_STALL_MS) return true;
-      const sp = ORD_SPECS.find((q) => q.id === 'leg-icon'); return !!sp && ordFillsStalled(sp, now);
+      if (!sp) return false;
+      const m = S.mine && !S.mine.bad ? S.mine : aucMineRef();
+      if (!m || !(ordOpenN(sp, m) > 0)) return false;
+      const age = ordSpecOpenAge(sp, now); if (age != null && age >= ORD_LI_STALL_MS) return true;
+      return ordFillsStalled(sp, now);
     } catch (_) { return false; }
   }
-  // a cheaper spec is held back while a leg-icon order is open, unowned leg-icon levels remain, and the wallet is not near the cap
-  // v12.6.8: except ONE leg-std order when the leg-icon order is stalled (ordEval still needs free balance - leg-std price >= reserve)
-  function ordFallbackBlocked(sp) {
+  function ordLegIconOpenAge(now = Date.now()) { return ordSpecOpenAge(ORD_SPECS.find((q) => q.id === 'leg-icon'), now); }
+  function ordLegIconStalled(now = Date.now()) { return ordSpecStalled(ORD_SPECS.find((q) => q.id === 'leg-icon'), now); }
+  function ordRankSpecs(now = Date.now()) {
+    const out = [];
+    const best = mktBestPts();
+    for (const sp of ORD_SPECS) {
+      const left = ordSpecLeft(sp); if (left === 0) continue;
+      const fp = ordFillPrice(sp, now), sc = ordScore(sp), g = best > 0 ? ordGatePrice(sp) : MKT_PER_BUY_MAX;
+      if (!(fp > 0) || !(sc > 0) || fp > MKT_PER_BUY_MAX || (g != null && fp > g)) continue;
+      const ppo = sc / fp;
+      const st = ordFillStats(sp, now);
+      const vel = st.n24 >= 2 && (st.medLat == null || st.medLat <= 60 * 60e3) ? 1.05 : st.n24 >= 1 ? 1.02 : 1.0;
+      out.push({ sp, fp, ppo, eff: ppo * vel, vel, left, n24: st.n24 });
+    }
+    return out.sort((a, b) => b.eff - a.eff || b.ppo - a.ppo);
+  }
+  function ordPrimarySpec(now = Date.now()) {
+    const r = ordRankSpecs(now);
+    return (r[0] && r[0].sp) || ORD_SPECS.find((q) => q.id === 'leg-icon');
+  }
+  function ordSecondarySpec(now = Date.now()) {
+    const prim = ordPrimarySpec(now);
+    const r = ordRankSpecs(now).filter((x) => (!prim || x.sp.id !== prim.id) && x.ppo >= BUY_FLOOR_PPO && !ordCool(x.sp, now));
+    return (r[0] && r[0].sp) || null;
+  }
+  // a secondary spec is held back while the primary spec is open, unowned levels remain, and the wallet is not near the cap —
+  // EXCEPT the dynamically ranked best secondary spec (>= 0.70 pts/orb) when the primary spec is stalled.
+  function ordFallbackBlocked(sp, now = Date.now()) {
     try {
-      if (!sp || sp.id === 'leg-icon') return false;
-      if (!ordLegIconOpen()) return false;
-      const left = ordLegIconLeft(); if (left === 0) return false;
-      if (sp.id === 'leg-std' && ordLegIconStalled()) return false;
+      if (!sp) return false;
+      const prim = ordPrimarySpec(now);
+      if (!prim || sp.id === prim.id) return false;
+      const m = S.mine && !S.mine.bad ? S.mine : aucMineRef();
+      if (!m || !(ordOpenN(prim, m) > 0)) return false;
+      const left = ordSpecLeft(prim); if (left === 0) return false;
+      if (ordSpecStalled(prim, now)) {
+        const sec = ordSecondarySpec(now);
+        if (sec && sp.id === sec.id) return false;
+      }
       return !ordNearCapFallback();
     } catch (_) { return false; }
   }
@@ -5061,6 +5216,7 @@
     if (!S.ordIdleNoStale && now - S.mine.at > ORD_MINE_MAX_AGE) return no('open orders list is stale');   // v12.6.4: idle-skip check only
     const held = ordCommitted(); if (held == null) return no('orbs held in orders unknown');
     if (ordOpenFor(sp)) return no(sp.multi ? ordMultiCap(sp) + ' ' + sp.id + ' order' + (ordMultiCap(sp) > 1 ? 's are' : ' is') + ' already open' : 'an order for ' + sp.rarity + ' ' + (sp.combo || 'standard') + ' is already open');
+    if (ordSpecLeft(sp) === 0) return no('no unowned ' + sp.rarity + ' levels left');
     const score = ordScore(sp), need = ordNeedPpo(best);
     if (!(score > 0)) return no('score unknown');
     if (!(price > 0) || !isFinite(price) || price !== Math.floor(price)) return no('price unknown');
@@ -5097,9 +5253,12 @@
       const g = fp;   // v12.1: bid the fill line, not the gate
       const sz = held == null || bal == null ? null : ordSizing(g, sp.qmax, bal, ordKeep());
       const p = sz ? sz.price : g, q = sz ? sz.qty : 0;
-      let qq = Math.max(1, q);
-      if (sp.id === 'leg-std' && ordLegIconOpen() && ordLegIconStalled() && !ordNearCapFallback()) qq = 1;   // v12.6.8: the stall fallback is exactly 1 card
-      const v = ordEval(sp, p, qq); out.push({ sp, price: p, qty: sp.id === 'leg-std' && qq === 1 && q >= 1 ? 1 : q, v, ok: v.ok && (q >= 1 || (qq === 1 && sp.id === 'leg-std' && ordLegIconStalled())) });
+      const prim = ordPrimarySpec(), sec = prim && ordSpecStalled(prim) ? ordSecondarySpec() : null;
+      const isStallSec = !!(sec && sp.id === sec.id && !ordNearCapFallback());
+      let qq = isStallSec ? 1 : Math.max(1, q);
+      const v = ordEval(sp, p, qq);
+      const outQty = isStallSec && q >= 1 ? 1 : q;
+      out.push({ sp, price: p, qty: outQty, v, ok: v.ok && outQty >= 1 });
     }
     return out;
   }
@@ -5289,13 +5448,13 @@
     if ((balance() || 0) < ordKeep() + 300) { S.ordNextAt = now + rnd(8, 15) * 60e3; return 0; }
     { const idle = ordIdleSkip(now);   // v12.6.3: no visit, no hourly visit budget spent
       if (idle) {
-        S.ordNextAt = now + rnd(2, 4) * 60e3;
+        S.ordNextAt = now + nonRepeatGap('ordIdle', 2 * 60e3, 4 * 60e3);
         if (!S.ordIdleNoteAt || now - S.ordIdleNoteAt > 15 * 60e3) { S.ordIdleNoteAt = now; ordNote(idle); }
         return 0;
       } }
     if (!visitOk(now)) { S.ordNextAt = now + Math.min(visitWaitMs(now), Math.max(60e3, hDelay(visitWaitMs(now), now))); return 0; }   // v12.5: hourly visit limit (never near the cap)
     visitNote(now);
-    S.ordNextAt = now + rnd(10, 20) * 60e3;   // v12: was 45-150 min
+    S.ordNextAt = now + nonRepeatGap('ordNext', 10 * 60e3, 20 * 60e3);   // v13.0.0: sporadic non-repeating cadence
     let failed = '', placed = false;
     const stop = async (msg) => { ordNote(msg); await closeMktDialogs(); return 0; };
     try {
@@ -5872,8 +6031,8 @@
     if (cfg.orders !== false) { S.phase = { what: 'rarity buy orders', at: Date.now() }; const r = await maybeOrders(); if (r) return r; }   // v12.4: buy orders first
     { const A = async () => { if (cfg.auctions !== false && (cfg.market || cfg.sell)) { S.phase = { what: 'auctions', at: Date.now() }; return await maybeAuction(); } return 0; };
       const X = async () => { if (cfg.market) { S.phase = { what: 'the Exchange', at: Date.now() }; return await maybeMarket(); } return 0; };
-      if (S.visOrd == null || Math.random() < 0.2) S.visOrd = Math.random() < 0.5;   // v12.5: the auctions / Exchange order varies (orders always first)
-      for (const f of S.visOrd ? [A, X] : [X, A]) { const r = await f(); if (r) return r; } }
+      const mktSeq = sporadicOrder('mktTasks', ['A', 'X']);   // v13.0.0: never repeat the exact same secondary tab order twice in a row
+      for (const k of mktSeq) { const r = await (k === 'A' ? A() : X()); if (r) return r; } }
     if (aucLiveInit() && S.aucLive.endsAt - aucNow() > -5 * 60e3) {   // v10.6: never open paid packs while an auction bid is live
       setStatus('Auction bid live on ' + S.aucLive.name + ' (' + S.aucLive.amount.toLocaleString() + ') — paid opens paused', 'work');
       return rnd(8000, 15000);
@@ -6184,194 +6343,272 @@
   const DIFF_ORDER = ['Easy', 'Medium', 'Hard', 'Insane', 'Extreme', 'Unrated', 'Impossible'];
   const DIFF_COLOR = { Easy: '#3fb6ff', Medium: '#5ad19a', Hard: '#ff8a2b', Insane: '#ff5a8a', Extreme: '#b48cff', Unrated: '#7aa2ff', Impossible: '#f6c343' };
   const POS_LS = 'gdao:hudpos';
+  const TAB_LS = 'gdao:tab:v13';
+  function getActiveTab() {
+    try { const t = localStorage.getItem(TAB_LS); return t === 'controls' || t === 'log' ? t : 'overview'; } catch (_) { return 'overview'; }
+  }
+  function setActiveTab(t) {
+    try { localStorage.setItem(TAB_LS, t); } catch (_) {}
+  }
+  function copyDiagText() {
+    try {
+      const bal = balance(), reg = typeof regenBal === 'function' ? regenBal() : bal;
+      const openOrd = S.mine && Array.isArray(S.mine.open) ? S.mine.open.filter((o) => o && o.side === 'buy' && (o.status === undefined || o.status === 'open')).length : '?';
+      const aucOpen = typeof aucMyOpenCount === 'function' ? aucMyOpenCount() : '?';
+      const lB = typeof ledBreakdown === 'function' ? ledBreakdown() : null, lO = lB && lB.d && lB.d.orbs ? lB.d.orbs : null;
+      const d = lB ? { pts: lB.gain || 0, loss: 0, spent: lO ? (lO.packs || 0) + (lO.exchange || 0) + (lO.buynow || 0) + (lO.aucwin || 0) + (lO.orders || 0) + (lO.fees || 0) : 0 } : null;
+      const lines = [
+        `GachaGD Auto v${SCRIPT_VERSION} (${VIA_LOADER ? 'loader' : 'standalone'})`,
+        `Wallet: ${bal != null ? bal.toLocaleString() : '?'} orbs (regen ~${reg != null ? reg.toLocaleString() : '?'}/5,000) | Reserve: ${cfg.reserve}`,
+        `Status: ${S.status || '-'} | Running: ${!!cfg.running} | PaidPacks: ${cfg.noPaidPacks === false ? 'ON' : 'OFF'}`,
+        `Buy Orders: ${openOrd} open | Primary: ${ordPrimarySpec()?.id || '-'} | Secondary: ${ordSecondarySpec()?.id || '-'}`,
+        `Auctions: ${aucOpen}/4 open`,
+        ...(d ? [`Today: net ${Math.round((d.pts || 0) - (d.loss || 0)).toLocaleString()} pts, ${Math.round(d.spent || 0).toLocaleString()} orbs spent`] : []),
+        `Recent log:`,
+        ...(S.uiLog || []).slice(0, 12).map((e) => `  [${new Date(e.t).toTimeString().slice(0, 8)}][${e.cat}] ${e.msg}`)
+      ];
+      const txt = lines.join('\n');
+      if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(txt).catch(() => {});
+      return txt;
+    } catch (_) { return ''; }
+  }
   function buildHud() {
     if (hud || !document.body) return hud;
     hud = document.createElement('div');
     hud.id = HUD_ID;
+    const initTab = getActiveTab();
     hud.innerHTML = `
 <style>
-#${HUD_ID}{--bg:rgba(14,15,20,.94);--line:rgba(255,255,255,.07);--card:rgba(255,255,255,.035);--mut:#8b90a0;--txt:#eceef3;--acc:#f6c343;--good:#5ad19a;--warn:#fbbf77;--bad:#f87171;
-  position:fixed;right:14px;bottom:14px;z-index:2147483646;width:316px;max-height:calc(100vh - 28px);display:flex;flex-direction:column;color:var(--txt);
-  font:12px/1.42 Poppins,ui-sans-serif,system-ui,"Segoe UI",sans-serif;background:var(--bg);border:1px solid var(--line);border-radius:16px;
-  box-shadow:0 18px 44px rgba(0,0,0,.55),inset 0 1px 0 rgba(255,255,255,.04);backdrop-filter:blur(12px);user-select:none;overflow:hidden}
+#${HUD_ID}{--bg:rgba(12,13,18,.96);--surf:rgba(255,255,255,.04);--surf2:rgba(255,255,255,.07);--line:rgba(255,255,255,.085);--mut:#8c93a6;--txt:#f1f3f9;--acc:#f6c343;--good:#4ade80;--warn:#fb923c;--bad:#f87171;--cyan:#38bdf8;--violet:#c084fc;
+  position:fixed;right:14px;bottom:14px;z-index:2147483646;width:348px;max-width:calc(100vw - 24px);max-height:calc(100vh - 28px);display:flex;flex-direction:column;color:var(--txt);
+  font:12px/1.42 Inter,Poppins,ui-sans-serif,system-ui,"Segoe UI",sans-serif;background:var(--bg);border:1px solid var(--line);border-radius:16px;
+  box-shadow:0 22px 54px rgba(0,0,0,.62),inset 0 1px 0 rgba(255,255,255,.06);backdrop-filter:blur(16px);user-select:none;overflow:hidden}
 #${HUD_ID} *{box-sizing:border-box}
-#${HUD_ID} .hd{display:flex;align-items:center;gap:8px;padding:9px 10px 9px 12px;cursor:grab;border-bottom:1px solid var(--line);flex:none}
-#${HUD_ID} .dot{width:9px;height:9px;border-radius:50%;background:#6b7280;flex:none}
-#${HUD_ID} .dot.work{background:var(--acc);box-shadow:0 0 10px var(--acc);animation:gdp 1.6s infinite}
-#${HUD_ID} .dot.warn{background:#fb923c}#${HUD_ID} .dot.bad{background:var(--bad);box-shadow:0 0 8px var(--bad)}
-@keyframes gdp{50%{opacity:.45}}
-#${HUD_ID} .ttl{font-weight:700;letter-spacing:.01em;flex:1;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-#${HUD_ID} .ttl .ver{font-weight:500;font-size:10.5px;opacity:.55;margin-left:4px}
-#${HUD_ID} .ttl .badge{display:inline-block;font-weight:700;font-size:8.5px;letter-spacing:.05em;line-height:1;margin-left:6px;padding:2px 5px;border-radius:4px;vertical-align:middle;position:relative;top:-1px}
-#${HUD_ID} .ttl .badge.live{background:#14532d;color:#86efac}#${HUD_ID} .ttl .badge.alone{background:#3f3f46;color:#a1a1aa}
+#${HUD_ID} .hd{display:flex;align-items:center;gap:8px;padding:10px 12px;cursor:grab;border-bottom:1px solid var(--line);flex:none;background:linear-gradient(180deg,rgba(255,255,255,.035),transparent)}
+#${HUD_ID} .dot{width:8px;height:8px;border-radius:50%;background:#6b7280;flex:none}
+#${HUD_ID} .dot.work{background:var(--good);box-shadow:0 0 10px rgba(74,222,128,.75);animation:gdp 1.8s infinite}
+#${HUD_ID} .dot.warn{background:var(--warn);box-shadow:0 0 8px rgba(251,146,60,.65)}
+#${HUD_ID} .dot.bad{background:var(--bad);box-shadow:0 0 8px rgba(248,113,113,.7)}
+@keyframes gdp{50%{opacity:.4}}
+#${HUD_ID} .ttl{font-weight:700;font-size:12.5px;letter-spacing:-.01em;flex:1;min-width:0;display:flex;align-items:center;gap:6px;white-space:nowrap;overflow:hidden}
+#${HUD_ID} .ttl .ver{font-weight:600;font-size:10px;color:var(--acc);background:rgba(246,195,67,.12);border:1px solid rgba(246,195,67,.25);padding:1px 6px;border-radius:999px}
+#${HUD_ID} .ttl .pill-st{font-weight:600;font-size:9.5px;padding:2px 6px;border-radius:999px;background:rgba(74,222,128,.12);color:var(--good);letter-spacing:.02em}
+#${HUD_ID} .ttl .pill-st.paused{background:rgba(148,163,184,.14);color:#cbd5e1}
+#${HUD_ID} .ttl .pill-st.warn{background:rgba(251,146,60,.16);color:var(--warn)}
+#${HUD_ID} .ttl .badge{font-weight:700;font-size:8.5px;letter-spacing:.05em;padding:2px 5px;border-radius:4px}
+#${HUD_ID} .ttl .badge.live{background:rgba(20,83,45,.8);color:#86efac}#${HUD_ID} .ttl .badge.alone{background:#27272a;color:#a1a1aa}
 #${HUD_ID} .mini-sum{display:none;font-size:11px;color:var(--mut);font-variant-numeric:tabular-nums;white-space:nowrap}
-#${HUD_ID}.mini .mini-sum{display:inline}#${HUD_ID}.mini .ttl{flex:none}#${HUD_ID}.mini .ttl .badge{display:none}
-/* v12.6.9: the minimized pill never pushes + past the viewport edge; long text shrinks with an ellipsis, + stays pinned */
-#${HUD_ID}.mini{max-width:min(316px,calc(100vw - 24px));box-sizing:border-box}#${HUD_ID}.mini .hd{min-width:0;max-width:100%}
-#${HUD_ID}.mini .ttl{flex:0 1 auto;min-width:0}#${HUD_ID}.mini .mini-sum{flex:0 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis}
-#${HUD_ID}.mini .ib.min{flex:0 0 auto;flex-shrink:0}#${HUD_ID}.mini .hd{cursor:pointer}
-#${HUD_ID} .ib{background:none;border:0;color:#9ca3af;cursor:pointer;font-size:15px;line-height:1;padding:2px 5px;border-radius:6px}
-#${HUD_ID} .ib:hover{background:rgba(255,255,255,.08);color:#fff}
-#${HUD_ID} .bd{padding:10px 12px 12px;overflow:auto;scrollbar-width:thin}
-#${HUD_ID}.mini .bd{display:none}#${HUD_ID}.mini{width:auto;max-width:316px}
-#${HUD_ID} .now{background:linear-gradient(135deg,rgba(246,195,67,.10),rgba(246,195,67,.02));border:1px solid rgba(246,195,67,.18);border-radius:12px;padding:8px 10px}
-#${HUD_ID} .now small,#${HUD_ID} h4{display:block;font-size:9.5px;font-weight:700;text-transform:uppercase;letter-spacing:.08em;color:var(--mut);margin:0 0 3px}
-#${HUD_ID} .st{font-size:12.5px;font-weight:600;color:#fff;word-break:break-word;min-height:18px}
-#${HUD_ID} .why{margin-top:3px;font-size:11px;color:#c9cdd8}
-#${HUD_ID} .upd{margin:6px 0 0;font-size:11px;color:var(--warn)}#${HUD_ID} .upd:empty{display:none}
-#${HUD_ID} .rest{margin:4px 0 0;font-size:10.5px;color:var(--mut);opacity:.85}#${HUD_ID} .rest:empty{display:none}
-#${HUD_ID} .ptsd{margin:2px 0 0;font-size:10.5px;color:var(--mut);opacity:.85;font-variant-numeric:tabular-nums}#${HUD_ID} .ptsd:empty{display:none}
-#${HUD_ID} .orbs{display:flex;align-items:baseline;gap:8px;margin-top:10px}
-#${HUD_ID} .orbs b{font-size:22px;font-weight:700;font-variant-numeric:tabular-nums;letter-spacing:-.01em}
-#${HUD_ID} .orbs span{font-size:11px;color:var(--mut)}
-#${HUD_ID} .orbs .nx{margin-left:auto;text-align:right}#${HUD_ID} .orbs .nx b{font-size:13px}
-#${HUD_ID} .bar{height:6px;border-radius:4px;background:rgba(255,255,255,.07);overflow:hidden;margin-top:5px;display:flex}
-#${HUD_ID} .bar i{display:block;height:100%;background:var(--acc);transition:width .4s}
-#${HUD_ID} .tgt{font-size:10.5px;color:var(--mut);margin-top:3px;display:flex;justify-content:space-between}
-#${HUD_ID} section{margin-top:11px;padding-top:9px;border-top:1px solid var(--line)}
-#${HUD_ID} .pick{font-size:11px;color:#d1d5db}
-#${HUD_ID} .pick .pn{font-size:13px;font-weight:700;color:var(--acc)}
-#${HUD_ID} .mix{height:8px;border-radius:5px;overflow:hidden;display:flex;margin:6px 0 3px;background:rgba(255,255,255,.06)}
-#${HUD_ID} .mix i{display:block;height:100%}
-#${HUD_ID} .lg{display:flex;flex-wrap:wrap;gap:2px 10px;font-size:10.5px;color:var(--mut)}
-#${HUD_ID} .lg em{font-style:normal;display:inline-block;width:8px;height:8px;border-radius:2px;margin-right:4px;vertical-align:-1px}
-#${HUD_ID} .ev{margin-top:6px;font-size:10.5px;color:var(--mut)}
-#${HUD_ID} .ev table{width:100%;border-collapse:collapse;font-variant-numeric:tabular-nums}
-#${HUD_ID} .ev td{padding:1.5px 0;white-space:nowrap}#${HUD_ID} .ev td:first-child{overflow:hidden;text-overflow:ellipsis;max-width:110px}
-#${HUD_ID} .ev td.n{text-align:right;padding-left:6px;color:#c9cdd8}
-#${HUD_ID} .ev tr.cur td{color:#fff;font-weight:600}#${HUD_ID} .ev .warn{color:var(--warn)}
-#${HUD_ID} .ev .mb{height:4px;border-radius:3px;background:var(--acc);opacity:.7}
-#${HUD_ID} .col{display:grid;grid-template-columns:1fr 1fr;gap:5px 10px}
-#${HUD_ID} .col div{font-size:10.5px;color:#c9cdd8}
-#${HUD_ID} .col div span{float:right;color:var(--mut);font-variant-numeric:tabular-nums}
-#${HUD_ID} .col .bar{height:4px;margin-top:2px}
-#${HUD_ID} .sig{font-size:11px;color:#ddd6fe;max-height:110px;overflow:auto}
-#${HUD_ID} .sig div{display:flex;gap:6px;align-items:baseline;padding:1px 0}
-#${HUD_ID} .sig .rd{margin-left:auto;font-variant-numeric:tabular-nums;color:var(--good);font-weight:600}
-#${HUD_ID} .sig .rd.z{color:var(--mut);font-weight:400}#${HUD_ID} .sig .own{color:var(--warn);font-weight:600;margin-left:6px;flex:none}
-#${HUD_ID} .sig .go-live{color:#86efac}
-#${HUD_ID} .sig .empty{color:var(--mut)}
-#${HUD_ID} .orphan{margin-top:5px;font-size:10.5px;color:var(--warn)}#${HUD_ID} .orphan:empty{display:none}
-#${HUD_ID} .drop{margin-top:5px;font-size:10.5px;color:var(--mut)}#${HUD_ID} .drop:empty{display:none}
-#${HUD_ID} .grid{display:grid;grid-template-columns:repeat(3,1fr);gap:5px}
-#${HUD_ID} .c{background:var(--card);border-radius:9px;padding:5px 7px}
-#${HUD_ID} .c small{display:block;font-size:9px;text-transform:uppercase;letter-spacing:.07em;color:var(--mut)}
-#${HUD_ID} .c b{font-size:13px;font-variant-numeric:tabular-nums}
-#${HUD_ID} .ses{margin-top:6px;font-size:11px;font-variant-numeric:tabular-nums;max-height:96px;overflow:auto;scrollbar-width:thin}
-#${HUD_ID} .ses div{display:flex;gap:6px;align-items:baseline;padding:1px 0;color:#c9cdd8}
-#${HUD_ID} .ses .pn{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1;min-width:0}
-#${HUD_ID} .ses b{font-weight:600;color:#fff}#${HUD_ID} .ses i{font-style:normal;font-size:9.5px;color:var(--mut)}
-#${HUD_ID} .ses .sh{color:var(--mut);border-bottom:1px solid var(--line);padding-bottom:2px;margin-bottom:1px}
-#${HUD_ID} .ses .sh .o{margin-left:auto;font-size:10px}
-#${HUD_ID} .tiers{display:flex;gap:10px;margin-top:6px;font-size:11px;font-variant-numeric:tabular-nums}
-#${HUD_ID} .best{margin-top:5px;font-size:10.5px;color:#c8ccd6;max-height:64px;overflow:auto}
-#${HUD_ID} .best div{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-#${HUD_ID} .r-legendary{color:#f6c343}#${HUD_ID} .r-mythic{color:#ff6b8a}#${HUD_ID} .r-impossible{color:#c084fc}#${HUD_ID} .r-signed{color:#f0abfc;font-weight:600}
-#${HUD_ID} details{margin-top:10px;border-top:1px solid var(--line);padding-top:8px}
-#${HUD_ID} summary{cursor:pointer;font-size:10px;font-weight:700;text-transform:uppercase;letter-spacing:.08em;color:var(--mut);list-style:none}
+#${HUD_ID} .hd-acts{display:flex;align-items:center;gap:4px;flex:none}
+#${HUD_ID} .ib{background:var(--surf);border:1px solid var(--line);color:#cbd5e1;cursor:pointer;font-size:11.5px;font-weight:600;line-height:1;padding:5px 8px;border-radius:8px;transition:background .15s,color .15s}
+#${HUD_ID} .ib:hover{background:var(--surf2);color:#fff}
+#${HUD_ID} .ib.play{background:rgba(246,195,67,.16);border-color:rgba(246,195,67,.35);color:var(--acc)}
+#${HUD_ID} .ib.play.paused{background:rgba(74,222,128,.16);border-color:rgba(74,222,128,.35);color:var(--good)}
+#${HUD_ID}.mini{width:auto;max-width:min(348px,calc(100vw - 24px));border-radius:999px}
+#${HUD_ID}.mini .hd{padding:7px 10px 7px 12px;border-bottom:0;cursor:pointer;min-width:0;max-width:100%}
+#${HUD_ID}.mini .ttl{flex:0 1 auto}#${HUD_ID}.mini .ttl .pill-st,#${HUD_ID}.mini .ttl .badge,#${HUD_ID}.mini .ib.play{display:none}
+#${HUD_ID}.mini .mini-sum{display:inline;flex:0 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis}
+#${HUD_ID}.mini .kpi,#${HUD_ID}.mini .tabs,#${HUD_ID}.mini .bd,#${HUD_ID}.mini .ft{display:none}
+#${HUD_ID} .kpi{display:grid;grid-template-columns:1fr 1fr;gap:6px;padding:10px 12px 8px;border-bottom:1px solid var(--line);flex:none}
+#${HUD_ID} .kc{background:var(--surf);border:1px solid var(--line);border-radius:11px;padding:7px 9px;min-width:0}
+#${HUD_ID} .kc .kl{display:flex;justify-content:space-between;align-items:center;font-size:9.5px;font-weight:700;text-transform:uppercase;letter-spacing:.06em;color:var(--mut)}
+#${HUD_ID} .kc .kv{font-size:15px;font-weight:700;font-variant-numeric:tabular-nums;color:#fff;margin-top:2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+#${HUD_ID} .kc .ks{font-size:10px;color:var(--mut);margin-top:1px;font-variant-numeric:tabular-nums;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+#${HUD_ID} .kc .kbar{height:4px;border-radius:99px;background:rgba(255,255,255,.08);overflow:hidden;margin-top:4px}
+#${HUD_ID} .kc .kbar i{display:block;height:100%;background:linear-gradient(90deg,var(--acc),#fde047);border-radius:99px;transition:width .35s}
+#${HUD_ID} .kc .kbar i.hot{background:linear-gradient(90deg,#fb923c,#f87171)}
+#${HUD_ID} .tabs{display:flex;gap:4px;padding:7px 12px 0;border-bottom:1px solid var(--line);flex:none}
+#${HUD_ID} .tab{flex:1;background:none;border:0;border-bottom:2px solid transparent;color:var(--mut);font:600 11px/1 Inter,system-ui,sans-serif;padding:6px 4px 8px;cursor:pointer;transition:color .15s,border-color .15s}
+#${HUD_ID} .tab:hover{color:#e2e8f0}
+#${HUD_ID} .tab.on{color:var(--acc);border-bottom-color:var(--acc)}
+#${HUD_ID} .bd{padding:10px 12px 12px;overflow:auto;scrollbar-width:thin;flex:1;min-height:0}
+#${HUD_ID} .pane{display:none}#${HUD_ID} .pane.on{display:block}
+#${HUD_ID} .card{background:var(--surf);border:1px solid var(--line);border-radius:12px;padding:9px 10px;margin-bottom:8px}
+#${HUD_ID} .card.now{background:linear-gradient(135deg,rgba(246,195,67,.10),rgba(56,189,248,.04));border-color:rgba(246,195,67,.22)}
+#${HUD_ID} .ch{display:flex;align-items:center;justify-content:space-between;margin-bottom:4px}
+#${HUD_ID} .ch h4{margin:0;font-size:9.5px;font-weight:700;text-transform:uppercase;letter-spacing:.08em;color:var(--mut)}
+#${HUD_ID} .ch .chip{font-size:9.5px;font-weight:600;padding:1px 6px;border-radius:999px;background:rgba(255,255,255,.07);color:#cbd5e1;font-variant-numeric:tabular-nums}
+#${HUD_ID} .ch .chip.good{background:rgba(74,222,128,.14);color:var(--good)}
+#${HUD_ID} .ch .chip.warn{background:rgba(251,146,60,.16);color:var(--warn)}
+#${HUD_ID} .st{font-size:12px;font-weight:600;color:#fff;word-break:break-word}
+#${HUD_ID} .why{margin-top:3px;font-size:10.5px;color:#cbd5e1;line-height:1.38}
+#${HUD_ID} .upd{margin-top:5px;font-size:10.5px;color:var(--warn)}#${HUD_ID} .upd:empty{display:none}
+#${HUD_ID} .rest,#${HUD_ID} .ptsd{margin-top:3px;font-size:10px;color:var(--mut);font-variant-numeric:tabular-nums}#${HUD_ID} .rest:empty,#${HUD_ID} .ptsd:empty{display:none}
+#${HUD_ID} .spec-row{display:flex;align-items:center;gap:6px;padding:4px 0;border-top:1px solid rgba(255,255,255,.05);font-size:11px;font-variant-numeric:tabular-nums}
+#${HUD_ID} .spec-row:first-of-type{border-top:0;padding-top:2px}
+#${HUD_ID} .spec-id{font-weight:600;color:#fff;min-width:66px}
+#${HUD_ID} .spec-ppo{color:var(--good);font-weight:600}
+#${HUD_ID} .spec-meta{color:var(--mut);font-size:10px;margin-left:auto;text-align:right}
+#${HUD_ID} .auc-line{font-size:11px;color:#d1d5db;line-height:1.45;font-variant-numeric:tabular-nums}
+#${HUD_ID} .auc-line b{color:#fff}
+#${HUD_ID} .tg-grp{margin-bottom:10px}
+#${HUD_ID} .tg-grp h4{margin:0 0 6px;font-size:9.5px;font-weight:700;text-transform:uppercase;letter-spacing:.08em;color:var(--mut)}
+#${HUD_ID} .tg-row{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:6px 9px;background:var(--surf);border:1px solid var(--line);border-radius:10px;margin-bottom:5px;font-size:11.5px;color:#e2e8f0;cursor:pointer}
+#${HUD_ID} .tg-row input[type=checkbox]{appearance:none;-webkit-appearance:none;width:32px;height:18px;border-radius:999px;background:#272a36;border:1px solid rgba(255,255,255,.12);position:relative;cursor:pointer;flex:none;transition:background .15s}
+#${HUD_ID} .tg-row input[type=checkbox]::after{content:'';position:absolute;top:2px;left:2px;width:12px;height:12px;border-radius:50%;background:#94a3b8;transition:transform .15s,background .15s}
+#${HUD_ID} .tg-row input[type=checkbox]:checked{background:rgba(74,222,128,.28);border-color:rgba(74,222,128,.5)}
+#${HUD_ID} .tg-row input[type=checkbox]:checked::after{transform:translateX(14px);background:var(--good)}
+#${HUD_ID} .tg-row.inline{cursor:default}
+#${HUD_ID} select,#${HUD_ID} input[type=number],#${HUD_ID} input[type=text]{background:#090a0e;color:#f1f3f9;border:1px solid rgba(255,255,255,.14);border-radius:7px;padding:3px 7px;font:11px Inter,system-ui,sans-serif}
+#${HUD_ID} input[type=number]{width:68px}
+#${HUD_ID} .log-bar{display:flex;align-items:center;justify-content:space-between;margin-bottom:6px}
+#${HUD_ID} .log-list{max-height:290px;overflow:auto;scrollbar-width:thin;display:flex;flex-direction:column;gap:4px}
+#${HUD_ID} .le{display:flex;align-items:flex-start;gap:6px;padding:5px 7px;background:var(--surf);border:1px solid var(--line);border-radius:8px;font-size:10.5px;line-height:1.35}
+#${HUD_ID} .le .lt{color:var(--mut);font-variant-numeric:tabular-nums;font-size:9.5px;flex:none;margin-top:1px}
+#${HUD_ID} .le .lc{font-size:8.5px;font-weight:700;text-transform:uppercase;padding:1px 5px;border-radius:4px;flex:none;margin-top:1px}
+#${HUD_ID} .le .lc.fill{background:rgba(74,222,128,.16);color:var(--good)}
+#${HUD_ID} .le .lc.sale{background:rgba(246,195,67,.16);color:var(--acc)}
+#${HUD_ID} .le .lc.list{background:rgba(56,189,248,.16);color:var(--cyan)}
+#${HUD_ID} .le .lc.warn{background:rgba(251,146,60,.18);color:var(--warn)}
+#${HUD_ID} .le .lc.info{background:rgba(148,163,184,.14);color:#cbd5e1}
+#${HUD_ID} .le .lm{color:#e2e8f0;word-break:break-word;flex:1}
+#${HUD_ID} details{margin-top:6px;border-top:1px solid var(--line);padding-top:6px}
+#${HUD_ID} summary{cursor:pointer;font-size:10px;font-weight:700;text-transform:uppercase;letter-spacing:.07em;color:var(--mut);list-style:none}
 #${HUD_ID} summary::before{content:'▸ ';}#${HUD_ID} details[open]>summary::before{content:'▾ ';}
-#${HUD_ID} details details{margin-top:8px}
-#${HUD_ID} .row{display:flex;align-items:center;gap:8px;margin-top:8px;flex-wrap:wrap}
-#${HUD_ID} .sub{display:flex;flex-wrap:wrap;gap:5px 12px;margin-top:8px}
-#${HUD_ID} label{display:flex;align-items:center;gap:5px;color:#b3b8c5;font-size:11px;cursor:pointer}
+#${HUD_ID} .row{display:flex;align-items:center;gap:8px;margin-top:6px;flex-wrap:wrap}
+#${HUD_ID} .sub{display:flex;flex-wrap:wrap;gap:5px 10px;margin-top:6px}
 #${HUD_ID} .fl{display:block;width:100%;font-size:10.5px;color:var(--mut)}
 #${HUD_ID} .fl select,#${HUD_ID} .fl input[type=text]{display:block;width:100%;margin-top:2px}
-#${HUD_ID} select,#${HUD_ID} input[type=number],#${HUD_ID} input[type=text]{background:#0b0c10;color:#eee;border:1px solid #2b2e38;border-radius:7px;padding:3px 6px;font:11.5px ui-sans-serif,system-ui}
-#${HUD_ID} input[type=number]{width:64px}
 #${HUD_ID} .huntbox.off{display:none}
-#${HUD_ID} .sell .note{margin-top:5px;font-size:10px;color:var(--mut)}#${HUD_ID} .sell .note.warn{color:var(--warn)}
-#${HUD_ID} .sell .cnt{margin-top:5px;font-size:11px;font-variant-numeric:tabular-nums;color:#d1d5db}#${HUD_ID} .sell .cnt:empty{display:none}
-#${HUD_ID} .sell.off .sub,#${HUD_ID} .sell.off select{opacity:.45}
-#${HUD_ID} .ft{display:flex;align-items:center;gap:8px;padding:9px 12px;border-top:1px solid var(--line);flex:none}
-#${HUD_ID}.mini .ft{display:none}
-#${HUD_ID} .risk{flex:1;font-size:9.5px;color:#6b7080;line-height:1.3}
-#${HUD_ID} .go{border:0;border-radius:10px;padding:7px 16px;font-weight:700;cursor:pointer;background:var(--acc);color:#1a1200}
-#${HUD_ID} .go.retry{background:#374151;color:#fff;padding:7px 12px;margin-left:auto}
-#${HUD_ID} .go[hidden]{display:none}
-#${HUD_ID} .go.paused{background:#34d399;color:#04210f}
-#${HUD_ID} .trd div{font-size:10.5px;line-height:1.4;margin:2px 0;color:#b9bdc9}
-#${HUD_ID} .trd b{color:#e6e8ee}
-#${HUD_ID} .trd .pos{color:#5ad19a}
-#${HUD_ID} .trd .neg{color:#f87171}
+#${HUD_ID} .trd div{font-size:10.5px;line-height:1.4;margin:2px 0;color:#b9bdc9}#${HUD_ID} .trd b{color:#e6e8ee}#${HUD_ID} .trd .pos{color:var(--good)}#${HUD_ID} .trd .neg{color:var(--bad)}
+#${HUD_ID} .ev table{width:100%;border-collapse:collapse;font-size:10.5px;font-variant-numeric:tabular-nums}#${HUD_ID} .ev td{padding:1.5px 0}#${HUD_ID} .ev td.n{text-align:right;padding-left:6px;color:#c9cdd8}
+#${HUD_ID} .col{display:grid;grid-template-columns:1fr 1fr;gap:4px 8px;font-size:10.5px;color:#c9cdd8}
+#${HUD_ID} .sig{font-size:10.5px;color:#ddd6fe;max-height:90px;overflow:auto}
+#${HUD_ID} .ft{display:flex;align-items:center;gap:6px;padding:8px 12px;border-top:1px solid var(--line);flex:none;background:rgba(0,0,0,.18)}
+#${HUD_ID} .risk{flex:1;font-size:9px;color:#71778a;line-height:1.28}
+#${HUD_ID} .btn-sm{background:var(--surf2);border:1px solid var(--line);color:#e2e8f0;border-radius:8px;padding:4px 9px;font-size:10.5px;font-weight:600;cursor:pointer}
+#${HUD_ID} .btn-sm:hover{background:rgba(255,255,255,.12);color:#fff}
+#${HUD_ID} .btn-sm[hidden]{display:none}
 </style>
-<div class="hd"><span class="dot" data-dot></span><span class="ttl">Auto Opener <span class="ver" title="Script version">v${SCRIPT_VERSION}</span><span class="badge ${VIA_LOADER ? 'live' : 'alone'}" data-build title="">${VIA_LOADER ? 'LIVE UPDATE' : 'standalone'}</span></span><span class="mini-sum" data-mini></span><button class="ib min" data-act="min" title="Minimise">–</button></div>
+<div class="hd">
+  <span class="dot" data-dot></span>
+  <span class="ttl">GachaGD <span class="ver">v${SCRIPT_VERSION}</span><span class="pill-st" data-stpill>Running</span><span class="badge ${VIA_LOADER ? 'live' : 'alone'}" data-build>${VIA_LOADER ? 'LIVE' : 'LOCAL'}</span></span>
+  <span class="mini-sum" data-mini></span>
+  <div class="hd-acts">
+    <button class="ib play" data-act="toggle" title="Pause or resume"></button>
+    <button class="ib min" data-act="min" title="Minimise">–</button>
+  </div>
+</div>
+<div class="kpi">
+  <div class="kc">
+    <div class="kl"><span>Orbs</span><span data-k="regcap">–/5k</span></div>
+    <div class="kv" data-k="orbs">–</div>
+    <div class="kbar"><i data-regbar style="width:0%"></i></div>
+    <div class="ks" data-k="orbsub">regen · sale/claim</div>
+  </div>
+  <div class="kc">
+    <div class="kl"><span>Net Today</span><span data-k="dayrate">–</span></div>
+    <div class="kv" data-k="daynet">+0 pts</div>
+    <div class="ks" data-k="dayspent">0 spent</div>
+  </div>
+  <div class="kc">
+    <div class="kl"><span>Buy Orders</span><span data-k="ordcnt">0 open</span></div>
+    <div class="kv" data-k="ordtop">leg-icon</div>
+    <div class="ks" data-k="ordsub">scoring live…</div>
+  </div>
+  <div class="kc">
+    <div class="kl"><span>Auctions</span><span data-k="aucladder">≤5k</span></div>
+    <div class="kv" data-k="auccnt">0/4 open</div>
+    <div class="ks" data-k="aucsub">0/4 today</div>
+  </div>
+</div>
+<div class="tabs">
+  <button class="tab ${initTab === 'overview' ? 'on' : ''}" data-tab="overview">Overview</button>
+  <button class="tab ${initTab === 'controls' ? 'on' : ''}" data-tab="controls">Controls</button>
+  <button class="tab ${initTab === 'log' ? 'on' : ''}" data-tab="log">Log</button>
+</div>
 <div class="bd">
-  <div class="now"><small>Now</small><div class="st" data-st></div><div class="why" data-why></div><div class="upd" data-upd></div><div class="rest" data-rest></div><div class="ptsd" data-ptsd></div></div>
-  <div class="orbs"><b data-k="orbs">–</b><span>orbs</span><div class="nx"><span>next open</span><br><b data-k="next">–</b></div></div>
-  <div class="bar" title="Progress to the next pack you are paying for"><i data-tgtbar style="width:0"></i></div>
-  <div class="tgt"><span data-tgt></span><span data-tgteta></span></div>
-  <details data-led open style="margin:6px 0"><summary style="cursor:pointer"><b>Today: where points &amp; orbs come from</b></summary><div data-ledgr></div></details>
-  <section><h4>Pack choice</h4>
-    <div class="pick" data-pick></div>
-    <div class="mix" data-mix title="What the chosen pack's value is made of"></div>
-    <div class="lg"><span><em style="background:#5ad19a"></em>new prints</span><span><em style="background:#b48cff"></em>new &amp; rare bonus</span><span><em style="background:#6b7280"></em>dupes</span></div>
-    <div class="ev" data-ev></div>
-  </section>
-  <section><h4>Collection</h4><div class="col" data-col></div></section>
-  <section><h4>Trade-in &amp; Exchange check</h4><div class="trd" data-trade title="Trade-ins are advice only (never automated). Exchange buys follow the rule shown here and can be switched off with the Exchange buys toggle."></div></section>
-  <section><h4>Signed cards</h4><div class="sig" data-signed></div><div class="orphan" data-orphan></div><div class="drop" data-drop></div></section>
-  <section><h4>This session</h4>
-    <div class="grid">
-      <div class="c"><small>Packs</small><b data-k="packs">0</b></div>
-      <div class="c" title="Session leaderboard points gained from pack opens: the real marginal change of your score (duplicates at their 1/√n weight), not the cards' face values. Sales and market buys are not included."><small>Points</small><b data-k="pts">+0</b></div>
-      <div class="c"><small>New cards</small><b data-k="newc">0</b></div>
+  <div class="pane ${initTab === 'overview' ? 'on' : ''}" data-pane="overview">
+    <div class="card now">
+      <div class="ch"><h4>Now</h4><span class="chip" data-k="next">–</span></div>
+      <div class="st" data-st></div>
+      <div class="why" data-why></div>
+      <div class="upd" data-upd></div>
+      <div class="rest" data-rest></div>
+      <div class="ptsd" data-ptsd></div>
     </div>
-    <div class="ses" data-ses title="Successful opens in this tab session, per pack (free and paid)"></div>
-    <div class="tiers"><span class="r-legendary">Leg <b data-k="legendary">0</b></span><span class="r-mythic">Myth <b data-k="mythic">0</b></span><span class="r-impossible">Supreme <b data-k="impossible">0</b></span><span class="r-signed">Signed <b data-k="signed">0</b></span></div>
-    <div class="best" data-best></div>
-  </section>
-  <details data-set><summary>Settings</summary>
-    <div class="row">
-      <label title="Orbs to keep unspent">Keep in reserve <input type="number" min="0" step="50" data-c="reserve"></label>
-      <label title="Claim daily orbs and open Daily / free packs first"><input type="checkbox" data-c="freePacks"> Claim free packs</label>
-      <label title="v12.6: OFF (default) = market-only: orbs go to buy orders, auctions and the Exchange, never to paid packs, even at the cap. Free / daily packs still open. Turn ON only if pack odds beat the market again (packs are then the cap backstop)."><input type="checkbox" data-c="paidPacks"> <span data-paidlab>Paid packs: OFF (market-only)</span></label>
+    <div class="card">
+      <div class="ch"><h4>Dynamic Buy-Order Intelligence</h4><span class="chip good" data-ordbadge>Auto</span></div>
+      <div data-ordintel></div>
     </div>
-    <div class="row"><label class="fl" title="Comma-separated signed card names, chased before everything else. Default: i n j u r y.">Chase cards (first priority)<input type="text" data-c="chaseCards" placeholder="i n j u r y"></label></div>
-    <div class="sub">
-      <label title="Only used if Signed policy is not Off. In points mode the script never saves for signed cards: leftover orbs go to the best affordable points pack, or it waits."><input type="checkbox" data-c="saveForSigned"> Save orbs for signed</label>
-      <label title="Give up saving after this many hours, or sooner if ready hits 0. Chase cards keep saving.">Max wait (h) <input type="number" min="1" max="48" step="1" data-c="saveMaxHours"></label>
-      <label title="Slightly slower, less regular requests so the account looks more like a person."><input type="checkbox" data-c="humanPace"> Human pacing</label>
-        <label title="Now and then pauses for minutes (up to about an hour) like someone stepping away. It always resumes by itself and ends early before the orb cap could waste orbs."><input type="checkbox" data-c="awayBreaks"> Away breaks</label>
-      <label title="When a newer script is on GitHub, finish the current pack and refresh this tab so Tampermonkey can load it."><input type="checkbox" data-c="autoReload"> Auto-reload on update</label>
+    <div class="card">
+      <div class="ch"><h4>Auction Seller</h4><span class="chip" data-aucbadge>Proven first</span></div>
+      <div class="auc-line" data-aucintel></div>
     </div>
-    <details data-adv><summary>Advanced overrides</summary>
-      <div class="row"><label class="fl" title="Default: real leaderboard points per orb only. Auto mix adds a bonus for new and rare cards you don't own. This does not change signed-card priority.">Pack value<select data-c="goal">
-        <option value="points">Points only (recommended)</option><option value="auto">Auto mix (points + new/rare)</option><option value="collector">New &amp; rare cards first</option></select></label></div>
-      <div class="row"><label class="fl" title="One long quiet block at night (starts between 23:00 and 03:00 your time, about 8 hours, varied each night). Refill keeps going until the wallet is full at 5,000, so the first ~4 hours cost nothing; the rest cuts about this share of a day's orbs. Off = never rests. Orbs sit at the cap during it (the cap guard is paused only then); it always ends by itself and daily claims are not missed.">Nightly rest: on (ends before the cap) / Off<select data-c="restPct">
-        <option value="0">Off</option><option value="10">On — ends before the cap (default)</option><option value="15">On — ends before the cap</option><option value="20">On — ends before the cap</option></select></label></div>
-      <div class="row"><label class="fl" title="Default is off: signed cards only count for their real points, and never jump the queue. Auto restores injury-then-ready-signed priority. Hunt and Balanced are the older signed-first policies.">Signed policy<select data-c="mode">
-        <option value="points">Off — points only (default)</option><option value="auto">Signed first (injury, then ready signed)</option><option value="balanced">Balanced (~35% cap)</option><option value="hunt">Signed hunt</option></select></label></div>
-      <div class="huntbox" data-huntbox>
-        <div class="row"><select data-c="huntTarget" title="Which signed card to chase"></select></div>
-        <div class="row"><label title="Stop the hunt after this many paid orbs this session. 0 = no cap.">Budget <input type="number" min="0" step="100" data-c="huntBudget"></label></div>
-      </div>
-      <div class="sub">
-        <label title="How ready signed cards change the points pick. Off: shown only (default). Cautious: adds 5% of the extra signed points, cut by how fast others claim the copies. Full: the old best case (every hit is signed; usually overvalues)">Signed value <select data-c="signedValue"><option value="off">Off</option><option value="safe">Cautious</option><option value="full">Full</option></select></label>
-        <label title="Also treat signed copies with left&gt;0 but ready 0 as droppable (not confirmed; usually wastes orbs)."><input type="checkbox" data-c="stockLeft"> Count left&gt;0</label>
-        <label title="After a signed pull, click the site's Favorite button on that card."><input type="checkbox" data-c="favSigned"> Favourite signed</label>
-      </div>
-      <div class="sell" data-sellbox>
-        <div class="sub"><label title="Sells duplicate copies through the site's own card viewer. Never the last copy of a version, never signed. ON by default since v10; only sells when the orbs are worth more points than the copy adds."><input type="checkbox" data-c="sell"> <b>Sell duplicates</b></label></div>
-        <div class="row"><select data-c="sellPolicy" title="Which duplicates to sell"><option value="ev">Only +EV (marginal)</option><option value="all">All extras (costs points)</option></select></div>
-        <div class="sub">
-          <label title="Keep Mythic and Supreme copies"><input type="checkbox" data-c="protectHigh"> Keep Mythic/Supreme</label>
-          <label title="Also sell duplicates still listed under Recent pulls from earlier sessions"><input type="checkbox" data-c="sellOlder"> Older recent pulls</label>
-          <label title="v12.5: when the card window offers &quot;Sell to buy order&quot; for more than quick sell, sell the same duplicate there instead (same protections and +EV test; never the last copy, never vintage/signed)."><input type="checkbox" data-c="sellNow"> Sell to buy orders</label>
-          <label title="v12.5: value sale orbs at 0.85 × the leg-icon order pts/orb while those orders fill fast (last 2 within 30 min), only up to the next 1-2 orders, each sale needs orbs×value ≥ 1.25 × points lost, daily loss ≤ 80% of order points. OFF by default; the Trade-in panel shows a dry run."><input type="checkbox" data-c="sellOrbVal"> Sell for leg-icon orders</label>
-        </div>
-        <div class="cnt" data-sellcnt></div><div class="note" data-sellnote></div>
-        <div class="sub"><label title="Buys one card on the Exchange only when the exact print (its real version) adds marginal leaderboard points worth at least max(0.45, 1.15 × your best pack pts/orb) per orb, re-checked from a fresh collection read before each click and on the confirm box. ≤6,000 orbs each, ≤14,000 orbs/day, keeps a reserve for packs. ON by default."><input type="checkbox" data-c="market"> <b>Exchange buys</b></label></div>
-        <div class="sub"><label title="Places standing buy orders through the site's own Market → Exchange → Buy → By rarity form with &quot;Skip levels I have&quot; ticked, so every card it receives is a level you don't own (full score). Price ≤ score ÷ max(0.45, 1.15 × best pack pts/orb). One open order per rarity+version, ≤9,000 orbs held in orders, ≤6 orders / 16,000 orbs a day, keeps the pack reserve. Held orbs come back if you cancel the order on the Orders tab. ON by default."><input type="checkbox" data-c="orders"> <b>Rarity buy orders</b></label></div>
+    <details data-led open><summary>Today: Points &amp; Orbs Breakdown</summary><div data-ledgr style="margin-top:5px"></div></details>
+    <details data-details-extra><summary>Packs, Collection &amp; Market Checks</summary>
+      <div style="margin-top:6px">
+        <div class="pick" data-pick></div>
+        <div class="mix" data-mix></div>
+        <div class="lg" data-lg></div>
+        <div class="ev" data-ev></div>
+        <div class="trd" data-trade style="margin-top:6px"></div>
+        <div class="col" data-col style="margin-top:6px"></div>
+        <div class="sig" data-signed style="margin-top:6px"></div>
+        <div class="orphan" data-orphan></div>
+        <div class="drop" data-drop></div>
       </div>
     </details>
-  </details>
+  </div>
+  <div class="pane ${initTab === 'controls' ? 'on' : ''}" data-pane="controls">
+    <div class="tg-grp">
+      <h4>Core Engines</h4>
+      <label class="tg-row"><span>Rarity Buy Orders (1/spec)</span><input type="checkbox" data-c="orders"></label>
+      <label class="tg-row"><span>Exchange &amp; Auction Buys</span><input type="checkbox" data-c="market"></label>
+      <label class="tg-row"><span>Claim Free &amp; Daily Packs</span><input type="checkbox" data-c="freePacks"></label>
+      <label class="tg-row"><span data-paidlab>Paid packs: OFF (market-only)</span><input type="checkbox" data-c="paidPacks"></label>
+      <label class="tg-row"><span>Sell to Buy Orders (Sell-Now)</span><input type="checkbox" data-c="sellNow"></label>
+    </div>
+    <div class="tg-grp">
+      <h4>Schedule &amp; Safety</h4>
+      <div class="tg-row inline"><span>Keep in reserve (orbs)</span><input type="number" min="0" step="50" data-c="reserve"></div>
+      <div class="tg-row inline"><span>Nightly rest</span><select data-c="restPct"><option value="0">Off</option><option value="15">15% (~3.5h)</option><option value="25">25% (~6h)</option><option value="30">30% (~7h)</option></select></div>
+      <label class="tg-row"><span>Away breaks</span><input type="checkbox" data-c="awayBreaks"></label>
+      <label class="tg-row"><span>Human pacing</span><input type="checkbox" data-c="humanPace"></label>
+      <label class="tg-row"><span>Auto-reload on update</span><input type="checkbox" data-c="autoReload"></label>
+    </div>
+    <div class="tg-grp">
+      <h4>Quick-Sell Duplicates</h4>
+      <label class="tg-row"><span>Auto quick-sell</span><input type="checkbox" data-c="sell"></label>
+      <div class="tg-row inline"><span>Sell policy</span><select data-c="sellPolicy"><option value="ev">EV-positive only</option><option value="all">All spares</option></select></div>
+      <label class="tg-row"><span>Keep Mythic &amp; Supreme</span><input type="checkbox" data-c="protectHigh"></label>
+      <label class="tg-row"><span>Also sell older spares</span><input type="checkbox" data-c="sellOlder"></label>
+      <label class="tg-row"><span>Sell spares for leg-icon orders</span><input type="checkbox" data-c="sellOrbVal"></label>
+    </div>
+    <details data-adv><summary>Advanced Pack &amp; Signed Overrides</summary>
+      <div class="row"><label class="fl">Pack value<select data-c="goal"><option value="points">Leaderboard points / orb</option><option value="mix">Auto mix (points + new/rare)</option></select></label></div>
+      <div class="row"><label class="fl">Signed policy<select data-c="mode"><option value="points">Points only</option><option value="auto">Auto (signed when ready)</option><option value="hunt">Hunt target</option></select></label></div>
+      <div class="row huntbox off" data-huntbox><label class="fl">Hunt target<select data-c="huntTarget"></select></label><label class="fl">Hunt budget<input type="number" min="0" step="100" data-c="huntBudget"></label></div>
+      <div class="row"><label class="fl">Signed value<select data-c="signedValue"><option value="off">Off</option><option value="cautious">Cautious</option></select></label></div>
+      <div class="row"><label class="fl">Chase cards<input type="text" data-c="chaseCards" placeholder="i n j u r y"></label></div>
+      <div class="sub">
+        <label><input type="checkbox" data-c="saveForSigned"> Save for signed</label>
+        <label>Max wait (h) <input type="number" min="1" max="48" step="1" data-c="saveMaxHours"></label>
+        <label><input type="checkbox" data-c="stockLeft"> Count left not ready</label>
+        <label><input type="checkbox" data-c="favSigned"> Favourite signed</label>
+      </div>
+    </details>
+  </div>
+  <div class="pane ${initTab === 'log' ? 'on' : ''}" data-pane="log">
+    <div class="log-bar">
+      <span style="font-size:10.5px;color:var(--mut)" data-logcnt>0 events</span>
+      <div style="display:flex;gap:5px">
+        <button class="btn-sm" data-act="copydiag">Copy Diag</button>
+        <button class="btn-sm" data-act="clearlog">Clear</button>
+      </div>
+    </div>
+    <div class="log-list" data-loglist></div>
+  </div>
 </div>
-<div class="ft"><span class="risk">Automation is against gachagd's rules; your account could be banned.</span><button class="go retry" data-act="retry" hidden title="Clear waits and cooldowns and run the next check now">Retry</button><button class="go retry" data-act="wake" hidden title="End tonight's rest now">Wake now</button><button class="go" data-act="toggle"></button></div>`;
+<div class="ft">
+  <span class="risk">Automation is against gachagd's rules and carries ban risk.</span>
+  <button class="btn-sm" data-act="copydiag" title="Copy diagnostics snapshot">Diag</button>
+  <button class="btn-sm" data-act="retry" hidden>Retry</button>
+  <button class="btn-sm" data-act="wake" hidden>Wake</button>
+</div>`;
     document.body.appendChild(hud);
     try { const p = JSON.parse(localStorage.getItem(POS_LS) || 'null'); if (p && p.mini) { hud.classList.add('mini'); hud.querySelector('[data-act="min"]').textContent = '+'; } if (p && p.left != null) Object.assign(hud.style, { right: 'auto', bottom: 'auto', left: Math.min(p.left, innerWidth - 80) + 'px', top: Math.min(p.top, innerHeight - 40) + 'px' }); } catch (_) {}
     clampHud();
     const savePos = () => { try { localStorage.setItem(POS_LS, JSON.stringify({ mini: hud.classList.contains('mini'), left: hud.style.left ? hud.offsetLeft : null, top: hud.style.top ? hud.offsetTop : null })); } catch (_) {} };
-    // v12.6.9: keep the whole panel / pill inside the viewport (after drag, minimize, expand, resize, restore)
     function clampHud() {
       try {
         if (!hud.style.left) return;
@@ -6388,7 +6625,7 @@
     res.value = cfg.reserve; fp.checked = cfg.freePacks !== false; fillHuntTargets();
     res.addEventListener('change', () => { cfg.reserve = Math.max(0, Math.round(Number(res.value) || 0)); res.value = cfg.reserve; save(); wake?.(); });
     fp.addEventListener('change', () => { cfg.freePacks = fp.checked; save(); });
-    { const ppk = q('paidPacks'), ppl = hud.querySelector('[data-paidlab]');   // v12.6
+    { const ppk = q('paidPacks'), ppl = hud.querySelector('[data-paidlab]');
       const ppPaint = () => { ppk.checked = cfg.noPaidPacks === false; if (ppl) ppl.textContent = 'Paid packs: ' + (cfg.noPaidPacks === false ? 'ON (cap backstop)' : 'OFF (market-only)'); };
       ppPaint(); ppk.addEventListener('change', () => { cfg.noPaidPacks = !ppk.checked; save(); ppPaint(); log('paid packs →', cfg.noPaidPacks ? 'OFF (market-only)' : 'ON'); wake?.(); }); }
     const md = q('mode'), gl = q('goal'), ht = q('huntTarget'), hb = q('huntBudget');
@@ -6412,8 +6649,8 @@
     sv.addEventListener('change', () => { cfg.saveForSigned = sv.checked; if (!cfg.saveForSigned) S.saveStartedAt = 0; save(); log('save orbs for signed →', cfg.saveForSigned ? 'ON' : 'OFF'); paint(); wake?.(); });
     shrs.addEventListener('change', () => { cfg.saveMaxHours = Math.min(48, Math.max(1, Math.round(Number(shrs.value) || 6))); shrs.value = cfg.saveMaxHours; save(); paint(); wake?.(); });
     chs.addEventListener('change', () => { cfg.chaseCards = parseChaseCards(chs.value); chs.value = cfg.chaseCards.join(', '); save(); log('chase cards →', cfg.chaseCards.join(', ') || '(none)'); refreshPick(); paint(); wake?.(); });
-    { const oc = q('orders'); if (oc) { oc.checked = cfg.orders !== false; oc.addEventListener('change', () => { cfg.orders = oc.checked; save(); log('rarity buy orders →', cfg.orders ? 'ON' : 'OFF'); paint(); }); } }
-    const mkc = q('market'); mkc.checked = cfg.market !== false; mkc.addEventListener('change', () => { cfg.market = mkc.checked; save(); log('exchange buys →', cfg.market ? 'ON' : 'OFF'); paint(); });
+    { const oc = q('orders'); if (oc) { oc.checked = cfg.orders !== false; oc.addEventListener('change', () => { cfg.orders = oc.checked; save(); log('rarity buy orders →', cfg.orders ? 'ON' : 'OFF'); S.heavyPaintAt = 0; paint(); }); } }
+    const mkc = q('market'); mkc.checked = cfg.market !== false; mkc.addEventListener('change', () => { cfg.market = mkc.checked; save(); log('exchange buys →', cfg.market ? 'ON' : 'OFF'); S.heavyPaintAt = 0; paint(); });
     const sc = q('sell'), sp = q('sellPolicy'), sh = q('protectHigh'), so = q('sellOlder');
     sc.checked = !!cfg.sell; sp.value = cfg.sellPolicy === 'all' ? 'all' : 'ev'; sh.checked = cfg.protectHigh !== false; so.checked = !!cfg.sellOlder;
     sc.addEventListener('change', () => { cfg.sell = sc.checked; if (!cfg.sell) { S.queue = []; S.queued.clear(); S.olderQueued = false; } else { S.sellFails = 0; S.sellPausedUntil = 0; } save(); log('sell duplicates →', cfg.sell ? 'ON (' + cfg.sellPolicy + ')' : 'OFF'); paint(); wake?.(); });
@@ -6423,20 +6660,37 @@
     { const sov = q('sellOrbVal'); if (sov) { sov.checked = !!cfg.sellOrbVal; sov.addEventListener('change', () => { cfg.sellOrbVal = sov.checked; S.queue = []; S.queued.clear(); S.olderQueued = false; save(); log('sell for leg-icon orders →', cfg.sellOrbVal ? 'ON' : 'OFF'); paint(); }); } }
     { const snc = q('sellNow'); if (snc) { snc.checked = cfg.sellNow !== false; snc.addEventListener('change', () => { cfg.sellNow = snc.checked; if (snc.checked) { S.sellNowOffUntil = 0; S.sellNowFails = 0; } save(); log('sell to buy orders →', cfg.sellNow ? 'ON' : 'OFF'); }); } }
     hud.addEventListener('click', (e) => {
+      const tabBtn = e.target.closest('[data-tab]');
+      if (tabBtn) {
+        const t = tabBtn.dataset.tab;
+        setActiveTab(t);
+        hud.querySelectorAll('[data-tab]').forEach((b) => b.classList.toggle('on', b.dataset.tab === t));
+        hud.querySelectorAll('[data-pane]').forEach((p) => p.classList.toggle('on', p.dataset.pane === t));
+        S.heavyPaintAt = 0; paint();
+        return;
+      }
       const a = e.target.closest('[data-act]')?.dataset.act;
       if (a === 'toggle') {
         cfg.running = !cfg.running;
         if (cfg.running) { S.signedOut = false; S.fails = 0; S.downUntil = 0; S.slowUntil = 0; }
-        save(); log(cfg.running ? 'started' : 'paused'); paint(); wake?.();
+        save(); log(cfg.running ? 'started' : 'paused'); S.heavyPaintAt = 0; paint(); wake?.();
       } else if (a === 'retry') {
         retryNow();
       } else if (a === 'wake') {
-        if (S.rest && S.rest.state === 'resting') { restFinish(Date.now(), 'woken from the panel'); paint(); wake?.(); }
-      } else if (a === 'min') { hud.classList.toggle('mini'); e.target.textContent = hud.classList.contains('mini') ? '+' : '–'; clampHud(); savePos(); paint(); }
-      else if (!a && hud.classList.contains('mini') && !pillMoved) { hud.classList.remove('mini'); const mb = hud.querySelector('[data-act="min"]'); if (mb) mb.textContent = '–'; clampHud(); savePos(); paint(); }   // v12.6.9: click anywhere on the pill expands
+        if (S.rest && S.rest.state === 'resting') { restFinish(Date.now(), 'woken from the panel'); S.heavyPaintAt = 0; paint(); wake?.(); }
+      } else if (a === 'copydiag') {
+        copyDiagText();
+        const b = e.target.closest('[data-act="copydiag"]'); if (b) { const old = b.textContent; b.textContent = 'Copied!'; setTimeout(() => { if (b.isConnected) b.textContent = old; }, 1200); }
+      } else if (a === 'clearlog') {
+        S.uiLog = []; S.heavyPaintAt = 0; paint();
+      } else if (a === 'min') {
+        hud.classList.toggle('mini'); e.target.textContent = hud.classList.contains('mini') ? '+' : '–'; clampHud(); savePos(); S.heavyPaintAt = 0; paint();
+      } else if (!a && hud.classList.contains('mini') && !pillMoved) {
+        hud.classList.remove('mini'); const mb = hud.querySelector('[data-act="min"]'); if (mb) mb.textContent = '–'; clampHud(); savePos(); S.heavyPaintAt = 0; paint();
+      }
       pillMoved = false;
     });
-    for (const ev of ['keydown', 'pointerdown', 'click']) hud.addEventListener(ev, (e) => e.stopPropagation()); // keep keys/clicks away from the site
+    for (const ev of ['keydown', 'pointerdown', 'click']) hud.addEventListener(ev, (e) => e.stopPropagation());
     let drag = null, pillMoved = false;
     hud.querySelector('.hd').addEventListener('pointerdown', (e) => { if (e.target.closest('button')) return; pillMoved = false; drag = { x: e.clientX, y: e.clientY, l: hud.offsetLeft, t: hud.offsetTop }; e.preventDefault(); });
     addEventListener('pointermove', (e) => { if (!drag) return; if (Math.abs(e.clientX - drag.x) + Math.abs(e.clientY - drag.y) > 4) pillMoved = true; Object.assign(hud.style, { right: 'auto', bottom: 'auto', left: Math.min(innerWidth - 60, Math.max(4, drag.l + e.clientX - drag.x)) + 'px', top: Math.min(innerHeight - 30, Math.max(4, drag.t + e.clientY - drag.y)) + 'px' }); });
@@ -6477,160 +6731,101 @@
   }
   function paint() {
     const h = buildHud(); if (!h) return;
-    if (!h.isConnected) document.body.appendChild(h); // React may re-render <body> children
+    if (!h.isConnected) document.body.appendChild(h);
+    const now = Date.now();
     const set = (k, v) => { const n = h.querySelector(`[data-k="${k}"]`); if (n && n.textContent !== v) n.textContent = v; };
     const html = (sel, v) => { const n = h.querySelector(sel); if (n && n.innerHTML !== v) n.innerHTML = v; return n; };
-    const text = (sel, v) => { const n = h.querySelector(sel); if (n && n.textContent !== v) n.textContent = v; return n; };
-    { // v9.5.1: never a silent "Starting…" — say what the loop is waiting on, and offer Retry when it has been a while
-      const ph = S.phase, waited = ph ? Date.now() - ph.at : 0, sinceBoot = Date.now() - (S.bootAt || Date.now());
-      let st = S.status || '';
-      if (ph && waited > 12e3) st += ` — waiting on ${ph.what} (${Math.round(waited / 1000)}s)`;
-      else if (!ph && S.tone === 'work' && /^Starting/.test(st) && sinceBoot > 15e3) st += ` — first check running (${Math.round(sinceBoot / 1000)}s)`;
-      text('[data-st]', st);
-      const rb = h.querySelector('[data-act="retry"]');
-      if (rb) { const show = (ph && waited > 30e3) || (!ph && S.tone === 'work' && /^Starting/.test(S.status || '') && sinceBoot > 30e3); if (rb.hidden === !!show) rb.hidden = !show; }
+    const text = (sel, v) => { const n = h.querySelector(sel); if (n && n.textContent !== v) n.textContent = v; };
+    const bal = balance(), reg = typeof regenBal === 'function' ? regenBal() : bal;
+    const capSweep = typeof capSweepMode === 'function' && capSweepMode(now);
+    const resting = !!(S.rest && S.rest.state === 'resting' && now < S.rest.end);
+    const dot = h.querySelector('[data-dot]');
+    if (dot) dot.className = 'dot ' + (!cfg.running ? '' : S.statusKind === 'bad' ? 'bad' : (S.statusKind === 'warn' || capSweep) ? 'warn' : 'work');
+    const lB = typeof ledBreakdown === 'function' ? ledBreakdown(now) : null;
+    const lO = lB && lB.d && lB.d.orbs ? lB.d.orbs : null;
+    const dayNet = lB && lB.gain != null ? Math.round(lB.gain) : (lB ? Math.round((lB.rows || []).reduce((a, r) => a + (r.pts || 0), 0)) : 0);
+    const daySpent = lO ? Math.round((lO.packs || 0) + (lO.exchange || 0) + (lO.buynow || 0) + (lO.aucwin || 0) + (lO.orders || 0) + (lO.fees || 0)) : 0;
+    text('[data-mini]', `${reg != null ? '~' + Math.round(reg).toLocaleString() + '/5k' : '–'} · ${dayNet >= 0 ? '+' : ''}${dayNet.toLocaleString()} pts`);
+    tryReloadNow();
+    if (h.classList.contains('mini')) return;
+    const sp = h.querySelector('[data-stpill]');
+    if (sp) {
+      const stTxt = !cfg.running ? 'Paused' : capSweep ? 'Cap Sweep' : resting ? 'Resting' : 'Running';
+      sp.textContent = stTxt;
+      sp.className = 'pill-st' + (!cfg.running ? ' paused' : (capSweep || resting) ? ' warn' : '');
     }
-    const badge = h.querySelector('[data-build]'); if (badge) { const tt = lastCheckTitle(); if (badge.getAttribute('title') !== tt) badge.setAttribute('title', tt); }
-    text('[data-upd]', updateNotice());
-    text('[data-rest]', restLine());
-    try { const pt = pointsToday(); S.ptView = pt; const pe = text('[data-ptsd]', pt.text); if (pe && pe.getAttribute('title') !== pt.title) pe.setAttribute('title', pt.title); } catch (_) {}
-    try { ledTick(); html('[data-ledgr]', ledHtml()); } catch (e) { warn('ledger panel', e); }
-    { const wb = h.querySelector('[data-act="wake"]'); if (wb) { const show = restActive(); if (wb.hidden === !!show) wb.hidden = !show; } }
-    h.querySelector('[data-dot]').className = 'dot ' + (cfg.running ? S.tone : 'idle');
-    const now = Date.now(), bal = balance();
-    set('orbs', bal == null ? '–' : bal.toLocaleString());
-    { const ob = h.querySelector('.orbs > span'), rb = bal == null ? null : regenBal(bal), non = rb == null ? 0 : Math.max(0, Math.round(bal - rb));   // v12.6.6
-      const lab = non > 0 ? 'orbs · ~' + Math.round(rb).toLocaleString() + ' regen / ' + non.toLocaleString() + ' sale/claim' : 'orbs';
-      if (ob && ob.textContent !== lab) { ob.textContent = lab; ob.title = non > 0 ? 'Only regen orbs count toward the 5,000 cap; sale and daily-claim orbs do not' : ''; } }
-    set('next', !cfg.running ? 'paused' : S.nextAt > now ? fmtDur(S.nextAt - now) : S.tone === 'work' ? 'now' : '–');
-    set('packs', stats.free ? `${stats.paid}+${stats.free}` : String(stats.paid));
-    set('pts', '+' + Math.round(stats.points).toLocaleString());
-    set('newc', String(stats.newCards || 0));
-    for (const k of Object.keys(stats.tiers)) set(k, String(stats.tiers[k]));
-    set('signed', String(stats.signed || 0));
-    { const ss = sessSummary();
-      html('[data-ses]', ss.total ? `<div class="sh"><span>Opened</span><b>${ss.total}</b><span class="o">${ss.orbs.toLocaleString()} orbs spent</span></div>` + ss.rows.map((r) => `<div title="${esc(r.name)}: ${r.n} opened${r.free ? ` (${r.free} free)` : ''} · ${r.orbs.toLocaleString()} orbs"><span class="pn">${esc(String(r.name).replace(/ Pack$/, ''))}</span><b>${r.n}</b>${r.free && r.free < r.n ? `<i>${r.free} free</i>` : r.free ? '<i>free</i>' : ''}</div>`).join('') : '<div class="sh"><span>Opened</span><b>0</b></div>'); }
-    html('[data-best]', stats.best.map((c) => c.signed
-      ? `<div class="r-signed">★ SIGNED ${esc(c.name)} ${c.number}/${c.of} · ${Math.round(c.pts).toLocaleString()} pts</div>`
-      : `<div class="r-${c.rarity}">★ ${esc(c.name)} · ${RLABEL[c.rarity] || c.rarity} · ${Math.round(c.pts).toLocaleString()} pts</div>`).join(''));
-    const pick = S.pick || refreshPick();
-    // target bar: saving target, else next paid pack + reserve
-    const d = S.decision, pk = pick ? packInfo(pick.id) : null;
-    const need = d && d.action === 'save' ? d.need : pk && pk.price ? pk.price + (Number(cfg.reserve) || 0) : 0;
-    const frac = need && bal != null ? Math.min(1, bal / need) : 0;
-    const tb = h.querySelector('[data-tgtbar]'); if (tb) { const w = Math.round(frac * 100) + '%'; if (tb.style.width !== w) tb.style.width = w; tb.style.background = d && d.action === 'save' ? '#c084fc' : ''; }
-    text('[data-tgt]', need ? `${d && d.action === 'save' ? 'Saving for' : 'Next'}: ${(d && d.action === 'save' ? d.packName : pk?.name) || ''} · ${need.toLocaleString()}` : '');
-    const eta = need && bal != null && bal < need ? orbEta(need) : 0;
-    text('[data-tgteta]', eta ? `~${fmtDur(eta)}` : need && bal != null && bal >= need ? 'ready' : '');
-    text('[data-why]', pickWhyText(pick));
-    const r = S.ptsChoice?.row;
-    const pp = r && r.parts;
-    html('[data-pick]', !S.colKnown ? '<span class="pn">reading your collection…</span>' : pick ? `<span class="pn">${esc(pick.name || pick.id)}</span>${pick.price ? ` · ${pick.price} orbs` : ''}${r && r.id === pick.id && r.perOrb != null ? ` · value ${r.perOrb.toFixed(2)}/orb · ${r.ptsPerOrb != null ? r.ptsPerOrb.toFixed(2) + ' pts/orb' : ''}` : ''}${cfg.mode === 'hunt' && cfg.huntBudget ? ` · spent ${Math.round(stats.huntSpent || 0)}/${cfg.huntBudget}` : ''}` : '');
-    const mixRow = (S.evRows || []).find((x) => x.id === pick?.id) || r;
-    const mp = mixRow && mixRow.parts;
-    html('[data-mix]', mp && mp.score > 0 ? `<i style="width:${(100 * mp.newPts / mp.score).toFixed(1)}%;background:#5ad19a" title="new prints: points from prints you don't own"></i><i style="width:${(100 * mp.bonus / mp.score).toFixed(1)}%;background:#b48cff" title="bonus for new and rare cards"></i><i style="width:${(100 * mp.dupePts / mp.score).toFixed(1)}%;background:#6b7280" title="duplicates (counted at ${Math.round(100 * (S.weights?.dupeW ?? DUPE_WEIGHT))}%)"></i>` : '');
-    const evEl = h.querySelector('[data-ev]');
-    if (evEl) {
-      const rows = (S.evRows || []).filter((x) => x.perOrb != null).sort((a, b) => b.perOrb - a.perOrb).slice(0, 8);
-      const top = rows.length ? rows[0].perOrb : 1;
-      const parts = [];
-      if (mp && mp.score > 0) parts.push(`<div>${blendWhy(mixRow)}</div>`);
-      { const sr = (mixRow && mixRow.signedFull > 0) ? mixRow : (S.evRows || []).filter((x) => x.signedFull > 0).sort((a, b) => b.signedFull - a.signedFull)[0];
-        if (sr) { const bp = sr.basePts ?? (sr.ptsPerOrb - (sr.signedAdd || 0));
-          parts.push(sr.signedAdd > 0
-            ? `<div>${esc(sr.name)}: base ${bp.toFixed(3)} pts/orb + ${sr.signedAdd.toFixed(3)} cautious signed premium (best case +${sr.signedFull.toFixed(3)}, unverified)</div>`
-            : `<div title="Whether a pull of a ready signed card comes out signed is decided on the server. Not counted in the pick (Advanced → Signed value).">Ready signed cards, not counted: ${esc(sr.name)} base ${bp.toFixed(3)} pts/orb · signed best case +${sr.signedFull.toFixed(3)}, cautious +${sr.signedSafe.toFixed(3)}</div>`); } }
-      if (cfg.mode === 'points') parts.push('<div>Points only: signed cards do not jump the queue.</div>');
-      if (cfg.mode !== 'points' && (S.signedSkip || []).length && !(mixRow && mixRow.signedAdd > 0)) parts.push(`<div>Skipped ${S.signedSkip.map((e) => `${esc(e.card.name)} (owned ×${e.owned})`).join(', ')} — a second copy does not beat the value pack</div>`);
-      if (rows.length) parts.push(`<table><tr><td>Pack</td><td class="n" title="real leaderboard points per orb (1/√n per copy group)">pts/orb</td><td class="n" title="cards you have no copy of, per pack opened">new/open</td><td class="n" style="width:60px" title="the blended score the pick uses">Value/orb</td></tr>${rows.map((x) => `<tr class="${x.id === S.ptsCurrent ? 'cur' : ''}"><td>${esc(x.name.replace(/ Pack$/, ''))}${x.est ? '~' : ''}</td><td class="n">${x.ptsPerOrb != null ? x.ptsPerOrb.toFixed(2) : '–'}</td><td class="n">${x.parts ? x.parts.newCardsPerOpen.toFixed(1) : '–'}</td><td><div class="mb" title="${x.perOrb.toFixed(3)}" style="width:${Math.max(4, Math.round(54 * x.perOrb / top))}px;margin-left:auto"></div></td></tr>`).join('')}</table>`);
-      if (S.weights) parts.push(`<div>Auto mix: dupes count ${Math.round(100 * S.weights.dupeW)}% · rare lean ×${S.weights.lean.toFixed(2)} (commons–rares ${Math.round(100 * S.weights.lowDone)}% collected)${S.weights.goal !== 'auto' ? ` · <span class="warn">override: ${esc(S.weights.goal)}</span>` : ''}</div>`);
-      if (!S.colKnown) parts.push(`<div class="warn">${esc(S.colNote || 'Collection not read yet — values assume no copies owned (~)')}</div>`);
-      if (S.crawlNote) parts.push(`<div>${esc(S.crawlNote)}</div>`);
-      if (S.floorNote) parts.push(`<div class="warn">${esc(S.floorNote)}</div>`);
-      const ehtml = parts.join('');
-      if (evEl.innerHTML !== ehtml) evEl.innerHTML = ehtml;
+    const tog = h.querySelector('[data-act="toggle"]');
+    if (tog) { tog.textContent = cfg.running ? 'Pause' : 'Start'; tog.classList.toggle('paused', !cfg.running); }
+    const regN = reg != null ? Math.max(0, Math.round(reg)) : null;
+    const saleN = (bal != null && regN != null) ? Math.max(0, Math.round(bal - regN)) : 0;
+    set('orbs', bal != null ? Math.round(bal).toLocaleString() : '–');
+    set('regcap', regN != null ? `~${regN.toLocaleString()}/5k` : '–/5k');
+    set('orbsub', saleN > 0 ? `+${saleN.toLocaleString()} sale/claim` : 'regen wallet');
+    const rb = h.querySelector('[data-regbar]');
+    if (rb && regN != null) { rb.style.width = Math.min(100, Math.round((regN / 5000) * 100)) + '%'; rb.classList.toggle('hot', regN >= 4600); }
+    set('daynet', `${dayNet >= 0 ? '+' : ''}${dayNet.toLocaleString()} pts`);
+    set('dayrate', daySpent > 0 ? `${(dayNet / daySpent).toFixed(2)}/o` : '–');
+    set('dayspent', `${daySpent.toLocaleString()} orbs spent`);
+    const nextMs = Math.max(0, (S.nextAt || 0) - now);
+    set('next', !cfg.running ? 'paused' : S.busy ? 'busy' : nextMs > 0 ? fmtDur(nextMs) : 'ready');
+    text('[data-st]', S.status || (cfg.running ? 'Running' : 'Paused'));
+    text('[data-why]', S.pick ? pickWhyText(S.pick) : '');
+    const updEl = h.querySelector('[data-upd]');
+    if (updEl) updEl.textContent = S.updateFound ? `Update v${S.updateFound} available` + (cfg.autoReload !== false ? ' (auto-reload armed)' : '') : '';
+    text('[data-rest]', resting ? `Nightly rest until ${new Date(S.rest.end).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}` : '');
+    const ptsdEl = h.querySelector('[data-ptsd]');
+    if (ptsdEl) ptsdEl.textContent = S.ptsCurrent != null ? `Collection score: ${Math.round(S.ptsCurrent).toLocaleString()} pts` : '';
+    const rbtn = h.querySelector('[data-act="retry"]'); if (rbtn) rbtn.hidden = !(S.downUntil > now || S.slowUntil > now || S.fails > 0);
+    const wbtn = h.querySelector('[data-act="wake"]'); if (wbtn) wbtn.hidden = !resting;
+    if (S.heavyPaintAt && now - S.heavyPaintAt < 3000) return;
+    S.heavyPaintAt = now;
+    const ranked = ordRankSpecs(now);
+    const prim = ordPrimarySpec(now);
+    const stalled = prim ? ordSpecStalled(prim, now) : false;
+    const sec = stalled ? ordSecondarySpec(now) : null;
+    const openArr = (S.mine && !S.mine.bad && Array.isArray(S.mine.open)) ? S.mine.open.filter((o) => o && o.side === 'buy' && (o.status === undefined || o.status === 'open') && (Number(o.qty) || 0) > (Number(o.filled) || 0)) : [];
+    set('ordcnt', `${openArr.length} open`);
+    const topR = ranked[0];
+    set('ordtop', topR ? `${topR.sp.id} · ${topR.ppo.toFixed(2)}/o` : 'scanning');
+    set('ordsub', stalled && sec ? `stalled → +1 ${sec.id}` : (S.ordNote || 'waiting for fills'));
+    const ob = h.querySelector('[data-ordbadge]');
+    if (ob) { ob.textContent = stalled ? (sec ? `Stall → ${sec.id}` : 'Stalled') : (openArr.length ? `${openArr.length} active` : 'Auto'); ob.className = 'chip ' + (stalled ? 'warn' : 'good'); }
+    const ordRows = ranked.slice(0, 4).map((r, idx) => {
+      const isOpen = S.mine && !S.mine.bad && ordOpenN(r.sp, S.mine) > 0;
+      const tag = isOpen ? 'OPEN' : idx === 0 ? '#1' : (sec && r.sp.id === sec.id ? 'STALL' : `#${idx + 1}`);
+      const leftStr = r.left != null ? `${r.left} left` : 'pool ok';
+      return `<div class="spec-row"><span class="spec-id">${esc(r.sp.id)}</span><span class="spec-ppo">${r.ppo.toFixed(2)} pts/o</span><span class="spec-meta">${r.fp.toLocaleString()}o · ${leftStr} · ${tag}</span></div>`;
+    }).join('');
+    html('[data-ordintel]', ordRows || '<div class="auc-line" style="color:var(--mut)">Waiting for pack &amp; order book data…</div>');
+    const aucOpen = typeof aucMyOpenCount === 'function' ? aucMyOpenCount() : 0;
+    const aucD = typeof aucDay === 'function' ? aucDay() : { lists: 0 };
+    const rung = typeof aucLadderBand === 'function' ? aucLadderBand(now) : 0;
+    const rungLab = rung === 0 ? '≤5k' : rung === 1 ? '5–10k' : rung === 2 ? '10–20k' : '20k+';
+    set('aucladder', `Rung ${rung + 1} (${rungLab})`);
+    set('auccnt', `${aucOpen}/4 open`);
+    set('aucsub', `${aucD.lists || 0}/4 listed today`);
+    const aucCands = typeof aucSellCands === 'function' ? aucRankDemand(aucSellCands() || [], now) : [];
+    const topA = aucCands[0];
+    html('[data-aucintel]', topA
+      ? `Top candidate: <b>${esc(topA.name || topA.item)}</b> · +${Math.round(topA.eg).toLocaleString()} net pts (${topA.opp ? topA.opp.toFixed(1) : '?'} o/pt · T${topA.dem})`
+      : `No proven candidates ready right now · ladder ${rungLab} · ${aucOpen}/4 open`);
+    const tab = getActiveTab();
+    if (tab === 'overview') {
+      html('[data-ledgr]', typeof ledHtml === 'function' ? ledHtml() : '');
+      const extraOpen = h.querySelector('[data-details-extra]')?.open;
+      if (extraOpen) {
+        if (typeof tradeAdvice === 'function') html('[data-trade]', tradeAdvice() || '');
+        if (S.pick) html('[data-pick]', `<b>${esc(S.pick.name || '')}</b>`);
+      }
+    } else if (tab === 'log') {
+      const entries = S.uiLog || [];
+      text('[data-logcnt]', `${entries.length} event${entries.length === 1 ? '' : 's'}`);
+      html('[data-loglist]', entries.length
+        ? entries.slice(0, 50).map((e) => `<div class="le"><span class="lt">${new Date(e.t).toTimeString().slice(0, 8)}</span><span class="lc ${esc(e.cat)}">${esc(e.cat)}</span><span class="lm">${esc(e.msg)}</span></div>`).join('')
+        : '<div style="color:var(--mut);font-size:11px;padding:8px 0">No events logged yet.</div>');
     }
-    // collection: site progress (per difficulty owned/total), else our own estimate
-    const sets = S.progress && S.progress.sets;
-    let chtml = '';
-    if (sets) chtml = DIFF_ORDER.filter((k) => sets[k] && sets[k].total).map((k) => { const s = sets[k], f = s.owned / s.total; return `<div title="${s.owned.toLocaleString()} of ${s.total.toLocaleString()} ${k} cards">${k}<span>${(100 * f).toFixed(f > 0.995 && f < 1 ? 1 : 0)}%</span><div class="bar"><i style="width:${(100 * f).toFixed(1)}%;background:${DIFF_COLOR[k] || '#888'}"></i></div></div>`; }).join('');
-    else if (S.completion && S.completion.inPacks != null) chtml = `<div>Cards in packs<span>${(100 * S.completion.inPacks).toFixed(0)}%</span><div class="bar"><i style="width:${(100 * S.completion.inPacks).toFixed(1)}%"></i></div></div>`;
-    else chtml = '<div>Reading your collection…</div>';
-    html('[data-col]', chtml);
-    { let thtml = '<div>Reading your collection…</div>';
-      try {
-        const a = tradeAdvice();
-        if (a) {
-          const sg = (x) => `<span class="${x >= 0 ? 'pos' : 'neg'}">${x >= 0 ? '+' : '−'}${Math.abs(x).toFixed(0)}</span>`;
-          const lines = [];
-          if (a.plan.n && a.net < 0) lines.push(`<div class="warn" data-tradewarn>⚠ The site's "Trade in duplicates" would lose ≈<b>${Math.round(-a.net).toLocaleString()} pts</b> (${a.plan.n.toLocaleString()} spare copies). The opener never presses it.</div>`);
-          else if (a.plan.n) lines.push(`<div data-tradewarn>The site's "Trade in duplicates" ≈ ${sg(a.net)} pts by this estimate — the opener still never presses it.</div>`);
-          if (a.plan.n) {
-            lines.push(`<div>Trade in duplicates: <b>${a.plan.n}</b> spare cop${a.plan.n === 1 ? 'y' : 'ies'} · value ${a.quoted ? `<b>${a.value.toFixed(0)} pts</b> (site quote ${fmtCheckTime(a.quoteAt)})` : `~${a.value.toFixed(0)} pts (estimate: open the site's trade-in box for the real quote)`}</div>`);
-            lines.push(`<div>You lose <b>${a.plan.loss.toFixed(0)} pts</b> of copy weighting · cards back ≈ ${a.gain.toFixed(0)} pts (${Math.round(100 * a.share)}% new-print share${a.shareEst ? ', guess' : ''}) → net ${sg(a.net)} pts</div>`);
-            if (a.sellNet != null) lines.push(`<div>Quick-selling them instead: ${Math.round(a.plan.orbs).toLocaleString()} orbs ≈ ${a.sellPts.toFixed(0)} pts at ${a.bestPts.toFixed(2)} pts/orb → net ${sg(a.sellNet)} pts</div>`);
-          } else lines.push('<div>No spare duplicates to trade in.</div>');
-          lines.push(...vinLines());
-          if (S.snStats && S.snStats.n) lines.push('<div>Sold to buy orders (Sell now): ' + S.snStats.n + ' · +' + Math.round(S.snStats.extra).toLocaleString() + ' orbs over quick sell</div>');
-          if (a.ceil) lines.push(`<div>Exchange: buy a card you don't own only below <b>C ${a.ceil.common.toFixed(1)} · U ${a.ceil.uncommon.toFixed(1)} · R ${a.ceil.rare.toFixed(0)} · E ${a.ceil.epic.toFixed(0)} · L ${Math.round(a.ceil.legendary).toLocaleString()} · M ${Math.round(a.ceil.mythic).toLocaleString()}</b> orbs (standard; foil ×3.5, full-art ×4.1). A 2nd copy is worth 71% of that.</div>`);
-          { const dd = mktDay(); const best = mktBestPts(); const need = best ? mktNeedPpo(best) : null;
-            lines.push(cfg.market ? `<div>Exchange buys ON: one card per visit, only if the exact print's marginal points ÷ price ≥ <b>${need ? need.toFixed(2) : '?'}</b> pts/orb (max(${MKT_MIN_PPO}, ${MKT_EDGE} × best pack ${best ? best.toFixed(2) : '?'})); saves up for a listing up to ${tgtMaxPrice().toLocaleString()} orbs. Today: ${dd.n} bought, <b>${dd.orbs.toLocaleString()}</b> orbs (no daily limit). Trade-ins stay advice only.</div>` : '<div>Exchange buys OFF — advice only. Trade-ins stay advice only.</div>');
-            if (cfg.market && S.tgt) { const t = S.tgt, b = balance(), nd = tgtNeed(t);
-              lines.push(`<div data-xtgt><b>Saving for:</b> ${esc(t.name)} [${esc(t.rarity)} ${mktVerLabel(t)}] · <b>${t.price.toLocaleString()}</b> orbs · ${t.ppo.toFixed(2)} pts/orb (${t.marg.toFixed(0)} pts) · saved <b>${b == null ? '–' : Math.max(0, b - (t.bal0 || 0)).toLocaleString()}</b> orbs so far (${b == null ? '–' : b.toLocaleString()}/${nd.toLocaleString()}) · paid opens paused · gives up by ${fmtLocalTime(Date.now() + Math.max(0, TGT_MAX_MS - tgtAwakeMs(t)))}${t.restFrom > 0 ? ' + rest hours (resting now, kept over the rest)' : ''}</div>`); }
-            else if (cfg.market && S.tgtLast && Date.now() - S.tgtLast.at < 3 * 3600e3) lines.push(`<div>Last save: ${esc(S.tgtLast.name)} — ${S.tgtLast.why === 'bought' ? 'bought' : 'save dropped: ' + esc(S.tgtLast.why)} (${fmtCheckTime(S.tgtLast.at)})</div>`);
-            if (cfg.market) { const tt = mktTopTargets(4); lines.push(tt.length ? '<div>Top Exchange targets seen: ' + tt.map((t) => `${esc(t.name)} [${esc(t.rarity)} ${mktVerLabel(t)}] ${t.from.toLocaleString()} orbs · ${t.ppo.toFixed(2)} pts/orb${t.pass ? ' ✓' : ''}`).join(' · ') + '</div>' : '<div>Top Exchange targets: none seen yet (listed after an Exchange visit).</div>'); }
-            if (cfg.market) { const xs = exLegIconSkip(); if (xs) lines.push('<div data-exskip>' + esc(xs) + '</div>'); }
-            if (cfg.market) lines.push(...(S.mktLog || []).map((l) => `<div>${esc(l)}</div>`));
-            if (cfg.auctions !== false && (cfg.market || cfg.sell)) lines.push(...aucLines()); }
-          if (cfg.orders !== false) { try { const pl = ordPlan(); const held = ordCommitted(); const od = ordDay();
-            try { const fb = ordFallbackStatus(); if (fb) lines.push('<div data-ordfb>' + esc(fb) + '</div>'); } catch (_) {}
-            try { for (const sp of ORD_SPECS.filter((x) => x.multi)) { const fs = ordFillStats(sp), k = ordSink(); lines.push('<div data-ordfill><b>' + esc(sp.id) + ' fills:</b> today ' + fs.today + ' · last 24 h ' + fs.n24 + (fs.medLat != null ? ' · median fill time ' + fmtDur(fs.medLat) : '') + ' · open ' + ordOpenN(sp, aucMineRef()) + '/' + ordMultiCap(sp) + ' · line ' + ordLine(sp).toLocaleString() + (k ? ' · sales valued at ' + k.val.toFixed(2) + ' pts/orb (room ' + Math.round(k.room).toLocaleString() + ' orbs)' : ' · sales valued at the pack rate') + '</div>'); } } catch (_) {}
-            try { const d = sellOrbValDry(), sd = sellDay(); lines.push('<div data-sovdry><b>Sell spares for leg-icon orders</b> (' + (cfg.sellOrbVal ? 'ON' : 'OFF - dry run') + '): ' + (d.k ? 'orbs valued ' + d.k.val.toFixed(2) + ' pts/orb (0.85 × ' + d.k.ppo.toFixed(2) + '), sale needs orbs×value ≥ 1.25 × points lost · now: ' + d.n + ' copies → ' + Math.round(d.orbs).toLocaleString() + ' orbs, −' + Math.round(d.lost).toLocaleString() + ' pts, net ≈ ' + Math.round(d.orbs * d.k.val - d.lost).toLocaleString() + ' pts · qualifying in total: ' + d.all.toLocaleString() + ' (' + Math.round(d.allOrbs).toLocaleString() + ' orbs, −' + Math.round(d.allLost).toLocaleString() + ' pts)' : esc(d.why || 'not available')) + ' · today lost to these sales ' + Math.round(sd.ovLost || 0) + ' pts (cap 80% of order points). Only Recent-pulls copies can be sold by the opener.</div>'); } catch (_) {}
-            lines.push('<div>Rarity buy orders ON (skip levels you own): ' + (pl.length ? pl.map((x) => esc(x.sp.id) + ' ≤' + x.price.toLocaleString() + ' (' + (ordScore(x.sp) / x.price).toFixed(2) + ' pts/orb)').join(' · ') : 'waiting for best pack rate') + ' · held in orders ' + (held == null ? '?' : held.toLocaleString()) + ' · today ' + od.n + ' orders (no daily limit), ' + od.orbs.toLocaleString() + ' orbs</div>');
-            if (S.mine && Array.isArray(S.mine.open)) { const mo = S.mine.open.filter((o) => o && o.side === 'buy' && ordSpecOf(o)); if (mo.length) lines.push('<div>Open rarity orders: ' + mo.map((o) => esc(ordSpecOf(o).rarity + ' ' + (ordSpecOf(o).combo || 'standard')) + ' ' + (Number(o.filled) || 0) + '/' + o.qty + ' filled @ ≤' + o.price).join(' · ') + '</div>'); }
-            lines.push(...(S.ordLog || []).map((l) => '<div>' + esc(l) + '</div>')); } catch (_) {} }
-          thtml = lines.join('');
-        }
-      } catch (e) { thtml = '<div>Trade-in check unavailable.</div>'; }
-      html('[data-trade]', thtml); }
-    // signed: ready list first, then live-but-not-ready
-    const sig = h.querySelector('[data-signed]');
-    if (sig) {
-      const live = (S.signedList || []).filter((e) => entryLive(e, now)).sort((a, b) => (b.ready || 0) - (a.ready || 0));
-      const lines = live.slice(0, 12).map((e) => {
-        const packs = (S.packs || []).filter((p) => !p.retired && S.cardChance[p.id]?.[e.card.key] > 0).map((p) => p.name.replace(/ Pack$/, '').replace('Easy & Medium', 'E&M').replace('Hard & Insane', 'H&I'));
-        const star = nameMatchesChase(e.card?.name, cfg.chaseCards) ? '★ ' : '';
-        const rr = releaseRate(e, now);
-        const ownedN = signedOwnedCount(S.own, e.card && e.card.key, e.of);
-        return `<div title="${esc(`${e.left}/${e.of} left${packs.length ? ' · in ' + packs.join(', ') : ' · not in any pack yet'}${rr ? ` · ~${rr >= 1 ? rr.toFixed(0) : rr.toFixed(1)} copies/h leaving the pool` : ''}${ownedN ? ` · you own ${ownedN}` : ''}`)}"><span>${star}${esc(e.card.name)}</span><span style="color:#8b90a0">${packs.length ? esc(packs.slice(0, 2).join(', ')) : '—'}</span><span class="rd ${e.ready ? '' : 'z'}">${e.ready ? e.ready + ' ready' : '0 ready'}</span>${ownedN ? `<span class="own">owned ×${ownedN}</span>` : ''}</div>`;
-      });
-      if (live.length > 12) lines.push(`<div class="empty">+${live.length - 12} more live</div>`);
-      const notes = (S.readyNotes || []).slice(0, 3).map((b) => `<div class="go-live">ready up: ${esc(b.name)} ${b.from}→${b.to}</div>`);
-      const shtml = notes.concat(lines.length ? lines : ['<div class="empty">No live signed cards with copies left.</div>']).join('');
-      if (sig.innerHTML !== shtml) sig.innerHTML = shtml;
-    }
-    const lines = orphanReadyText(S.signedList, S.packs, S.cardChance, now);
-    html('[data-orphan]', (S.saveSkipNote ? [S.saveSkipNote] : []).concat(lines).map((t) => `<div>${esc(t)}</div>`).join(''));
-    const dropAt = nextSignedDrop(now);
-    let dtxt = '';
-    if (dropAt) {
-      const at = (S.signedList || []).filter((e) => e.from && Date.parse(e.from) === dropAt);
-      dtxt = `Next unlock in ${fmtDur(dropAt - now)}${at[0]?.card?.name ? ' · ' + at[0].card.name + (at.length > 1 ? ' +' + (at.length - 1) : '') : ''}`;
-    }
-    text('[data-drop]', dtxt);
     const hb = h.querySelector('[data-huntbox]'); if (hb) hb.classList.toggle('off', cfg.mode !== 'hunt');
     fillHuntTargets();
-    const sbox = h.querySelector('[data-sellbox]'); sbox.classList.toggle('off', !cfg.sell);
-    const net = -stats.soldPts + EM_PTS_PER_ORB * stats.soldOrbs;
-    text('[data-sellcnt]', cfg.sell || stats.sold ? `Sold ${stats.sold} · +${Math.round(stats.soldOrbs).toLocaleString()} orbs · Δpts ${net >= 0 ? '+' : '−'}${Math.abs(net).toFixed(1)}${S.queue.length ? ` · queue ${S.queue.length}` : ''}` : '');
-    const nt = h.querySelector('[data-sellnote]'), warnAll = cfg.sellPolicy === 'all';
-    const ntxt = warnAll ? `⚠ The k-th extra copy still adds 1/√k of its points. Selling every extra is a net loss in sims. Mythic/Supreme, signed, vintage, favourites never sold; one copy always kept.` : 'Sells a duplicate only when its orbs beat the points that copy still adds (score / √n).';
-    if (nt.textContent !== ntxt) { nt.textContent = ntxt; nt.classList.toggle('warn', warnAll); }
-    text('[data-mini]', `${bal == null ? '–' : bal.toLocaleString()} orbs · ${pick ? (pick.name || pick.id).replace(' Pack', '') : '–'}`);
-    const go = h.querySelector('[data-act="toggle"]');
-    go.textContent = cfg.running ? 'Pause' : 'Start';
-    go.classList.toggle('paused', !cfg.running);
-    tryReloadNow();
   }
 
 
@@ -6655,7 +6850,7 @@
     window.__gdao = { ordFreeBal, ordNearCapFallback, ordLegIconOpen, ordFallbackBlocked, ordFallbackStatus, ordPlan, ordMultiCap, ordOpenIn, ordOpenN, aucOrderRate, aucSafeRate, aucDemand, aucDemTier, aucRankDemand, aucDemNoteAuc, aucDemNoteSales, aucDem, aucMinStart, aucGainOk, aucPickTile, aucTileKind, exLegIconSkip, claimPhase, claimOrbs, aucKeyCanon, aucKeySame, aucEffKey, aucSiteItems, aucNoteSiteItems, aucSkipToday, vinKeepForQuote, aucSellOne, aucSellPool, aucSellCandsQ, ordOpenN, ordOpenFor, sellOrbValDry, capLeftMs, hDelay, humanSlack, visitOk, visitNote, ordLegIconLeft, maybeSell, ordFillsFast, sellLossOk, ordFillTimed, ordFillStats, ordSink, sellDest, aucSafeRate, ordWakeOnFunds, mfOrdersHold, ordBestSpec, aucOverflowNeed, aucCeil, aucMineRef, aucOrderKeep, ordFillPrice, ordGatePrice, ordLine, ordLineAdj, ordSeen, ORD_FILL_DEFAULT, ordNeedPpo, mktDay, mfHighBal, ordDayOff, sellNowPick, sellNowOne, onSellNowResponse, isVintageCopy, vinTradeIn, vinKeepPts, vinFlags, vinLines, vinMult, aucSellPool, protectReason, readViewer, mfOrdersUnread, mfCapImminent, mfPassNeeded, mfPassBeforePacks, mfShortenBackoff, maybeOrders, maybeMarket, maybeAuction, ledObserve, ledArmSnap, PT_FORMULA, ledForget, ledEvent, ledHold, ledFee, ledSale, ledSold, ledUnsold, ledDay, ledTick, ledBreakdown, ledHtml, ledHeld, ledOrdersSeen, ledResetPts, pointsToday, onLoaderUpdated, confirmUnknownUpdate, maybeClearUpdateGuard, applyRemoteVersion, onMine, signedRunFactor, soleOk, readViewer, aucCeil, aucCandidates, aucBnEntry, aucPending, aucListFee, aucNet, aucGainOk, aucMinStart, aucSellProtect, aucSellCands, aucDay, aucSellMem, aucLiveInit, aucLines, onAucList, onAucDetail, onAucMine, maybeAuction, aucNow, AUC_DAY_BIDS, AUC_DAY_WINS, AUC_DAY_ORBS, AUC_CEIL_MAX, tgtAwakeMs, tgtRestMark, step, tgtCheck, tgtArmEval, tgtArm, tgtDisarm, tgtLoad, tgtSave, tgtSane, tgtInit, tgtNeed, tgtLine, tgtFunded, tgtMaxPrice, restWithin, mktKeep, mktBigAt, mktBigSave, ordReleasePlan, maybeRelease, isTradeInControl, MKT_DAY_BUYS, MKT_DAY_ORBS, MKT_BIG, TGT_LS, ORD_DAY_N, ORD_DAY_ORBS, pointsToday, ptsNow, ptDayStart, ptNyToUtc, ptNyParts, PT_LS, restGate, restSizing, restPlanNext, restFinish, restLoad, restSave, restSane, restPct, restActive, restLine, restUrgentClaim, claimPhase, REST_LS, REST_CENTER_H, REST_JITTER_H, maybeOrders, ordEval, ordPlan, ordPrice, ordQty, ordScore, ordCommitted, ordDay, onMine, onSpecQuote, ordReadForm, ordFormOk, ordQuoteOk, ORD_SPECS, ORD_HOLD_MAX, maybeMarket, mktEval, mktParseItem, mktTopTargets, mktTileMods, mktBestPts, mktNeedPpo, marketCandidates, mktCeiling, mktValue, mktDay, onMarketList, apiGet, startAwayBreak, breakGate, breakHeadroomMs, nearCap, capGuardLine, oddsBoosted, hpress, hmove, MOUSE, sellDay, wantsToSell, retryNow, openPaceDelay, balance, SCRIPT_VERSION, VIA_LOADER, cfg, S, stats, verCmp, parseMetaVersion, checkForUpdate, tryReloadNow, isIdle, loadUpd, saveUpd, maybeClearUpdateGuard, updateNotice, UPDATE_URL, UPD_LS, RELOAD_MAX, RELOAD_RETRY_MS, UPDATE_EVERY_MS, SIGNED_POLL_MS, CHANCE_MAX_AGE, inDailyDropWindow, nextSignedDelay, signedPollMinGap, trackReleases, releaseRate, releaseActive, chanceMaxAge, rollChanceEvery, logNormalBetween, openPaceDelay, isSignedPickUrgent, upcomingFromPolls, scheduleFromPolls, maybeRefreshSigned, utcMidnight, nextUtcMidnight, fmtCheckTime, lastCheckTitle, applyRemoteVersion, saveForDecision, orphanReadyText, orphanReadyEntries, maxOrbsInWindow, readyCardOfPick, SAVE_DEFAULT_MS, parseChaseCards, normName, nameMatchesChase, findActiveChase, pickBestPackForTarget, CHASE_ODDS_BAND, pickPaidPackFrom, versionTable, packPointsEV, buildOwnership, ownAdd, marginalGain, printTotalSorted, pointsTable, choosePointsPack, chooseBestPointsPack, chooseAffordablePack, historyEV, fmtEvTable, blendWeights, completionStats, blendWhy, bonusOf, onProgress, pickWhyText, signedOwnedCount, signedPullCard, signedMarginalForEntry, unsignedMarginalForEntry, splitReadySigned, readySignedPerOrb, ownedSignedPerOrb, applyReadySignedValue, applyOwnedSignedValue, DUPE_WEIGHT, NEW_CARD_BONUS, currentPoints, onCollection, isFullCollectionUrl, onPulledForEV, encodeTabs, decodeTabs, contentsStale, crawlContents, maybeSyncCollection, ensureFreshForOpen, PAID_COL_MAX_AGE, PAID_SIGNED_MAX_AGE, SWITCH_MARGIN, EV_FLOOR, copyScore, printKey, reveal, closeDialog, packDialog, selectPack, openBtn, agreeGate, AGREE_ERR_RE, orbCap, capGuardLine, nearCap, ORB_CAP_DEFAULT, inMaintenance, isTradePack, rescaleTabs, tradeInPlan, newShareOf, exchangeCeilings, tradeAdvice, markCollectionStale, onTradeInRead, freePacks, paidPacks, lastPullRows, PACK_PTS, CT_LS };
     Object.assign(window.__gdao, { claimPressure, dealHold, dealBuf, dealExcess, ordPendingNeed, sellDest, sellRate, mktReqMatches, onMarketOrder, tgtBlocksOpen, sleep, passGuard, passResume, PASS_ABORT, hpress, apiGet, tgtOnChange, tgtSaneWhy, tgtLoad, tgtSave, tgtArm, tgtDisarm, tgtCheck, tgtNeed, tgtFunded, tgtInit, markGone, goneFromRequest, batchEnd, sellGainOk, protectReason, batchGate, claimMayProceed, ordSizing, ordGatePrice, pullsMissingFrom, onOpenedCards, forgetCopy, wdDecide, wdTick, WD_STUCK_RE, MKT_MIN_PPO, MKT_EDGE, MKT_RESERVE, MKT_PER_BUY_MAX, versionKey, ordKeep, packInfo, dupMarginal, SELL_MIN_GAIN, SELL_MIN_EDGE, loop });
   }
-  if (typeof window !== 'undefined' && window.__GDAO_TEST__) Object.assign(window.__gdao, { aucListGapMs, updateTick, directUpdateCheck, applyRemoteVersion, tryReloadNow, ordLegIconStalled, ordLegIconOpenAge, ordPlan, BUY_FLOOR_PPO, buyWaitForCap, mktEval, aucCeil, mfCapImminent, ordNearCapFallback, ordCommitted, ordEval, ORD_SPECS, ordIdleSkip, aucBuyLegIconSkip, aucListDue, ordFillsStalled, ordFillsFast, exLegIconSkip, isPaidPack, paidPacksOff, capSweep, capSweepMode, capSweepNeed, capSweepMissed, mktSpendBal, packBal, marketOnlyStep, windfallWake, ordBookAt, ordBookProbe, open, maybeSell, aucPending, ordBeatsTarget, dealHoldTarget, aucOverflowNeed, aucHasOverflow, aucOrderKeep, aucSnipeKeep, ledEscrowReconcile, aucSnipeWatch, aucBnScan, aucReleasePick, aucBuyBackoff, aucScan, aucExpNet, aucPSell, AUC_PEER_K, aucDay, aucDaySave, mktOrderReserve, ordLastFill, attMarginal, attOptions, attOrderRate, attSupply, attSupplyNote, aucPx, aucPxFill, aucSellCandsQ, aucSellOne, aucWindowNext, AUC_NEVER_KEY, itemKeyOf, aucDecide, aucSellPool, aucSellCands, aucLadder, aucLadderOutcome, aucHoursFor, aucEndOk, aucQuoteMem, aucQuoteFrom, realRate, ordFillPrice, ordQuickFloor, ordStalePick, ordTouch, ordSeen, ordBookMem, ordNeedPpo, ordGatePrice, ordPlan, ordEval, ordSizing, windfall, windfallHeld, mktPerBuyMax, packCal, packCalAdd, packCalMem, ledWallet, ledRefund, ledCredit, mktBestPts, mktEval, regenBal, mktNeedPpo, nearCap });   // v12.1 tests
+  if (typeof window !== 'undefined' && window.__GDAO_TEST__) Object.assign(window.__gdao, { buildHud, paint, sporadicPick, nonRepeatGap, sporadicOrder, aucEffScore, realRate, ordSpecLeft, ordRankSpecs, ordPrimarySpec, ordSecondarySpec, ordSpecStalled, aucListGapMs, updateTick, directUpdateCheck, applyRemoteVersion, tryReloadNow, ordLegIconStalled, ordLegIconOpenAge, ordPlan, BUY_FLOOR_PPO, buyWaitForCap, mktEval, aucCeil, mfCapImminent, ordNearCapFallback, ordCommitted, ordEval, ORD_SPECS, ordIdleSkip, aucBuyLegIconSkip, aucListDue, ordFillsStalled, ordFillsFast, exLegIconSkip, isPaidPack, paidPacksOff, capSweep, capSweepMode, capSweepNeed, capSweepMissed, mktSpendBal, packBal, marketOnlyStep, windfallWake, ordBookAt, ordBookProbe, open, maybeSell, aucPending, ordBeatsTarget, dealHoldTarget, aucOverflowNeed, aucHasOverflow, aucOrderKeep, aucSnipeKeep, ledEscrowReconcile, aucSnipeWatch, aucBnScan, aucReleasePick, aucBuyBackoff, aucScan, aucExpNet, aucPSell, AUC_PEER_K, aucDay, aucDaySave, mktOrderReserve, ordLastFill, attMarginal, attOptions, attOrderRate, attSupply, attSupplyNote, aucPx, aucPxFill, aucSellCandsQ, aucSellOne, aucWindowNext, AUC_NEVER_KEY, itemKeyOf, aucDecide, aucSellPool, aucSellCands, aucLadder, aucLadderOutcome, aucHoursFor, aucEndOk, aucQuoteMem, aucQuoteFrom, realRate, ordFillPrice, ordQuickFloor, ordStalePick, ordTouch, ordSeen, ordBookMem, ordNeedPpo, ordGatePrice, ordPlan, ordEval, ordSizing, windfall, windfallHeld, mktPerBuyMax, packCal, packCalAdd, packCalMem, ledWallet, ledRefund, ledCredit, mktBestPts, mktEval, regenBal, mktNeedPpo, nearCap });   // v12.1 tests
   document.addEventListener('gd-loader-updated', (e) => { if (S.booted) onLoaderUpdated(e); else S.pendingLoaderUpdate = e; });
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', boot); else boot();
 })();
