@@ -1,7 +1,8 @@
 // ==UserScript==
 // @name         GD Gacha - Auto Opener (Points + Signed)
 // @namespace    http://tampermonkey.net/
-// @version      13.1.0
+// @version      13.1.1
+// v13.1.1: quick-sell audit log — every confirmed quick-sell (deep-spare Sell custom groups + single-card Recent-pulls quick-sells) is recorded persistently (gdao:qs-log:v1, last 500) and listed in Copy Status under "Quick-Sells (N)", plus one Activity Log line per sold card group
 // v13.1.0: on-demand deep-spare quick-seller (Collection -> Sell custom) — idle while a leg-icon buy order is open, tops up to next leg-icon threshold using lowest-marginal-cost spares (base/sqrt(n) < 0.80 * R), fail-closed protections, per-row Sell now + 1s confirm lock, session-based pacing (48/day)
 // v13.0.3: Firefox auto-reload - gd-loader-updated with an unreadable detail (Firefox hides event.detail) now does a guarded one-shot reload, since the loader only fires it after caching a different version; Copy Status "Today: net" uses the same figure as the HUD card
 // v13.0.2: buy orders only hold cheaper specs back for an OPEN leg-icon order (v13.0.0/13.0.1 also held them back while an open leg-std was the dynamic #1, e.g. when leg-icon was over the points gate, starving epic-icon/myth-std and overflowing the regen cap); Auction Seller card shows the card name and never +NaN
@@ -197,7 +198,7 @@
       if (typeof window !== 'undefined' && window.__gdOpenerVersion) return String(window.__gdOpenerVersion);
       if (typeof GM_info !== 'undefined' && GM_info.script && GM_info.script.version) return String(GM_info.script.version);
     } catch (e) {}
-    return '13.1.0';
+    return '13.1.1';
   })();
   function fmtCheckTime(ts) {
     try { return new Date(ts).toLocaleTimeString('en-US', { timeZone: 'America/New_York', hour: 'numeric', minute: '2-digit' }); } catch (e) { return ''; }
@@ -223,7 +224,7 @@
       }
       if (!S.uiLog) S.uiLog = [];
       S.uiLog.unshift({ t: Date.now(), cat, msg: msg.slice(0, 220) });
-      if (S.uiLog.length > 80) S.uiLog.length = 80;
+      if (S.uiLog.length > 320) S.uiLog.length = 320;   // v13.1.1: room for per-card quick-sell lines of a full deep batch (was 80)
     } catch (_) {}
   }
   const log = (...a) => { console.log(...TAG, ...a); uiLogPush('log', a); };
@@ -3007,6 +3008,7 @@
       stats.sold++; stats.soldOrbs += r.amount || p2; stats.soldPts += lost; S.sellFails = 0;
         if (!((r.amount || p2) * (S.ptsChoice?.bestPts || 0) * 0.92 > lost + 0.05)) { const sd = sellDay(); sd.ovLost = (sd.ovLost || 0) + lost; sd.ovN = (sd.ovN || 0) + 1; sellDaySave(); }   // v12.5: counted against the daily guard
         ledSale(r.amount || p2, lost, 'quick-selling ' + c.name);
+        qsLogPull(c, r.amount || p2, lost, nHad);   // v13.1.1 audit (before forgetCopy)
         forgetCopy(c.uid); drop(c);
         log(`sold ${c.name} [${c.rarity}] for ${r.amount || p2} orbs (−${lost.toFixed(1)} pts of ${s2.toFixed(1)}, ${left[1]} left, was copy #${nHad})`);
       } else {
@@ -3100,6 +3102,164 @@
   const DQS_MOD_ORDER = ['foil', 'full-art', 'icon', 'special', 'golden'];
   const DQS_MOD_LABELS = { foil: 'Holo', 'full-art': 'Full art', icon: 'Icon', special: 'Special', golden: 'Gold' };
   const DQS_RAR_LABELS = { common: 'Common', uncommon: 'Uncommon', rare: 'Rare', epic: 'Epic', legendary: 'Legendary', mythic: 'Mythic', impossible: 'Supreme' };
+
+  // ───── v13.1.1: persistent quick-sell audit log (Copy Status + Activity Log) ─────
+  // Records EVERY quick-sell the bot confirms: deep-spare Sell custom groups (src 'dqs') and single-card Recent-pulls
+  // quick-sells (src 'pull'). Read-only bookkeeping: never changes what gets sold. Buy-order "Sell now" sales are not quick-sells.
+  const QS_LOG_LS = 'gdao:qs-log:v1';
+  const QS_LOG_MAX = 500;   // pruned oldest-first
+  function qsLogLoad() {
+    if (!Array.isArray(S.qsLog)) {
+      let v = null;
+      try { v = JSON.parse(localStorage.getItem(QS_LOG_LS) || 'null'); } catch (_) { v = null; }
+      S.qsLog = Array.isArray(v) ? v.filter((e) => e && typeof e === 'object' && Number.isFinite(e.ts)) : [];
+      if (S.qsLog.length > QS_LOG_MAX) S.qsLog = S.qsLog.slice(-QS_LOG_MAX);
+    }
+    return S.qsLog;
+  }
+  function qsLogSave() { try { localStorage.setItem(QS_LOG_LS, JSON.stringify(qsLogLoad())); } catch (_) {} }
+  function qsRound(x, d) { const m = Math.pow(10, d); return Math.round((Number(x) || 0) * m) / m; }
+  function qsVerText(rarity, mods, series) {
+    let ml = 'Standard';
+    try { ml = dqsModLabel(mods); } catch (_) {}
+    const ser = Number(series) > 1 ? ' · Series ' + Number(series) : '';
+    return String(rarity || '?') + ' · ' + String(ml).toLowerCase() + ser;
+  }
+  function qsEtTime(ts) {
+    try { return new Date(ts).toLocaleTimeString('en-GB', { timeZone: 'America/New_York', hour: '2-digit', minute: '2-digit', hour12: false }); } catch (_) { return '--:--'; }
+  }
+  function qsEtDay(ts) {
+    try { return new Date(ts).toLocaleDateString('en-CA', { timeZone: 'America/New_York' }); } catch (_) { return ''; }
+  }
+  function qsLine(e, withDay) {
+    const tag = e.src === 'pull' ? '[pull]' : '[deep]';
+    const day = withDay ? qsEtDay(e.ts).slice(5) + ' ' : '';
+    const part = e.partial ? ' [partial ' + e.qty + '/' + e.selQty + ']' : '';
+    const cpo = e.orbs > 0 ? qsRound(e.ptsLost / e.orbs, 2).toFixed(2) : '?';
+    return '[' + day + qsEtTime(e.ts) + ' ET] ' + tag + ' ' + e.name + ' (' + e.ver + ') x' + e.qty + ' (kept ' + e.kept + ')' + part
+      + ' | +' + qsRound(e.orbs, 1) + ' orbs | -' + qsRound(e.ptsLost, 1).toFixed(1) + ' pts | ' + cpo + ' pts/orb';
+  }
+  function qsLogAdd(entries) {
+    try {
+      const arr = qsLogLoad();
+      for (const e of entries) {
+        if (!e || !(e.qty > 0)) continue;
+        arr.push(e);
+        try { log('quick-sell ' + qsLine(e, false).replace(/^\[[^\]]*\] /, '')); } catch (_) {}
+      }
+      if (arr.length > QS_LOG_MAX) arr.splice(0, arr.length - QS_LOG_MAX);
+      qsLogSave();
+    } catch (_) {}
+  }
+  // Single-card Recent-pulls quick-sell (sellOne), called after the site confirmed the sale and BEFORE forgetCopy.
+  function qsLogPull(c, orbs, lost, nHad) {
+    try {
+      const n = Number(nHad) || 1;
+      const o = Number(orbs) || 0;
+      qsLogAdd([{ ts: Date.now(), src: 'pull', name: c.name, rarity: c.rarity, ver: qsVerText(c.rarity, c.modifiers, c.series), qty: 1,
+        kept: Math.max(0, n - 1), orbs: o, ptsLost: qsRound(lost, 3), costPerOrb: o > 0 ? qsRound(lost / o, 4) : null }]);
+    } catch (_) {}
+  }
+  // Deep-spare Sell custom batch: one entry per sold card group, reconciled against the uids the site says it sold.
+  function qsLogDeep(plan, selectedRows, soldUids, soldCount, amount, selectedCopies) {
+    try {
+      const ts = Date.now();
+      const owned = Array.isArray(S.ownedCards) ? S.ownedCards : [];
+      const byUid = new Map();
+      for (const c of owned) if (c && c.uid != null) byUid.set(c.uid, c);
+      const rowKeyOf = (c) => { let mk = ''; try { mk = dqsModKey(c.modifiers); } catch (_) {} return String(c.key) + '|' + c.rarity + '|' + mk + '|' + (c.series ?? 1); };
+      let targetOrbs = null;
+      try { targetOrbs = dqsTargetOrbs(ts).target; } catch (_) {}
+      const rRate = plan && Number.isFinite(plan.r) ? qsRound(plan.r, 4) : null;
+      const entries = [];
+      const groups = [];   // { item, selQty, uids: sold uids attributed, qty }
+      const idx = new Map();
+      for (const sr of selectedRows || []) {
+        const g = { item: sr.item, selQty: sr.qty, uids: [], qty: 0 };
+        groups.push(g);
+        for (const u of (sr.item.uids || []).slice(0, sr.qty)) idx.set(u, g);
+      }
+      if (Array.isArray(soldUids) && soldUids.length) {
+        const extra = new Map();
+        for (const u of soldUids) {
+          let g = idx.get(u);
+          if (!g) {   // sold uid not among the selected uids: attribute by the card's row, else its own group
+            const c = byUid.get(u);
+            if (c) g = groups.find((x) => x.item.rowKey === rowKeyOf(c));
+            if (!g) {
+              const k = c ? rowKeyOf(c) : 'uid:' + u;
+              g = extra.get(k);
+              if (!g) { g = { item: c ? { name: c.name, rarity: c.rarity, mods: dqsModKey(c.modifiers), series: c.series ?? 1, rowKey: k, totalOwned: null, qty: 0, orbs: 0, loss: 0 } : { name: 'uid ' + u, rarity: '?', mods: '', series: 1, rowKey: k, totalOwned: null }, selQty: 0, uids: [], qty: 0, extra: true }; extra.set(k, g); groups.push(g); }
+            }
+          }
+          g.uids.push(u);
+        }
+        for (const g of groups) g.qty = g.uids.length;
+      } else {
+        // No uid list (confirmed via wallet delta): selectedCopies sold when balance rose, else scale by orbs received.
+        let frac = 1;
+        if (soldCount > 0 && soldCount < selectedCopies) frac = soldCount / selectedCopies;
+        else if (!(soldCount > 0) && selectedCopies > 0) { const sel = (selectedRows || []).reduce((a, sr) => a + (sr.item.orbs || 0) * (sr.qty / Math.max(1, sr.item.qty)), 0); frac = sel > 0 ? Math.min(1, amount / sel) : 1; }
+        for (const g of groups) { g.qty = frac >= 1 ? g.selQty : Math.round(g.selQty * frac); g.uids = (g.item.uids || []).slice(0, g.qty); }
+      }
+      // Per-copy points lost, same order/formula as the batch accounting (verCount decremented as copies leave).
+      const vc = new Map();
+      const lossOf = new Map();
+      for (const g of groups) {
+        let loss = 0, orbs = 0, known = 0;
+        for (const u of g.uids) {
+          const c = byUid.get(u);
+          if (!c) continue;
+          known++;
+          const vk = versionKey(c);
+          if (!vc.has(vk)) vc.set(vk, S.verCount.get(vk) || 1);
+          const n = vc.get(vk);
+          loss += copyScore(c) / Math.sqrt(Math.max(1, n));
+          vc.set(vk, Math.max(0, n - 1));
+          orbs += dqsQuickSellOrbs(c);
+        }
+        if (known < g.qty || !g.uids.length) {   // fall back to the planned per-copy averages for unknown copies
+          const pq = Math.max(1, g.item.qty || g.selQty || 1);
+          const miss = Math.max(0, g.qty - known);
+          loss += (g.item.loss || 0) / pq * miss;
+          orbs += (g.item.orbs || 0) / pq * miss;
+        }
+        lossOf.set(g, { loss, orbs });
+      }
+      const partialBatch = soldCount > 0 && soldCount < selectedCopies;
+      for (const g of groups) {
+        if (!(g.qty > 0)) continue;
+        const it = g.item;
+        const lo = lossOf.get(g) || { loss: 0, orbs: 0 };
+        let total = Number(it.totalOwned);
+        if (!Number.isFinite(total)) { const c0 = byUid.get(g.uids[0]); total = c0 ? owned.filter((x) => x && rowKeyOf(x) === rowKeyOf(c0)).length : g.qty + 1; }
+        const e = { ts, src: 'dqs', name: it.name, rarity: it.rarity, ver: qsVerText(it.rarity, String(it.mods || '').split('+').filter(Boolean), it.series),
+          qty: g.qty, kept: Math.max(0, total - g.qty), orbs: qsRound(lo.orbs, 2), ptsLost: qsRound(lo.loss, 3), costPerOrb: lo.orbs > 0 ? qsRound(lo.loss / lo.orbs, 4) : null, rRate, targetOrbs };
+        if (g.selQty > 0 && g.qty < g.selQty && partialBatch) { e.partial = true; e.selQty = g.selQty; }
+        if (g.extra) e.unplanned = true;
+        entries.push(e);
+      }
+      qsLogAdd(entries);
+    } catch (_) {}
+  }
+  function qsDiagLines() {
+    try {
+      const arr = qsLogLoad();
+      if (!arr.length) return ['Quick-Sells (0): none yet'];
+      const today = qsEtDay(Date.now());
+      const nToday = arr.filter((e) => qsEtDay(e.ts) === today).length;
+      const copies = arr.reduce((a, e) => a + (Number(e.qty) || 0), 0);
+      const orbs = arr.reduce((a, e) => a + (Number(e.orbs) || 0), 0);
+      const out = ['Quick-Sells (' + arr.length + '): ' + nToday + ' today, ' + copies.toLocaleString() + ' copies, +' + Math.round(orbs).toLocaleString() + ' orbs (newest first' + (arr.length >= QS_LOG_MAX ? ', last ' + QS_LOG_MAX + ' kept' : '') + ')'];
+      let prevDay = null;
+      for (let i = arr.length - 1; i >= 0; i--) {
+        const e = arr[i], d = qsEtDay(e.ts);
+        out.push('  ' + qsLine(e, d !== today || (prevDay !== null && prevDay !== d)));
+        prevDay = d;
+      }
+      return out;
+    } catch (_) { return ['Quick-Sells (?): unavailable']; }
+  }
 
   function dqsDay(now = Date.now()) {
     const k = new Date(now).toLocaleDateString('en-CA', { timeZone: 'America/New_York' });
@@ -3497,6 +3657,7 @@
       }
 
       const toForget = soldUids.length ? soldUids : [...allowedUids].slice(0, soldCount);
+      qsLogDeep(plan, selectedRows, soldUids, soldCount, amount, selectedCopies);   // v13.1.1 audit (before forgetCopy)
       let actualLoss = 0;
       if (soldUids.length) {
         for (const u of soldUids) {
@@ -6998,7 +7159,8 @@
         `Deep Quick-Sell: ${cfg.deepQuickSell !== false ? 'ON' : 'OFF'} | Today: ${dqsDay().copies} sold (${dqsDay().sessions}/${DQS_DAILY_MAX_SESSIONS} sessions), +${dqsDay().orbs.toLocaleString()} orbs, +${Math.round(dqsDay().net).toLocaleString()} net pts | ${dqsStatusShort()}`,
         ...(d ? [`Today: net ${Math.round((d.pts || 0) - (d.loss || 0)).toLocaleString()} pts, ${Math.round(d.spent || 0).toLocaleString()} orbs spent`] : []),
         `Recent log:`,
-        ...(S.uiLog || []).slice(0, 12).map((e) => `  [${new Date(e.t).toTimeString().slice(0, 8)}][${e.cat}] ${e.msg}`)
+        ...(S.uiLog || []).slice(0, 12).map((e) => `  [${new Date(e.t).toTimeString().slice(0, 8)}][${e.cat}] ${e.msg}`),
+        ...qsDiagLines()
       ];
       const txt = lines.join('\n');
       if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(txt).catch(() => {});
@@ -7566,7 +7728,7 @@
     window.__gdao = { ordFreeBal, ordNearCapFallback, ordLegIconOpen, ordFallbackBlocked, ordFallbackStatus, ordPlan, ordMultiCap, ordOpenIn, ordOpenN, aucOrderRate, aucSafeRate, aucDemand, aucDemTier, aucRankDemand, aucDemNoteAuc, aucDemNoteSales, aucDem, aucMinStart, aucGainOk, aucPickTile, aucTileKind, exLegIconSkip, claimPhase, claimOrbs, aucKeyCanon, aucKeySame, aucEffKey, aucSiteItems, aucNoteSiteItems, aucSkipToday, vinKeepForQuote, aucSellOne, aucSellPool, aucSellCandsQ, ordOpenN, ordOpenFor, sellOrbValDry, capLeftMs, hDelay, humanSlack, visitOk, visitNote, ordLegIconLeft, maybeSell, ordFillsFast, sellLossOk, ordFillTimed, ordFillStats, ordSink, sellDest, aucSafeRate, ordWakeOnFunds, mfOrdersHold, ordBestSpec, aucOverflowNeed, aucCeil, aucMineRef, aucOrderKeep, ordFillPrice, ordGatePrice, ordLine, ordLineAdj, ordSeen, ORD_FILL_DEFAULT, ordNeedPpo, mktDay, mfHighBal, ordDayOff, sellNowPick, sellNowOne, onSellNowResponse, isVintageCopy, vinTradeIn, vinKeepPts, vinFlags, vinLines, vinMult, aucSellPool, protectReason, readViewer, mfOrdersUnread, mfCapImminent, mfPassNeeded, mfPassBeforePacks, mfShortenBackoff, maybeOrders, maybeMarket, maybeAuction, ledObserve, ledArmSnap, PT_FORMULA, ledForget, ledEvent, ledHold, ledFee, ledSale, ledSold, ledUnsold, ledDay, ledTick, ledBreakdown, ledHtml, ledHeld, ledOrdersSeen, ledResetPts, pointsToday, onLoaderUpdated, confirmUnknownUpdate, maybeClearUpdateGuard, applyRemoteVersion, onMine, signedRunFactor, soleOk, readViewer, aucCeil, aucCandidates, aucBnEntry, aucPending, aucListFee, aucNet, aucGainOk, aucMinStart, aucSellProtect, aucSellCands, aucDay, aucSellMem, aucLiveInit, aucLines, onAucList, onAucDetail, onAucMine, maybeAuction, aucNow, AUC_DAY_BIDS, AUC_DAY_WINS, AUC_DAY_ORBS, AUC_CEIL_MAX, tgtAwakeMs, tgtRestMark, step, tgtCheck, tgtArmEval, tgtArm, tgtDisarm, tgtLoad, tgtSave, tgtSane, tgtInit, tgtNeed, tgtLine, tgtFunded, tgtMaxPrice, restWithin, mktKeep, mktBigAt, mktBigSave, ordReleasePlan, maybeRelease, isTradeInControl, MKT_DAY_BUYS, MKT_DAY_ORBS, MKT_BIG, TGT_LS, ORD_DAY_N, ORD_DAY_ORBS, pointsToday, ptsNow, ptDayStart, ptNyToUtc, ptNyParts, PT_LS, restGate, restSizing, restPlanNext, restFinish, restLoad, restSave, restSane, restPct, restActive, restLine, restUrgentClaim, claimPhase, REST_LS, REST_CENTER_H, REST_JITTER_H, maybeOrders, ordEval, ordPlan, ordPrice, ordQty, ordScore, ordCommitted, ordDay, onMine, onSpecQuote, ordReadForm, ordFormOk, ordQuoteOk, ORD_SPECS, ORD_HOLD_MAX, maybeMarket, mktEval, mktParseItem, mktTopTargets, mktTileMods, mktBestPts, mktNeedPpo, marketCandidates, mktCeiling, mktValue, mktDay, onMarketList, apiGet, startAwayBreak, breakGate, breakHeadroomMs, nearCap, capGuardLine, oddsBoosted, hpress, hmove, MOUSE, sellDay, wantsToSell, retryNow, openPaceDelay, balance, SCRIPT_VERSION, VIA_LOADER, cfg, S, stats, verCmp, parseMetaVersion, checkForUpdate, tryReloadNow, isIdle, loadUpd, saveUpd, maybeClearUpdateGuard, updateNotice, UPDATE_URL, UPD_LS, RELOAD_MAX, RELOAD_RETRY_MS, UPDATE_EVERY_MS, SIGNED_POLL_MS, CHANCE_MAX_AGE, inDailyDropWindow, nextSignedDelay, signedPollMinGap, trackReleases, releaseRate, releaseActive, chanceMaxAge, rollChanceEvery, logNormalBetween, openPaceDelay, isSignedPickUrgent, upcomingFromPolls, scheduleFromPolls, maybeRefreshSigned, utcMidnight, nextUtcMidnight, fmtCheckTime, lastCheckTitle, applyRemoteVersion, saveForDecision, orphanReadyText, orphanReadyEntries, maxOrbsInWindow, readyCardOfPick, SAVE_DEFAULT_MS, parseChaseCards, normName, nameMatchesChase, findActiveChase, pickBestPackForTarget, CHASE_ODDS_BAND, pickPaidPackFrom, versionTable, packPointsEV, buildOwnership, ownAdd, marginalGain, printTotalSorted, pointsTable, choosePointsPack, chooseBestPointsPack, chooseAffordablePack, historyEV, fmtEvTable, blendWeights, completionStats, blendWhy, bonusOf, onProgress, pickWhyText, signedOwnedCount, signedPullCard, signedMarginalForEntry, unsignedMarginalForEntry, splitReadySigned, readySignedPerOrb, ownedSignedPerOrb, applyReadySignedValue, applyOwnedSignedValue, DUPE_WEIGHT, NEW_CARD_BONUS, currentPoints, onCollection, isFullCollectionUrl, onPulledForEV, encodeTabs, decodeTabs, contentsStale, crawlContents, maybeSyncCollection, ensureFreshForOpen, PAID_COL_MAX_AGE, PAID_SIGNED_MAX_AGE, SWITCH_MARGIN, EV_FLOOR, copyScore, printKey, reveal, closeDialog, packDialog, selectPack, openBtn, agreeGate, AGREE_ERR_RE, orbCap, capGuardLine, nearCap, ORB_CAP_DEFAULT, inMaintenance, isTradePack, rescaleTabs, tradeInPlan, newShareOf, exchangeCeilings, tradeAdvice, markCollectionStale, onTradeInRead, freePacks, paidPacks, lastPullRows, PACK_PTS, CT_LS };
     Object.assign(window.__gdao, { claimPressure, dealHold, dealBuf, dealExcess, ordPendingNeed, sellDest, sellRate, mktReqMatches, onMarketOrder, tgtBlocksOpen, sleep, passGuard, passResume, PASS_ABORT, hpress, apiGet, tgtOnChange, tgtSaneWhy, tgtLoad, tgtSave, tgtArm, tgtDisarm, tgtCheck, tgtNeed, tgtFunded, tgtInit, markGone, goneFromRequest, batchEnd, sellGainOk, protectReason, batchGate, claimMayProceed, ordSizing, ordGatePrice, pullsMissingFrom, onOpenedCards, forgetCopy, wdDecide, wdTick, WD_STUCK_RE, MKT_MIN_PPO, MKT_EDGE, MKT_RESERVE, MKT_PER_BUY_MAX, versionKey, ordKeep, packInfo, dupMarginal, SELL_MIN_GAIN, SELL_MIN_EDGE, loop });
   }
-  if (typeof window !== 'undefined' && window.__GDAO_TEST__) Object.assign(window.__gdao, { dqsTargetOrbs, dqsRate, dqsQuickSellOrbs, dqsCardMarketVal, dqsProtectReason, dqsShouldRun, dqsPlanBatch, dqsMatchDomRow, dqsExecuteBatch, maybeDeepQuickSell, dqsDay, dqsStatusShort, DQS_EV_MARGIN, DQS_AUC_VAL_FLOOR, DQS_DAILY_MAX_SESSIONS, DQS_SESSION_MAX_COPIES, onLoaderUpdated, tryReloadNow, copyDiagText, isIdle, aucInBand, aucBandNow, aucMineMatch, onAucMine, aucSellMem, aucRungLine, aucCandVal, aucCandLabel, aucCandPts, uiAucTop, buildHud, paint, sporadicPick, nonRepeatGap, sporadicOrder, aucEffScore, realRate, ordSpecLeft, ordRankSpecs, ordPrimarySpec, ordSecondarySpec, ordSpecStalled, aucListGapMs, updateTick, directUpdateCheck, applyRemoteVersion, tryReloadNow, ordLegIconStalled, ordLegIconOpenAge, ordPlan, BUY_FLOOR_PPO, buyWaitForCap, mktEval, aucCeil, mfCapImminent, ordNearCapFallback, ordCommitted, ordEval, ORD_SPECS, ordIdleSkip, aucBuyLegIconSkip, aucListDue, ordFillsStalled, ordFillsFast, exLegIconSkip, isPaidPack, paidPacksOff, capSweep, capSweepMode, capSweepNeed, capSweepMissed, mktSpendBal, packBal, marketOnlyStep, windfallWake, ordBookAt, ordBookProbe, open, maybeSell, aucPending, ordBeatsTarget, dealHoldTarget, aucOverflowNeed, aucHasOverflow, aucOrderKeep, aucSnipeKeep, ledEscrowReconcile, aucSnipeWatch, aucBnScan, aucReleasePick, aucBuyBackoff, aucScan, aucExpNet, aucPSell, AUC_PEER_K, aucDay, aucDaySave, mktOrderReserve, ordLastFill, attMarginal, attOptions, attOrderRate, attSupply, attSupplyNote, aucPx, aucPxFill, aucSellCandsQ, aucSellOne, aucWindowNext, AUC_NEVER_KEY, itemKeyOf, aucDecide, aucSellPool, aucSellCands, aucLadder, aucLadderOutcome, aucHoursFor, aucEndOk, aucQuoteMem, aucQuoteFrom, realRate, ordFillPrice, ordQuickFloor, ordStalePick, ordTouch, ordSeen, ordBookMem, ordNeedPpo, ordGatePrice, ordPlan, ordEval, ordSizing, windfall, windfallHeld, mktPerBuyMax, packCal, packCalAdd, packCalMem, ledWallet, ledRefund, ledCredit, mktBestPts, mktEval, regenBal, mktNeedPpo, nearCap });   // v12.1 tests
+  if (typeof window !== 'undefined' && window.__GDAO_TEST__) Object.assign(window.__gdao, { sellOne, qsLogLoad, qsLogAdd, qsDiagLines, QS_LOG_MAX, dqsTargetOrbs, dqsRate, dqsQuickSellOrbs, dqsCardMarketVal, dqsProtectReason, dqsShouldRun, dqsPlanBatch, dqsMatchDomRow, dqsExecuteBatch, maybeDeepQuickSell, dqsDay, dqsStatusShort, DQS_EV_MARGIN, DQS_AUC_VAL_FLOOR, DQS_DAILY_MAX_SESSIONS, DQS_SESSION_MAX_COPIES, onLoaderUpdated, tryReloadNow, copyDiagText, isIdle, aucInBand, aucBandNow, aucMineMatch, onAucMine, aucSellMem, aucRungLine, aucCandVal, aucCandLabel, aucCandPts, uiAucTop, buildHud, paint, sporadicPick, nonRepeatGap, sporadicOrder, aucEffScore, realRate, ordSpecLeft, ordRankSpecs, ordPrimarySpec, ordSecondarySpec, ordSpecStalled, aucListGapMs, updateTick, directUpdateCheck, applyRemoteVersion, tryReloadNow, ordLegIconStalled, ordLegIconOpenAge, ordPlan, BUY_FLOOR_PPO, buyWaitForCap, mktEval, aucCeil, mfCapImminent, ordNearCapFallback, ordCommitted, ordEval, ORD_SPECS, ordIdleSkip, aucBuyLegIconSkip, aucListDue, ordFillsStalled, ordFillsFast, exLegIconSkip, isPaidPack, paidPacksOff, capSweep, capSweepMode, capSweepNeed, capSweepMissed, mktSpendBal, packBal, marketOnlyStep, windfallWake, ordBookAt, ordBookProbe, open, maybeSell, aucPending, ordBeatsTarget, dealHoldTarget, aucOverflowNeed, aucHasOverflow, aucOrderKeep, aucSnipeKeep, ledEscrowReconcile, aucSnipeWatch, aucBnScan, aucReleasePick, aucBuyBackoff, aucScan, aucExpNet, aucPSell, AUC_PEER_K, aucDay, aucDaySave, mktOrderReserve, ordLastFill, attMarginal, attOptions, attOrderRate, attSupply, attSupplyNote, aucPx, aucPxFill, aucSellCandsQ, aucSellOne, aucWindowNext, AUC_NEVER_KEY, itemKeyOf, aucDecide, aucSellPool, aucSellCands, aucLadder, aucLadderOutcome, aucHoursFor, aucEndOk, aucQuoteMem, aucQuoteFrom, realRate, ordFillPrice, ordQuickFloor, ordStalePick, ordTouch, ordSeen, ordBookMem, ordNeedPpo, ordGatePrice, ordPlan, ordEval, ordSizing, windfall, windfallHeld, mktPerBuyMax, packCal, packCalAdd, packCalMem, ledWallet, ledRefund, ledCredit, mktBestPts, mktEval, regenBal, mktNeedPpo, nearCap });   // v12.1 tests
   document.addEventListener('gd-loader-updated', (e) => { if (S.booted) onLoaderUpdated(e); else S.pendingLoaderUpdate = e; });
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', boot); else boot();
 })();
