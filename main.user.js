@@ -1,7 +1,8 @@
 // ==UserScript==
 // @name         GD Gacha - Auto Opener (Points + Signed)
 // @namespace    http://tampermonkey.net/
-// @version      13.0.0
+// @version      13.0.1
+// v13.0.1: lag-free HUD buttons - aucSkipToday no longer formats the ET date once per owned card (5 s paint with 66k cards), owned-key set cached for ordSpecLeft/ordLegIconLeft, no backdrop-filter blur, clicks update the panel instantly and repaint right after (never rebuild buttons)
 // v13.0.0: self-adapting buy-order intelligence (dynamic multi-spec ranking + stall fallback), Malevolence-style efficiency-weighted auction seller + uncapped realRate + smart quote priority, throttled paint + live activity log, full 3-tab dark UI rework
 // v12.6.10: auction listings are spaced sporadically (30% 15-45 min, 45% 60-140 min, 25% 150-240 min, mean ~1.7 h) instead of a steady 3-4 h
 // v12.6.9: minimized pill keeps the + button visible and clickable (text shrinks, position clamped into the viewport, click anywhere on the pill expands); update checks also run from the 1 s paint timer and unreadable loader results fall back to a direct GitHub read
@@ -192,7 +193,7 @@
       if (typeof window !== 'undefined' && window.__gdOpenerVersion) return String(window.__gdOpenerVersion);
       if (typeof GM_info !== 'undefined' && GM_info.script && GM_info.script.version) return String(GM_info.script.version);
     } catch (e) {}
-    return '13.0.0';
+    return '13.0.1';
   })();
   function fmtCheckTime(ts) {
     try { return new Date(ts).toLocaleTimeString('en-US', { timeZone: 'America/New_York', hour: 'numeric', minute: '2-digit' }); } catch (e) { return ''; }
@@ -2543,7 +2544,7 @@
     for (const c of cards) {
       const v = versionKey(c), have = S.verCount.get(v) || 0;
       S.verCount.set(v, have + 1);
-      if (S.ownedCards) S.ownedCards.push(c);
+      if (S.ownedCards) { S.ownedCards.push(c); S.ownedMut = (S.ownedMut || 0) + 1; }   // v13.0.1
       if (c.uid) S.pullLog.push({ uid: c.uid, c, at: Date.now() });
       try { ledOwnMark(c); } catch (_) {}
       if (!c.uid || !haveNew) continue;
@@ -2650,7 +2651,7 @@
   function forgetCopy(uid) {
     S.recent = S.recent.filter((u) => u !== uid);
     markGone(uid);
-    if (S.ownedCards) { const i = S.ownedCards.findIndex((c) => c.uid === uid); if (i >= 0) { const c = S.ownedCards[i]; S.ownedCards.splice(i, 1); const v = versionKey(c); S.verCount.set(v, Math.max(0, (S.verCount.get(v) || 1) - 1)); } }
+    if (S.ownedCards) { const i = S.ownedCards.findIndex((c) => c.uid === uid); if (i >= 0) { const c = S.ownedCards[i]; S.ownedCards.splice(i, 1); S.ownedMut = (S.ownedMut || 0) + 1; const v = versionKey(c); S.verCount.set(v, Math.max(0, (S.verCount.get(v) || 1) - 1)); } }
   }
   const drop = (c) => { S.queue = S.queue.filter((q) => q.uid !== c.uid); S.queued.delete(c.uid); };
 
@@ -3146,8 +3147,16 @@
   // the server knows a copy is vintage even when the collection read does not show it
   function aucSiteItems() { return S.aucSiteItem || (S.aucSiteItem = new Map()); }
   function aucNoteSiteItems(copies) { const M = aucSiteItems(); for (const y of copies || []) if (y && y.uid && typeof y.item === 'string' && y.item) M.set(y.uid, y.item); if (M.size > 20000) M.clear(); }
+  // v13.0.1: ET calendar day key, recomputed at most once per second (aucSellPool asks once per owned copy)
+  let aucEtDayMemo = { at: -Infinity, k: '' };
+  function aucEtDayKey() {
+    const t = Date.now();
+    if (!aucEtDayMemo.k || t - aucEtDayMemo.at >= 1000 || t < aucEtDayMemo.at) aucEtDayMemo = { at: t, k: new Date(t).toLocaleDateString('en-CA', { timeZone: 'America/New_York' }) };
+    return aucEtDayMemo.k;
+  }
   // copies the listing refused today (version mismatch that did not re-qualify): skipped until the next ET day
-  function aucSkipToday() { const k = new Date().toLocaleDateString('en-CA', { timeZone: 'America/New_York' }); if (!S.aucSkipD || S.aucSkipD.k !== k) S.aucSkipD = { k, uids: new Set() }; return S.aucSkipD.uids; }
+  function aucSkipToday() { const k = aucEtDayKey();   // v13.0.1: cached ET day key (was one Intl date format per owned card -> ~4.6 s per paint with 66k cards)
+     if (!S.aucSkipD || S.aucSkipD.k !== k) S.aucSkipD = { k, uids: new Set() }; return S.aucSkipD.uids; }
   // points a vintage copy keeps by a manual trade-in (low estimate), from the exact vintage quote
   function vinKeepForQuote(c, q, now = Date.now()) { const orbs = q && q.quick > 0 ? q.quick : sellPrice(c); return orbs > 0 ? VIN_MULT0 * TRADE_CAP_GUESS * orbs * vinShare() : 0; }
 
@@ -5000,10 +5009,26 @@
     if (S.contents) for (const c of Object.values(S.contents)) for (const row of ((c && c.tabs && c.tabs.legendary) || [])) keys.add(String(row[0]));
     return keys;
   }
+  // v13.0.1: distinct owned level keys, rebuilt only when the collection model changed (array identity / length / colAt /
+  // plus a mutation counter bumped by every in-place push (pulls) / splice (forgetCopy))
+  let ownedKeysMemo = null;
+  function ownedKeySig() {
+    const a = S.ownedCards; if (!Array.isArray(a)) return '';
+    const n = a.length, f = n ? a[0] : null, l = n ? a[n - 1] : null;
+    return n + '|' + (f && f.uid) + '|' + (l && l.uid) + '|' + (S.colAt || 0) + '|' + (S.ownedMut || 0);
+  }
+  function ownedKeysAll() {
+    const sig = ownedKeySig();
+    if (ownedKeysMemo && ownedKeysMemo.arr === S.ownedCards && ownedKeysMemo.sig === sig) return ownedKeysMemo;
+    const all = new Set(), leg = new Set();
+    for (const c of S.ownedCards) { if (!c) continue; all.add(String(c.key)); if (c.rarity === 'legendary') leg.add(String(c.key)); }
+    ownedKeysMemo = { arr: S.ownedCards, sig, all, leg };
+    return ownedKeysMemo;
+  }
   function ordLegIconLeft() {
     try {
       if (!S.colKnown || !Array.isArray(S.ownedCards)) return null;
-      const owned = new Set(S.ownedCards.map((c) => String(c.key))), keys = ordLegCatalog();
+      const owned = ownedKeysAll().all, keys = ordLegCatalog();
       if (keys.size) {
         try { localStorage.setItem(LEG_CAT_LS, String(keys.size)); } catch (_) {}
         let n = 0; for (const k of keys) if (!owned.has(k)) n++;
@@ -5012,7 +5037,7 @@
       // pack lists not loaded yet: estimate from the last known catalog size (else the Dec 16 count) minus distinct owned legendary levels
       let total = 0; try { total = Number(localStorage.getItem(LEG_CAT_LS)) || 0; } catch (_) {}
       if (!(total > 0)) total = LEG_CAT_FALLBACK;
-      const ownedLeg = new Set(S.ownedCards.filter((c) => c && c.rarity === 'legendary').map((c) => String(c.key)));
+      const ownedLeg = ownedKeysAll().leg;
       return Math.max(0, total - ownedLeg.size);
     } catch (_) { return null; }
   }
@@ -5113,7 +5138,7 @@
       const keys = new Set();
       for (const c of Object.values(S.contents)) for (const row of ((c && c.tabs && c.tabs[sp.rarity]) || [])) keys.add(String(row[0]));
       if (!keys.size) return null;
-      const owned = new Set(S.ownedCards.map((c) => String(c.key)));
+      const owned = ownedKeysAll().all;   // v13.0.1
       let n = 0; for (const k of keys) if (!owned.has(k)) n++;
       return n;
     } catch (_) { return null; }
@@ -6382,7 +6407,7 @@
 #${HUD_ID}{--bg:rgba(12,13,18,.96);--surf:rgba(255,255,255,.04);--surf2:rgba(255,255,255,.07);--line:rgba(255,255,255,.085);--mut:#8c93a6;--txt:#f1f3f9;--acc:#f6c343;--good:#4ade80;--warn:#fb923c;--bad:#f87171;--cyan:#38bdf8;--violet:#c084fc;
   position:fixed;right:14px;bottom:14px;z-index:2147483646;width:348px;max-width:calc(100vw - 24px);max-height:calc(100vh - 28px);display:flex;flex-direction:column;color:var(--txt);
   font:12px/1.42 Inter,Poppins,ui-sans-serif,system-ui,"Segoe UI",sans-serif;background:var(--bg);border:1px solid var(--line);border-radius:16px;
-  box-shadow:0 22px 54px rgba(0,0,0,.62),inset 0 1px 0 rgba(255,255,255,.06);backdrop-filter:blur(16px);user-select:none;overflow:hidden}
+  box-shadow:0 22px 54px rgba(0,0,0,.62),inset 0 1px 0 rgba(255,255,255,.06);user-select:none;overflow:hidden}
 #${HUD_ID} *{box-sizing:border-box}
 #${HUD_ID} .hd{display:flex;align-items:center;gap:8px;padding:10px 12px;cursor:grab;border-bottom:1px solid var(--line);flex:none;background:linear-gradient(180deg,rgba(255,255,255,.035),transparent)}
 #${HUD_ID} .dot{width:8px;height:8px;border-radius:50%;background:#6b7280;flex:none}
@@ -6399,7 +6424,7 @@
 #${HUD_ID} .ttl .badge.live{background:rgba(20,83,45,.8);color:#86efac}#${HUD_ID} .ttl .badge.alone{background:#27272a;color:#a1a1aa}
 #${HUD_ID} .mini-sum{display:none;font-size:11px;color:var(--mut);font-variant-numeric:tabular-nums;white-space:nowrap}
 #${HUD_ID} .hd-acts{display:flex;align-items:center;gap:4px;flex:none}
-#${HUD_ID} .ib{background:var(--surf);border:1px solid var(--line);color:#cbd5e1;cursor:pointer;font-size:11.5px;font-weight:600;line-height:1;padding:5px 8px;border-radius:8px;transition:background .15s,color .15s}
+#${HUD_ID} .ib{background:var(--surf);border:1px solid var(--line);color:#cbd5e1;cursor:pointer;font-size:11.5px;font-weight:600;line-height:1;padding:5px 8px;border-radius:8px;transition:background .1s,color .1s}
 #${HUD_ID} .ib:hover{background:var(--surf2);color:#fff}
 #${HUD_ID} .ib.play{background:rgba(246,195,67,.16);border-color:rgba(246,195,67,.35);color:var(--acc)}
 #${HUD_ID} .ib.play.paused{background:rgba(74,222,128,.16);border-color:rgba(74,222,128,.35);color:var(--good)}
@@ -6414,10 +6439,10 @@
 #${HUD_ID} .kc .kv{font-size:15px;font-weight:700;font-variant-numeric:tabular-nums;color:#fff;margin-top:2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 #${HUD_ID} .kc .ks{font-size:10px;color:var(--mut);margin-top:1px;font-variant-numeric:tabular-nums;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 #${HUD_ID} .kc .kbar{height:4px;border-radius:99px;background:rgba(255,255,255,.08);overflow:hidden;margin-top:4px}
-#${HUD_ID} .kc .kbar i{display:block;height:100%;background:linear-gradient(90deg,var(--acc),#fde047);border-radius:99px;transition:width .35s}
+#${HUD_ID} .kc .kbar i{display:block;height:100%;background:linear-gradient(90deg,var(--acc),#fde047);border-radius:99px;transition:width .2s}
 #${HUD_ID} .kc .kbar i.hot{background:linear-gradient(90deg,#fb923c,#f87171)}
 #${HUD_ID} .tabs{display:flex;gap:4px;padding:7px 12px 0;border-bottom:1px solid var(--line);flex:none}
-#${HUD_ID} .tab{flex:1;background:none;border:0;border-bottom:2px solid transparent;color:var(--mut);font:600 11px/1 Inter,system-ui,sans-serif;padding:6px 4px 8px;cursor:pointer;transition:color .15s,border-color .15s}
+#${HUD_ID} .tab{flex:1;background:none;border:0;border-bottom:2px solid transparent;color:var(--mut);font:600 11px/1 Inter,system-ui,sans-serif;padding:6px 4px 8px;cursor:pointer;transition:color .1s,border-color .1s}
 #${HUD_ID} .tab:hover{color:#e2e8f0}
 #${HUD_ID} .tab.on{color:var(--acc);border-bottom-color:var(--acc)}
 #${HUD_ID} .bd{padding:10px 12px 12px;overflow:auto;scrollbar-width:thin;flex:1;min-height:0}
@@ -6443,8 +6468,8 @@
 #${HUD_ID} .tg-grp{margin-bottom:10px}
 #${HUD_ID} .tg-grp h4{margin:0 0 6px;font-size:9.5px;font-weight:700;text-transform:uppercase;letter-spacing:.08em;color:var(--mut)}
 #${HUD_ID} .tg-row{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:6px 9px;background:var(--surf);border:1px solid var(--line);border-radius:10px;margin-bottom:5px;font-size:11.5px;color:#e2e8f0;cursor:pointer}
-#${HUD_ID} .tg-row input[type=checkbox]{appearance:none;-webkit-appearance:none;width:32px;height:18px;border-radius:999px;background:#272a36;border:1px solid rgba(255,255,255,.12);position:relative;cursor:pointer;flex:none;transition:background .15s}
-#${HUD_ID} .tg-row input[type=checkbox]::after{content:'';position:absolute;top:2px;left:2px;width:12px;height:12px;border-radius:50%;background:#94a3b8;transition:transform .15s,background .15s}
+#${HUD_ID} .tg-row input[type=checkbox]{appearance:none;-webkit-appearance:none;width:32px;height:18px;border-radius:999px;background:#272a36;border:1px solid rgba(255,255,255,.12);position:relative;cursor:pointer;flex:none;transition:background .1s}
+#${HUD_ID} .tg-row input[type=checkbox]::after{content:'';position:absolute;top:2px;left:2px;width:12px;height:12px;border-radius:50%;background:#94a3b8;transition:transform .1s,background .1s}
 #${HUD_ID} .tg-row input[type=checkbox]:checked{background:rgba(74,222,128,.28);border-color:rgba(74,222,128,.5)}
 #${HUD_ID} .tg-row input[type=checkbox]:checked::after{transform:translateX(14px);background:var(--good)}
 #${HUD_ID} .tg-row.inline{cursor:default}
@@ -6649,8 +6674,8 @@
     sv.addEventListener('change', () => { cfg.saveForSigned = sv.checked; if (!cfg.saveForSigned) S.saveStartedAt = 0; save(); log('save orbs for signed →', cfg.saveForSigned ? 'ON' : 'OFF'); paint(); wake?.(); });
     shrs.addEventListener('change', () => { cfg.saveMaxHours = Math.min(48, Math.max(1, Math.round(Number(shrs.value) || 6))); shrs.value = cfg.saveMaxHours; save(); paint(); wake?.(); });
     chs.addEventListener('change', () => { cfg.chaseCards = parseChaseCards(chs.value); chs.value = cfg.chaseCards.join(', '); save(); log('chase cards →', cfg.chaseCards.join(', ') || '(none)'); refreshPick(); paint(); wake?.(); });
-    { const oc = q('orders'); if (oc) { oc.checked = cfg.orders !== false; oc.addEventListener('change', () => { cfg.orders = oc.checked; save(); log('rarity buy orders →', cfg.orders ? 'ON' : 'OFF'); S.heavyPaintAt = 0; paint(); }); } }
-    const mkc = q('market'); mkc.checked = cfg.market !== false; mkc.addEventListener('change', () => { cfg.market = mkc.checked; save(); log('exchange buys →', cfg.market ? 'ON' : 'OFF'); S.heavyPaintAt = 0; paint(); });
+    { const oc = q('orders'); if (oc) { oc.checked = cfg.orders !== false; oc.addEventListener('change', () => { cfg.orders = oc.checked; save(); log('rarity buy orders →', cfg.orders ? 'ON' : 'OFF'); paintSoon(); }); } }
+    const mkc = q('market'); mkc.checked = cfg.market !== false; mkc.addEventListener('change', () => { cfg.market = mkc.checked; save(); log('exchange buys →', cfg.market ? 'ON' : 'OFF'); paintSoon(); });
     const sc = q('sell'), sp = q('sellPolicy'), sh = q('protectHigh'), so = q('sellOlder');
     sc.checked = !!cfg.sell; sp.value = cfg.sellPolicy === 'all' ? 'all' : 'ev'; sh.checked = cfg.protectHigh !== false; so.checked = !!cfg.sellOlder;
     sc.addEventListener('change', () => { cfg.sell = sc.checked; if (!cfg.sell) { S.queue = []; S.queued.clear(); S.olderQueued = false; } else { S.sellFails = 0; S.sellPausedUntil = 0; } save(); log('sell duplicates →', cfg.sell ? 'ON (' + cfg.sellPolicy + ')' : 'OFF'); paint(); wake?.(); });
@@ -6659,6 +6684,16 @@
     so.addEventListener('change', () => { cfg.sellOlder = so.checked; S.olderQueued = false; save(); });
     { const sov = q('sellOrbVal'); if (sov) { sov.checked = !!cfg.sellOrbVal; sov.addEventListener('change', () => { cfg.sellOrbVal = sov.checked; S.queue = []; S.queued.clear(); S.olderQueued = false; save(); log('sell for leg-icon orders →', cfg.sellOrbVal ? 'ON' : 'OFF'); paint(); }); } }
     { const snc = q('sellNow'); if (snc) { snc.checked = cfg.sellNow !== false; snc.addEventListener('change', () => { cfg.sellNow = snc.checked; if (snc.checked) { S.sellNowOffUntil = 0; S.sellNowFails = 0; } save(); log('sell to buy orders →', cfg.sellNow ? 'ON' : 'OFF'); }); } }
+    // v13.0.1: clicks change the panel instantly and never run the heavy data refresh inside the click handler;
+    // the refresh runs right after the click has been painted (setTimeout 0), coalesced if several clicks arrive together.
+    let paintSoonT = null;
+    const paintSoon = () => { if (paintSoonT != null) return; paintSoonT = setTimeout(() => { paintSoonT = null; S.heavyPaintAt = 0; try { paint(); } catch (_) {} }, 0); };
+    const syncRunBtn = () => {
+      const tog = hud.querySelector('[data-act="toggle"]');
+      if (tog) { tog.textContent = cfg.running ? 'Pause' : 'Start'; tog.classList.toggle('paused', !cfg.running); }
+      const sp = hud.querySelector('[data-stpill]');
+      if (sp && !cfg.running) { sp.textContent = 'Paused'; sp.className = 'pill-st paused'; }
+    };
     hud.addEventListener('click', (e) => {
       const tabBtn = e.target.closest('[data-tab]');
       if (tabBtn) {
@@ -6666,27 +6701,27 @@
         setActiveTab(t);
         hud.querySelectorAll('[data-tab]').forEach((b) => b.classList.toggle('on', b.dataset.tab === t));
         hud.querySelectorAll('[data-pane]').forEach((p) => p.classList.toggle('on', p.dataset.pane === t));
-        S.heavyPaintAt = 0; paint();
+        paintSoon();
         return;
       }
       const a = e.target.closest('[data-act]')?.dataset.act;
       if (a === 'toggle') {
         cfg.running = !cfg.running;
         if (cfg.running) { S.signedOut = false; S.fails = 0; S.downUntil = 0; S.slowUntil = 0; }
-        save(); log(cfg.running ? 'started' : 'paused'); S.heavyPaintAt = 0; paint(); wake?.();
+        save(); log(cfg.running ? 'started' : 'paused'); syncRunBtn(); paintSoon(); wake?.();
       } else if (a === 'retry') {
         retryNow();
       } else if (a === 'wake') {
-        if (S.rest && S.rest.state === 'resting') { restFinish(Date.now(), 'woken from the panel'); S.heavyPaintAt = 0; paint(); wake?.(); }
+        if (S.rest && S.rest.state === 'resting') { restFinish(Date.now(), 'woken from the panel'); paintSoon(); wake?.(); }
       } else if (a === 'copydiag') {
         copyDiagText();
         const b = e.target.closest('[data-act="copydiag"]'); if (b) { const old = b.textContent; b.textContent = 'Copied!'; setTimeout(() => { if (b.isConnected) b.textContent = old; }, 1200); }
       } else if (a === 'clearlog') {
-        S.uiLog = []; S.heavyPaintAt = 0; paint();
+        S.uiLog = []; const ll = hud.querySelector('[data-loglist]'); if (ll) ll.innerHTML = '<div style="color:var(--mut);font-size:11px;padding:8px 0">No events logged yet.</div>'; const lc = hud.querySelector('[data-logcnt]'); if (lc) lc.textContent = '0 events'; paintSoon();
       } else if (a === 'min') {
-        hud.classList.toggle('mini'); e.target.textContent = hud.classList.contains('mini') ? '+' : '–'; clampHud(); savePos(); S.heavyPaintAt = 0; paint();
+        hud.classList.toggle('mini'); e.target.textContent = hud.classList.contains('mini') ? '+' : '–'; clampHud(); savePos(); paintSoon();
       } else if (!a && hud.classList.contains('mini') && !pillMoved) {
-        hud.classList.remove('mini'); const mb = hud.querySelector('[data-act="min"]'); if (mb) mb.textContent = '–'; clampHud(); savePos(); S.heavyPaintAt = 0; paint();
+        hud.classList.remove('mini'); const mb = hud.querySelector('[data-act="min"]'); if (mb) mb.textContent = '–'; clampHud(); savePos(); paintSoon();
       }
       pillMoved = false;
     });
@@ -6729,7 +6764,29 @@
     const rareShare = (p.bonus) / p.score, side = rareShare > 0.6 ? 'mostly for new & rare cards' : rareShare < 0.3 ? 'mostly for points' : 'a mix of points and new & rare cards';
     return `${r.name} gives the best value per orb, ${side}; about ${p.newCardsPerOpen.toFixed(1)} cards you don't own per open.${readyNote}`;
   }
+  // v13.0.1: the panel's top-candidate line. aucSellCands() scans every owned copy (~80 ms with 66k cards), so the panel
+  // reads a cached list and refreshes it in a separate task at most every UI_AUC_TTL (sooner when the collection changed).
+  const UI_AUC_TTL = 20e3;
+  let uiAucMemo = { at: 0, sig: '', list: [], pending: false };
+  function uiAucTop(now = Date.now()) {
+    try {
+      const sig = ownedKeySig() + '|' + (S.colSuspect ? 1 : 0) + '|' + ((S.aucMine && S.aucMine.at) || 0);
+      if (!uiAucMemo.pending && (uiAucMemo.sig !== sig || now - uiAucMemo.at >= UI_AUC_TTL)) {
+        uiAucMemo.pending = true;
+        setTimeout(() => {
+          const t = Date.now();
+          try {
+            const sg = ownedKeySig() + '|' + (S.colSuspect ? 1 : 0) + '|' + ((S.aucMine && S.aucMine.at) || 0);
+            const list = typeof aucSellCands === 'function' ? aucRankDemand(aucSellCands(t) || [], t) : [];
+            uiAucMemo = { at: t, sig: sg, list, pending: false };
+          } catch (_) { uiAucMemo.pending = false; uiAucMemo.at = t; }
+        }, 0);
+      }
+      return uiAucMemo.list || [];
+    } catch (_) { return []; }
+  }
   function paint() {
+
     const h = buildHud(); if (!h) return;
     if (!h.isConnected) document.body.appendChild(h);
     const now = Date.now();
@@ -6804,7 +6861,7 @@
     set('aucladder', `Rung ${rung + 1} (${rungLab})`);
     set('auccnt', `${aucOpen}/4 open`);
     set('aucsub', `${aucD.lists || 0}/4 listed today`);
-    const aucCands = typeof aucSellCands === 'function' ? aucRankDemand(aucSellCands() || [], now) : [];
+    const aucCands = uiAucTop(now);   // v13.0.1: cached; the 66k-card scan runs off the paint path
     const topA = aucCands[0];
     html('[data-aucintel]', topA
       ? `Top candidate: <b>${esc(topA.name || topA.item)}</b> · +${Math.round(topA.eg).toLocaleString()} net pts (${topA.opp ? topA.opp.toFixed(1) : '?'} o/pt · T${topA.dem})`
