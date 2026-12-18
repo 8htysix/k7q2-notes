@@ -1,7 +1,8 @@
 // ==UserScript==
 // @name         GD Gacha - Auto Opener (Points + Signed)
 // @namespace    http://tampermonkey.net/
-// @version      12.6.8
+// @version      12.6.9
+// v12.6.9: minimized pill keeps the + button visible and clickable (text shrinks, position clamped into the viewport, click anywhere on the pill expands); update checks also run from the 1 s paint timer and unreadable loader results fall back to a direct GitHub read
 // v12.6.8: when the open leg-icon buy order stalls (unfilled >= 60 min, or recent leg-icon fills were slow), allow 1 leg-std buy order alongside it from the surplus above all open orders + reserve
 // v12.6.7: auction + Exchange buying wait for buy orders unless regen orbs are minutes from the 5,000 cap; auction/Exchange buys need >= 0.70 pts/orb even in the cap sweep / near the cap
 // v12.6.6: cap / dump-mode checks use regen orbs only; away breaks, sells and auction bids no longer treat sale/claim orbs as near the cap; panel shows regen vs sale/claim orbs
@@ -189,7 +190,7 @@
       if (typeof window !== 'undefined' && window.__gdOpenerVersion) return String(window.__gdOpenerVersion);
       if (typeof GM_info !== 'undefined' && GM_info.script && GM_info.script.version) return String(GM_info.script.version);
     } catch (e) {}
-    return '12.6.8';
+    return '12.6.9';
   })();
   function fmtCheckTime(ts) {
     try { return new Date(ts).toLocaleTimeString('en-US', { timeZone: 'America/New_York', hour: 'numeric', minute: '2-digit' }); } catch (e) { return ''; }
@@ -2723,6 +2724,7 @@
       const finish = (v) => { if (done) return; done = true; document.removeEventListener('gd-loader-result', onRes); resolve(v); };
       const onRes = (e) => {
         const d = safeDetail(e);
+        if (!d) { S.loaderDetailUnread = true; }   // v12.6.9
         if (d && d.id && d.id !== id) return;
         if (!d) { try { if (window.__gdLoaderLastCheck) noteUpdateCheck(window.__gdLoaderLastCheck); } catch (_) {} finish(null); return; }
         finish(d);
@@ -2732,14 +2734,27 @@
       try { document.dispatchEvent(new CustomEvent('gd-loader-refresh', { detail: { id } })); } catch (_) { finish(null); }
     });
   }
+  // v12.6.9: direct read of the published file (same as the standalone path), used when the loader's answer cannot be read
+  async function directUpdateCheck() {
+    try {
+      const url = UPDATE_URL + (UPDATE_URL.includes('?') ? '&' : '?') + 't=' + Date.now();
+      const res = await origFetch(url, { cache: 'no-store', credentials: 'omit' });
+      if (!res.ok) return;
+      const remote = parseMetaVersion(await res.text());
+      if (!remote) return;
+      noteUpdateCheck(Date.now());
+      applyRemoteVersion(remote, true);
+    } catch (_) {}
+  }
   async function checkForUpdate() {
     try {
       const hook = VIA_LOADER || (typeof window !== 'undefined' && window.__gdLoader);
       if (hook) {
         const r = await loaderRefresh();
-        if (!r || r.ok === false) return;
+        if (!r || r.ok === false) { if (!r && S.loaderDetailUnread) await directUpdateCheck(); return; }   // v12.6.9
         if (r.checkedAt) noteUpdateCheck(r.checkedAt);
         const remote = r.version || '';
+        if (!remote) { await directUpdateCheck(); return; }   // v12.6.9: loader answered without a version -> read GitHub directly
         const cacheReady = !!remote; // refresh only reports a version once it is in the loader cache (or already was)
         applyRemoteVersion(remote, cacheReady);
         return;
@@ -2752,6 +2767,13 @@
       noteUpdateCheck(Date.now());
       applyRemoteVersion(remote, true);
     } catch (_) { /* CORS, CSP, or network: degrade silently */ }
+  }
+  // v12.6.9: a missed / throttled chained setTimeout must not stop update checks - the 1 s paint timer runs a check when one is overdue
+  function updateTick(now = Date.now()) {
+    if (!S.updTickNext) { S.updTickNext = now + UPDATE_EVERY_MS + 90e3; return; }
+    if (now < S.updTickNext) return;
+    S.updTickNext = now + UPDATE_EVERY_MS + rnd(0, 60e3);
+    checkForUpdate().catch(() => {});
   }
   function scheduleUpdateChecks() {
     maybeClearUpdateGuard();
@@ -6174,6 +6196,10 @@
 #${HUD_ID} .ttl .badge.live{background:#14532d;color:#86efac}#${HUD_ID} .ttl .badge.alone{background:#3f3f46;color:#a1a1aa}
 #${HUD_ID} .mini-sum{display:none;font-size:11px;color:var(--mut);font-variant-numeric:tabular-nums;white-space:nowrap}
 #${HUD_ID}.mini .mini-sum{display:inline}#${HUD_ID}.mini .ttl{flex:none}#${HUD_ID}.mini .ttl .badge{display:none}
+/* v12.6.9: the minimized pill never pushes + past the viewport edge; long text shrinks with an ellipsis, + stays pinned */
+#${HUD_ID}.mini{max-width:min(316px,calc(100vw - 24px));box-sizing:border-box}#${HUD_ID}.mini .hd{min-width:0;max-width:100%}
+#${HUD_ID}.mini .ttl{flex:0 1 auto;min-width:0}#${HUD_ID}.mini .mini-sum{flex:0 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis}
+#${HUD_ID}.mini .ib.min{flex:0 0 auto;flex-shrink:0}#${HUD_ID}.mini .hd{cursor:pointer}
 #${HUD_ID} .ib{background:none;border:0;color:#9ca3af;cursor:pointer;font-size:15px;line-height:1;padding:2px 5px;border-radius:6px}
 #${HUD_ID} .ib:hover{background:rgba(255,255,255,.08);color:#fff}
 #${HUD_ID} .bd{padding:10px 12px 12px;overflow:auto;scrollbar-width:thin}
@@ -6333,7 +6359,20 @@
 <div class="ft"><span class="risk">Automation is against gachagd's rules; your account could be banned.</span><button class="go retry" data-act="retry" hidden title="Clear waits and cooldowns and run the next check now">Retry</button><button class="go retry" data-act="wake" hidden title="End tonight's rest now">Wake now</button><button class="go" data-act="toggle"></button></div>`;
     document.body.appendChild(hud);
     try { const p = JSON.parse(localStorage.getItem(POS_LS) || 'null'); if (p && p.mini) { hud.classList.add('mini'); hud.querySelector('[data-act="min"]').textContent = '+'; } if (p && p.left != null) Object.assign(hud.style, { right: 'auto', bottom: 'auto', left: Math.min(p.left, innerWidth - 80) + 'px', top: Math.min(p.top, innerHeight - 40) + 'px' }); } catch (_) {}
+    clampHud();
     const savePos = () => { try { localStorage.setItem(POS_LS, JSON.stringify({ mini: hud.classList.contains('mini'), left: hud.style.left ? hud.offsetLeft : null, top: hud.style.top ? hud.offsetTop : null })); } catch (_) {} };
+    // v12.6.9: keep the whole panel / pill inside the viewport (after drag, minimize, expand, resize, restore)
+    function clampHud() {
+      try {
+        if (!hud.style.left) return;
+        const w = hud.offsetWidth || 0, hgt = hud.offsetHeight || 0;
+        const l = Math.max(4, Math.min(parseFloat(hud.style.left) || 0, innerWidth - w - 4));
+        const t = Math.max(4, Math.min(parseFloat(hud.style.top) || 0, innerHeight - Math.min(hgt, innerHeight - 8) - 4));
+        hud.style.left = Math.round(l) + 'px'; hud.style.top = Math.round(t) + 'px';
+      } catch (_) {}
+    }
+    addEventListener('resize', () => { clampHud(); });
+    setTimeout(clampHud, 0);
     const q = (k) => hud.querySelector(`[data-c="${k}"]`);
     const res = q('reserve'), fp = q('freePacks');
     res.value = cfg.reserve; fp.checked = cfg.freePacks !== false; fillHuntTargets();
@@ -6383,13 +6422,15 @@
         retryNow();
       } else if (a === 'wake') {
         if (S.rest && S.rest.state === 'resting') { restFinish(Date.now(), 'woken from the panel'); paint(); wake?.(); }
-      } else if (a === 'min') { hud.classList.toggle('mini'); e.target.textContent = hud.classList.contains('mini') ? '+' : '–'; savePos(); paint(); }
+      } else if (a === 'min') { hud.classList.toggle('mini'); e.target.textContent = hud.classList.contains('mini') ? '+' : '–'; clampHud(); savePos(); paint(); }
+      else if (!a && hud.classList.contains('mini') && !pillMoved) { hud.classList.remove('mini'); const mb = hud.querySelector('[data-act="min"]'); if (mb) mb.textContent = '–'; clampHud(); savePos(); paint(); }   // v12.6.9: click anywhere on the pill expands
+      pillMoved = false;
     });
     for (const ev of ['keydown', 'pointerdown', 'click']) hud.addEventListener(ev, (e) => e.stopPropagation()); // keep keys/clicks away from the site
-    let drag = null;
-    hud.querySelector('.hd').addEventListener('pointerdown', (e) => { if (e.target.closest('button')) return; drag = { x: e.clientX, y: e.clientY, l: hud.offsetLeft, t: hud.offsetTop }; e.preventDefault(); });
-    addEventListener('pointermove', (e) => { if (!drag) return; Object.assign(hud.style, { right: 'auto', bottom: 'auto', left: Math.min(innerWidth - 60, Math.max(4, drag.l + e.clientX - drag.x)) + 'px', top: Math.min(innerHeight - 30, Math.max(4, drag.t + e.clientY - drag.y)) + 'px' }); });
-    addEventListener('pointerup', () => { if (drag) savePos(); drag = null; });
+    let drag = null, pillMoved = false;
+    hud.querySelector('.hd').addEventListener('pointerdown', (e) => { if (e.target.closest('button')) return; pillMoved = false; drag = { x: e.clientX, y: e.clientY, l: hud.offsetLeft, t: hud.offsetTop }; e.preventDefault(); });
+    addEventListener('pointermove', (e) => { if (!drag) return; if (Math.abs(e.clientX - drag.x) + Math.abs(e.clientY - drag.y) > 4) pillMoved = true; Object.assign(hud.style, { right: 'auto', bottom: 'auto', left: Math.min(innerWidth - 60, Math.max(4, drag.l + e.clientX - drag.x)) + 'px', top: Math.min(innerHeight - 30, Math.max(4, drag.t + e.clientY - drag.y)) + 'px' }); });
+    addEventListener('pointerup', () => { if (drag) { clampHud(); savePos(); } drag = null; });
     return hud;
   }
   // plain-words reason for the current pick
@@ -6591,7 +6632,7 @@
     try { S.contents = loadContents(); S.pullHist = loadHist(); } catch (e) { warn('cache load', e); }
     try { buildHud(); } catch (e) { warn('hud build', e); }
     setStatus('Starting…', 'work');
-    setInterval(() => { try { paint(); } catch (_) {} }, 1000);
+    setInterval(() => { try { paint(); } catch (_) {} try { updateTick(); } catch (_) {} }, 1000);   // v12.6.9: update checks driven by the 1 s paint timer too
     S.wd.tick = Date.now(); setInterval(() => { try { wdTick(); } catch (e) { warn('watchdog error', e); } }, 15e3);   // v11.5
     log(`ready — daily orbs → Daily/free packs → ${cfg.mode} pack pick (one at a time)`);
     try { maybeRefreshMarket().catch((e) => warn('first market refresh', e)); } catch (e) { warn('first market refresh', e); }
@@ -6604,7 +6645,7 @@
     window.__gdao = { ordFreeBal, ordNearCapFallback, ordLegIconOpen, ordFallbackBlocked, ordFallbackStatus, ordPlan, ordMultiCap, ordOpenIn, ordOpenN, aucOrderRate, aucSafeRate, aucDemand, aucDemTier, aucRankDemand, aucDemNoteAuc, aucDemNoteSales, aucDem, aucMinStart, aucGainOk, aucPickTile, aucTileKind, exLegIconSkip, claimPhase, claimOrbs, aucKeyCanon, aucKeySame, aucEffKey, aucSiteItems, aucNoteSiteItems, aucSkipToday, vinKeepForQuote, aucSellOne, aucSellPool, aucSellCandsQ, ordOpenN, ordOpenFor, sellOrbValDry, capLeftMs, hDelay, humanSlack, visitOk, visitNote, ordLegIconLeft, maybeSell, ordFillsFast, sellLossOk, ordFillTimed, ordFillStats, ordSink, sellDest, aucSafeRate, ordWakeOnFunds, mfOrdersHold, ordBestSpec, aucOverflowNeed, aucCeil, aucMineRef, aucOrderKeep, ordFillPrice, ordGatePrice, ordLine, ordLineAdj, ordSeen, ORD_FILL_DEFAULT, ordNeedPpo, mktDay, mfHighBal, ordDayOff, sellNowPick, sellNowOne, onSellNowResponse, isVintageCopy, vinTradeIn, vinKeepPts, vinFlags, vinLines, vinMult, aucSellPool, protectReason, readViewer, mfOrdersUnread, mfCapImminent, mfPassNeeded, mfPassBeforePacks, mfShortenBackoff, maybeOrders, maybeMarket, maybeAuction, ledObserve, ledArmSnap, PT_FORMULA, ledForget, ledEvent, ledHold, ledFee, ledSale, ledSold, ledUnsold, ledDay, ledTick, ledBreakdown, ledHtml, ledHeld, ledOrdersSeen, ledResetPts, pointsToday, onLoaderUpdated, confirmUnknownUpdate, maybeClearUpdateGuard, applyRemoteVersion, onMine, signedRunFactor, soleOk, readViewer, aucCeil, aucCandidates, aucBnEntry, aucPending, aucListFee, aucNet, aucGainOk, aucMinStart, aucSellProtect, aucSellCands, aucDay, aucSellMem, aucLiveInit, aucLines, onAucList, onAucDetail, onAucMine, maybeAuction, aucNow, AUC_DAY_BIDS, AUC_DAY_WINS, AUC_DAY_ORBS, AUC_CEIL_MAX, tgtAwakeMs, tgtRestMark, step, tgtCheck, tgtArmEval, tgtArm, tgtDisarm, tgtLoad, tgtSave, tgtSane, tgtInit, tgtNeed, tgtLine, tgtFunded, tgtMaxPrice, restWithin, mktKeep, mktBigAt, mktBigSave, ordReleasePlan, maybeRelease, isTradeInControl, MKT_DAY_BUYS, MKT_DAY_ORBS, MKT_BIG, TGT_LS, ORD_DAY_N, ORD_DAY_ORBS, pointsToday, ptsNow, ptDayStart, ptNyToUtc, ptNyParts, PT_LS, restGate, restSizing, restPlanNext, restFinish, restLoad, restSave, restSane, restPct, restActive, restLine, restUrgentClaim, claimPhase, REST_LS, REST_CENTER_H, REST_JITTER_H, maybeOrders, ordEval, ordPlan, ordPrice, ordQty, ordScore, ordCommitted, ordDay, onMine, onSpecQuote, ordReadForm, ordFormOk, ordQuoteOk, ORD_SPECS, ORD_HOLD_MAX, maybeMarket, mktEval, mktParseItem, mktTopTargets, mktTileMods, mktBestPts, mktNeedPpo, marketCandidates, mktCeiling, mktValue, mktDay, onMarketList, apiGet, startAwayBreak, breakGate, breakHeadroomMs, nearCap, capGuardLine, oddsBoosted, hpress, hmove, MOUSE, sellDay, wantsToSell, retryNow, openPaceDelay, balance, SCRIPT_VERSION, VIA_LOADER, cfg, S, stats, verCmp, parseMetaVersion, checkForUpdate, tryReloadNow, isIdle, loadUpd, saveUpd, maybeClearUpdateGuard, updateNotice, UPDATE_URL, UPD_LS, RELOAD_MAX, RELOAD_RETRY_MS, UPDATE_EVERY_MS, SIGNED_POLL_MS, CHANCE_MAX_AGE, inDailyDropWindow, nextSignedDelay, signedPollMinGap, trackReleases, releaseRate, releaseActive, chanceMaxAge, rollChanceEvery, logNormalBetween, openPaceDelay, isSignedPickUrgent, upcomingFromPolls, scheduleFromPolls, maybeRefreshSigned, utcMidnight, nextUtcMidnight, fmtCheckTime, lastCheckTitle, applyRemoteVersion, saveForDecision, orphanReadyText, orphanReadyEntries, maxOrbsInWindow, readyCardOfPick, SAVE_DEFAULT_MS, parseChaseCards, normName, nameMatchesChase, findActiveChase, pickBestPackForTarget, CHASE_ODDS_BAND, pickPaidPackFrom, versionTable, packPointsEV, buildOwnership, ownAdd, marginalGain, printTotalSorted, pointsTable, choosePointsPack, chooseBestPointsPack, chooseAffordablePack, historyEV, fmtEvTable, blendWeights, completionStats, blendWhy, bonusOf, onProgress, pickWhyText, signedOwnedCount, signedPullCard, signedMarginalForEntry, unsignedMarginalForEntry, splitReadySigned, readySignedPerOrb, ownedSignedPerOrb, applyReadySignedValue, applyOwnedSignedValue, DUPE_WEIGHT, NEW_CARD_BONUS, currentPoints, onCollection, isFullCollectionUrl, onPulledForEV, encodeTabs, decodeTabs, contentsStale, crawlContents, maybeSyncCollection, ensureFreshForOpen, PAID_COL_MAX_AGE, PAID_SIGNED_MAX_AGE, SWITCH_MARGIN, EV_FLOOR, copyScore, printKey, reveal, closeDialog, packDialog, selectPack, openBtn, agreeGate, AGREE_ERR_RE, orbCap, capGuardLine, nearCap, ORB_CAP_DEFAULT, inMaintenance, isTradePack, rescaleTabs, tradeInPlan, newShareOf, exchangeCeilings, tradeAdvice, markCollectionStale, onTradeInRead, freePacks, paidPacks, lastPullRows, PACK_PTS, CT_LS };
     Object.assign(window.__gdao, { claimPressure, dealHold, dealBuf, dealExcess, ordPendingNeed, sellDest, sellRate, mktReqMatches, onMarketOrder, tgtBlocksOpen, sleep, passGuard, passResume, PASS_ABORT, hpress, apiGet, tgtOnChange, tgtSaneWhy, tgtLoad, tgtSave, tgtArm, tgtDisarm, tgtCheck, tgtNeed, tgtFunded, tgtInit, markGone, goneFromRequest, batchEnd, sellGainOk, protectReason, batchGate, claimMayProceed, ordSizing, ordGatePrice, pullsMissingFrom, onOpenedCards, forgetCopy, wdDecide, wdTick, WD_STUCK_RE, MKT_MIN_PPO, MKT_EDGE, MKT_RESERVE, MKT_PER_BUY_MAX, versionKey, ordKeep, packInfo, dupMarginal, SELL_MIN_GAIN, SELL_MIN_EDGE, loop });
   }
-  if (typeof window !== 'undefined' && window.__GDAO_TEST__) Object.assign(window.__gdao, { ordLegIconStalled, ordLegIconOpenAge, ordPlan, BUY_FLOOR_PPO, buyWaitForCap, mktEval, aucCeil, mfCapImminent, ordNearCapFallback, ordCommitted, ordEval, ORD_SPECS, ordIdleSkip, aucBuyLegIconSkip, aucListDue, ordFillsStalled, ordFillsFast, exLegIconSkip, isPaidPack, paidPacksOff, capSweep, capSweepMode, capSweepNeed, capSweepMissed, mktSpendBal, packBal, marketOnlyStep, windfallWake, ordBookAt, ordBookProbe, open, maybeSell, aucPending, ordBeatsTarget, dealHoldTarget, aucOverflowNeed, aucHasOverflow, aucOrderKeep, aucSnipeKeep, ledEscrowReconcile, aucSnipeWatch, aucBnScan, aucReleasePick, aucBuyBackoff, aucScan, aucExpNet, aucPSell, AUC_PEER_K, aucDay, aucDaySave, mktOrderReserve, ordLastFill, attMarginal, attOptions, attOrderRate, attSupply, attSupplyNote, aucPx, aucPxFill, aucSellCandsQ, aucSellOne, aucWindowNext, AUC_NEVER_KEY, itemKeyOf, aucDecide, aucSellPool, aucSellCands, aucLadder, aucLadderOutcome, aucHoursFor, aucEndOk, aucQuoteMem, aucQuoteFrom, realRate, ordFillPrice, ordQuickFloor, ordStalePick, ordTouch, ordSeen, ordBookMem, ordNeedPpo, ordGatePrice, ordPlan, ordEval, ordSizing, windfall, windfallHeld, mktPerBuyMax, packCal, packCalAdd, packCalMem, ledWallet, ledRefund, ledCredit, mktBestPts, mktEval, regenBal, mktNeedPpo, nearCap });   // v12.1 tests
+  if (typeof window !== 'undefined' && window.__GDAO_TEST__) Object.assign(window.__gdao, { updateTick, directUpdateCheck, applyRemoteVersion, tryReloadNow, ordLegIconStalled, ordLegIconOpenAge, ordPlan, BUY_FLOOR_PPO, buyWaitForCap, mktEval, aucCeil, mfCapImminent, ordNearCapFallback, ordCommitted, ordEval, ORD_SPECS, ordIdleSkip, aucBuyLegIconSkip, aucListDue, ordFillsStalled, ordFillsFast, exLegIconSkip, isPaidPack, paidPacksOff, capSweep, capSweepMode, capSweepNeed, capSweepMissed, mktSpendBal, packBal, marketOnlyStep, windfallWake, ordBookAt, ordBookProbe, open, maybeSell, aucPending, ordBeatsTarget, dealHoldTarget, aucOverflowNeed, aucHasOverflow, aucOrderKeep, aucSnipeKeep, ledEscrowReconcile, aucSnipeWatch, aucBnScan, aucReleasePick, aucBuyBackoff, aucScan, aucExpNet, aucPSell, AUC_PEER_K, aucDay, aucDaySave, mktOrderReserve, ordLastFill, attMarginal, attOptions, attOrderRate, attSupply, attSupplyNote, aucPx, aucPxFill, aucSellCandsQ, aucSellOne, aucWindowNext, AUC_NEVER_KEY, itemKeyOf, aucDecide, aucSellPool, aucSellCands, aucLadder, aucLadderOutcome, aucHoursFor, aucEndOk, aucQuoteMem, aucQuoteFrom, realRate, ordFillPrice, ordQuickFloor, ordStalePick, ordTouch, ordSeen, ordBookMem, ordNeedPpo, ordGatePrice, ordPlan, ordEval, ordSizing, windfall, windfallHeld, mktPerBuyMax, packCal, packCalAdd, packCalMem, ledWallet, ledRefund, ledCredit, mktBestPts, mktEval, regenBal, mktNeedPpo, nearCap });   // v12.1 tests
   document.addEventListener('gd-loader-updated', (e) => { if (S.booted) onLoaderUpdated(e); else S.pendingLoaderUpdate = e; });
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', boot); else boot();
 })();
