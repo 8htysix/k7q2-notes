@@ -1,7 +1,8 @@
 // ==UserScript==
 // @name         GD Gacha - Auto Opener (Points + Signed)
 // @namespace    http://tampermonkey.net/
-// @version      13.3.3
+// @version      13.3.4
+// v13.3.4: Tier Learning probes limited to the 4 backup tiers em-leg-golden, em-leg-holo, em-leg-fa, epic-icon (hi-leg-std, standard/any-set tiers and all Mythics excluded); unfilled probe cancel timer 45-55 min (was 45-70); Tier Learning fixes - hardened buy-order spec matching (set / combo / rarity shapes, string or top-level spec) + max 1 open order per spec (checks S.mine, S.mineGood, tracked probes and pending probes, also right before placing); Overview Buy Orders tile shows the actually open order specs (e.g. "hi-leg-std x2") and the intelligence list marks every open spec OPEN; probes ranked by highest pts/orb then EV (round-robin among near-equal top tiers) instead of cheapest first; passive Exchange reference per tier from the existing /api/market list reads (sold = last sale prices preferred, from = current asks as fallback; 24 h window, gdao:tl-ask:v1) anchors the probe start price to a middle ground between max(quick-sell floor, top bid + 1) and that reference, capped at 90% of the reference and clamped to [quick-sell floor, 1.20 pts/orb ceiling]; no-data tiers keep the 1.50 pts/orb start; Copy Diag shows the reference. Zero extra API calls.
 // v13.3.3: ET time-of-day clearing & fill-velocity tracking for the dynamic overflow-regen floor - gdao:ovf-depth:v1 gains a per-America/New_York-hour "hours" object (last 7 days, up to 40 best-seen pts/orb samples + 20 fill records {t, ppo, waitMs} per hour), fed by the same passive Exchange / auction list observations and overflow-buy records as v13.3.2 (zero extra API calls); ovfDynamicFloor uses the recent 60-minute learned line when >= 6 recent scans exist, falls back to the current ET hour's learned line (ovfHourLine) when recent scans are scarce, and blends 0.65 recent + 0.35 hour when both have >= 6 samples, still clamped to [stage min, stage base] and >= 0.50; Copy Diag "Overflow Hours:" line; v13.3.2 stored depth data loads unchanged; all Mythic tiers (sp.rarity === 'mythic') excluded from Tier Learning Mode probes so calibration focuses on the non-Mythic Legendary & Epic Icon tiers
 // v13.3.2: dynamic self-adapting overflow-regen floor - overflow-regen mode starts at 4,500 regen orbs (was 4,600) and ends at <= 4,000 (was 4,100); the relaxed pts/orb floor steps down with regen urgency and stuck time (0.80 -> 0.72 -> 0.62 -> 0.50, hard floor 0.50) and is pulled toward the passively learned market-depth line (gdao:ovf-depth:v1, recorded from Exchange / auction list responses the script already receives, zero extra API calls), never below the stage minimum; non-regen orbs are still never spent on overflow deals and ordReserveOverflow / ordReserveStrict are unchanged; daytime rest cap-wake aligned to 4,500 / 4,000; Copy Diag "Overflow Floor:" line
 // v13.3.1: hard 4-auction-listings-per-ET-day cap (counted as max of the saved counter, script listing records and your auctions created today in the passive Orders read; re-checked right before arming and in the fetch interlock; counted in the reply observer, manual listings included) + HUD "X/4 open" fix (aucMyOpenCount was never defined) + live open auctions with current bid in the Auction Seller card
@@ -212,7 +213,7 @@
       if (typeof window !== 'undefined' && window.__gdOpenerVersion) return String(window.__gdOpenerVersion);
       if (typeof GM_info !== 'undefined' && GM_info.script && GM_info.script.version) return String(GM_info.script.version);
     } catch (e) {}
-    return '13.3.3';
+    return '13.3.4';
   })();
   function fmtCheckTime(ts) {
     try { return new Date(ts).toLocaleTimeString('en-US', { timeZone: 'America/New_York', hour: 'numeric', minute: '2-digit' }); } catch (e) { return ''; }
@@ -5122,6 +5123,7 @@
     m.at = Date.now();
     attSupplyNote(m.at);
     try { ovfDepthScanExchange(); } catch (_) {}   // v13.3.2 passive depth (no extra calls)
+    try { tlAskNoteMarket(j, m.at); } catch (_) {}   // v13.3.4 passive per-tier Exchange sold/ask reference (no extra calls)
   }
   function onMarketOrder(res, j, reqBody) { let req = null; try { req = reqBody ? JSON.parse(reqBody) : null; } catch (_) { req = null; } S.mktSeq = (S.mktSeq || 0) + 1; S.lastMkt = { ok: !!(res && res.ok) && !(j && j.error), status: res && res.status, j: j || null, req }; if (j && j.wallet) S.wallet = j.wallet; }
   const mktCard = (e) => ({ key: e.key, rarity: e.rarity, modifiers: e.mods || [] });
@@ -5972,7 +5974,13 @@
   function ordSpecSet(sp) { return (sp && sp.set) || 'any'; }
   function ordSpecMatch(s, sp) {
     if (!s || !sp) return false;
-    return s.rarity === sp.rarity && (s.combo || '') === (sp.combo || '') && (s.set || 'any') === ordSpecSet(sp);
+    if (typeof s === 'string') { try { s = JSON.parse(s); } catch (_) { return false; } }
+    if (typeof s !== 'object') return false;
+    const rar = String(s.rarity || '').trim().toLowerCase();
+    if (rar !== String(sp.rarity || '').toLowerCase()) return false;
+    const combo = s.combo !== undefined ? s.combo : (s.modifiers !== undefined ? s.modifiers : s.version);
+    if (ordNormCombo(combo) !== ordNormCombo(sp.combo || '')) return false;
+    return ordOrderSet(s) === ordSpecSet(sp);
   }
   function ordSetLabel(setVal) { return ORD_SET_LABELS[setVal || 'any'] || 'Any set'; }
   function ordSetDiffs(setVal) { return ORD_SET_DIFFS[setVal || 'any'] || ORD_SET_DIFFS.any; }
@@ -7105,7 +7113,59 @@
   }
   // POST /api/market/spec-quote, request body + answer
   function onSpecQuote(body, j) { let b = null; try { b = JSON.parse(body || 'null'); } catch (_) {} S.specQ = { at: Date.now(), req: b, res: j && typeof j === 'object' ? j : null }; }
-  const ordSpecOf = (o) => (o && o.spec && typeof o.spec === 'object' ? o.spec : null);
+  // v13.3.4: spec may arrive as an object, a JSON string, or (defensively) as top-level rarity/combo/set fields on a generic order
+  const ordSpecOf = (o) => {
+    if (!o) return null;
+    let s = o.spec;
+    if (typeof s === 'string') { try { s = JSON.parse(s); } catch (_) { s = null; } }
+    if (s && typeof s === 'object' && !Array.isArray(s)) return s;
+    if (s == null && typeof o.item !== 'string' && typeof o.rarity === 'string' && ('combo' in o || 'set' in o || 'difficulties' in o)) return { rarity: o.rarity, combo: o.combo, set: o.set, difficulties: o.difficulties, pack: o.pack, packId: o.packId, pool: o.pool, skipOwned: o.skipOwned, vintage: o.vintage };
+    return null;
+  };
+  // v13.3.4: normalize a set value from any API shape -> 'any' | 'extreme' | 'hard-insane' | 'easy-medium' (unknown strings returned cleaned)
+  function ordSpecNormSet(v) {
+    if (v == null) return null;
+    if (Array.isArray(v)) {
+      const ds = v.map((x) => String(x && typeof x === 'object' ? (x.name || x.difficulty || x.id || '') : x).trim().toLowerCase()).filter(Boolean);
+      if (!ds.length) return null;
+      const hi = ds.some((d) => d === 'hard' || d === 'insane'), em = ds.some((d) => d === 'easy' || d === 'medium'), ex = ds.some((d) => d === 'extreme');
+      if ((hi && em) || (ex && (hi || em)) || ds.includes('any')) return 'any';
+      if (hi) return 'hard-insane';
+      if (em) return 'easy-medium';
+      if (ex) return 'extreme';
+      return null;
+    }
+    if (typeof v === 'object') return ordOrderSet(v);
+    let t = String(v).trim().toLowerCase();
+    if (!t) return null;
+    t = t.replace(/&|\band\b|\+/g, '-').replace(/[\s_/]+/g, '-').replace(/-+/g, '-').replace(/^-|-$/g, '');
+    if (t === 'any' || t === 'all' || t === 'any-set' || t === 'all-sets') return 'any';
+    const hi = /hard|insane/.test(t), em = /easy|medium/.test(t), ex = /extreme/.test(t);
+    if ((hi && em) || (ex && (hi || em))) return 'any';
+    if (hi) return 'hard-insane';
+    if (em) return 'easy-medium';
+    if (ex) return 'extreme';
+    return t;
+  }
+  // set of an order spec: first recognizable of set / setId / difficulties / pack / packId / pool / setName; missing -> 'any' (as before)
+  function ordOrderSet(s) {
+    if (!s || typeof s !== 'object') return 'any';
+    for (const k of ['set', 'setId', 'difficulties', 'sets', 'pack', 'packId', 'pool', 'setName']) {
+      if (s[k] == null) continue;
+      const n = Array.isArray(s[k]) || typeof s[k] !== 'object' ? ordSpecNormSet(s[k]) : null;
+      if (n) return n;
+    }
+    return 'any';
+  }
+  function ordNormCombo(c) {
+    if (c == null) return '';
+    if (Array.isArray(c)) return c.map((x) => ordNormCombo(x)).filter(Boolean).sort().join('+');
+    const t = String(c).trim().toLowerCase();
+    if (!t || t === 'standard' || t === 'std' || t === 'none' || t === 'normal') return '';
+    if (t === 'holo') return 'foil';
+    if (t === 'gold') return 'golden';
+    return t;
+  }
   // ───── v13.2.1 strict open buy-order Orb reserve (always on) ─────
   // David: "make sure it makes it so I always have enough orbs to fill the open buy orders". Open buy orders do NOT leave the displayed
   // wallet until they fill, so every spend path must keep balance - cost >= the orbs ALL open buy orders (generic + targeted) still need.
@@ -7129,7 +7189,7 @@
   const TL_DEAD_COOLDOWN_MS = 24 * 3600e3;
   const TL_FLOOR_MISS_MAX = 2;
   const TL_PROBE_STALE_MIN_MS = 45 * 60e3;
-  const TL_PROBE_STALE_MAX_MS = 70 * 60e3;
+  const TL_PROBE_STALE_MAX_MS = 55 * 60e3;   // v13.3.4 (David): unfilled probe cancelled after 45 min + small jitter (was 45-70 min)
   const TL_DEFAULT_PRICE_CAP = 3500;
   const ordEvPts = (sp) => ordScore(sp);
 
@@ -7177,11 +7237,99 @@
     if (!(ev > 0)) return 0;
     return Math.min(mktPerBuyMax(), Math.floor(ev / TL_FLOOR_PPO));
   }
+  // ───── v13.3.4 passive Exchange reference per buy-order tier (sold = last sale, from = current lowest ask) ─────
+  const TL_ASK_LS = 'gdao:tl-ask:v1';
+  const TL_ASK_WIN = 24 * 3600e3, TL_ASK_MAX = 80, TL_ASK_MID_K = 0.45, TL_ASK_DISC = 0.90;
+  function tlAskMem() {
+    if (!S.tlAskV) {
+      let v = null; try { v = JSON.parse(localStorage.getItem(TL_ASK_LS) || 'null'); } catch (_) {}
+      S.tlAskV = v && typeof v === 'object' && v.tiers && typeof v.tiers === 'object' ? v : { tiers: {} };
+    }
+    return S.tlAskV;
+  }
+  function tlAskSave() { try { localStorage.setItem(TL_ASK_LS, JSON.stringify(tlAskMem())); } catch (_) {} }
+  function tlAskSetsForDiff(d) {
+    const out = ['any'];
+    for (const k of ['easy-medium', 'hard-insane', 'extreme']) if ((ORD_SET_DIFFS[k] || []).includes(d)) out.push(k);
+    return out;
+  }
+  // called from onMarketList with the page's own /api/market response; records per item (latest value wins) so re-reads don't multiply samples
+  function tlAskNoteMarket(j, now = Date.now()) {
+    if (!j || !Array.isArray(j.items)) return;
+    const mem = tlAskMem(); let touched = false;
+    for (const it of j.items) {
+      if (!it || it.kind !== 'plain' || !it.card || typeof it.item !== 'string') continue;
+      const pr = mktParseItem(it.item, it.card); if (!pr) continue;   // plain only, no signed / misprint / artist copy / ambiguous
+      const combo = pr.mods.join('+'), rar = String(it.card.rarity || '').toLowerCase(), diff = it.card.difficulty || '';
+      const from = Number(it.from), sold = Number(it.sold), listed = Number(it.listed) || 0;
+      const hasAsk = from > 0 && listed > 0, hasSold = sold > 0;
+      if (!hasAsk && !hasSold) continue;
+      for (const sp of ORD_SPECS) {
+        if (sp.rarity !== rar || (sp.combo || '') !== combo) continue;
+        if (!tlAskSetsForDiff(diff).includes(ordSpecSet(sp))) continue;
+        const b = mem.tiers[sp.id] || (mem.tiers[sp.id] = { a: {}, s: {} });
+        if (!b.a) b.a = {}; if (!b.s) b.s = {};
+        if (hasAsk) b.a[it.item] = [now, from];
+        if (hasSold) b.s[it.item] = [now, sold];
+        touched = true;
+      }
+    }
+    if (!touched) return;
+    for (const id of Object.keys(mem.tiers)) {
+      const b = mem.tiers[id];
+      for (const k of ['a', 's']) {
+        const o = b[k] || {};
+        let ks = Object.keys(o).filter((x) => o[x] && now - o[x][0] <= TL_ASK_WIN && o[x][1] > 0);
+        if (ks.length > TL_ASK_MAX) ks = ks.sort((x, y) => o[y][0] - o[x][0]).slice(0, TL_ASK_MAX);
+        const n = {}; for (const x of ks) n[x] = o[x]; b[k] = n;
+      }
+    }
+    tlAskSave();
+  }
+  function tlPct(arr, p) {
+    if (!arr.length) return 0;
+    const a = [...arr].sort((x, y) => x - y), i = (a.length - 1) * p, lo = Math.floor(i), hi = Math.min(a.length - 1, lo + 1);
+    return a[lo] + (a[hi] - a[lo]) * (i - lo);
+  }
+  // { low, p25, med, n, soldMed, soldP75, soldN, ref, src } ; ref prefers sold (median of last sales), falls back to p25 ask
+  function tlExchangeAsk(sp, now = Date.now()) {
+    const out = { low: 0, p25: 0, med: 0, n: 0, soldMed: 0, soldP75: 0, soldN: 0, ref: 0, src: '' };
+    try {
+      const b = sp && tlAskMem().tiers[sp.id]; if (!b) return out;
+      const vals = (o) => Object.values(o || {}).filter((x) => Array.isArray(x) && now - x[0] <= TL_ASK_WIN && x[1] > 0).map((x) => Number(x[1]));
+      const a = vals(b.a), sd = vals(b.s);
+      if (a.length) { out.n = a.length; out.low = Math.min(...a); out.p25 = Math.round(tlPct(a, 0.25)); out.med = Math.round(tlPct(a, 0.5)); }
+      if (sd.length) { out.soldN = sd.length; out.soldMed = Math.round(tlPct(sd, 0.5)); out.soldP75 = Math.round(tlPct(sd, 0.75)); }
+      if (out.soldN > 0) { out.ref = out.soldMed; out.src = 'sold'; }
+      else if (out.n > 0) { out.ref = out.p25 > 0 ? out.p25 : out.low; out.src = 'ask'; }
+    } catch (_) {}
+    return out;
+  }
+  // middle-ground anchor price, or null when no reference observed (-> caller uses the 1.50 pts/orb start)
+  function tlAnchorPrice(sp, now = Date.now()) {
+    const x = tlExchangeAsk(sp, now);
+    if (!(x.ref > 0)) return null;
+    const ceil = tlCeilPrice(sp), qf = ordQuickFloor(sp);
+    if (!(ceil >= qf)) return null;
+    const top = ordBookTop(sp, now);
+    const floorBid = Math.max(qf, top != null ? top + 1 : 0);
+    let p;
+    if (x.ref > floorBid && x.ref > qf) {
+      p = Math.round(floorBid + TL_ASK_MID_K * (x.ref - floorBid));
+      p = Math.min(p, Math.floor(x.ref * TL_ASK_DISC));
+      p = Math.max(p, floorBid);
+    } else p = floorBid;
+    return Math.min(ceil, Math.max(qf, Math.floor(p)));
+  }
+
+  const TL_WHITELIST = ['em-leg-golden', 'em-leg-holo', 'em-leg-fa', 'epic-icon'];   // v13.3.4: the only Tier Learning probe tiers (leg-icon stays with the main engine)
   function tlStartPrice(sp, now = Date.now()) {
     const ev = ordEvPts(sp);
     if (!(ev > 0)) return null;
     const ceil = tlCeilPrice(sp), qf = ordQuickFloor(sp);
     if (!(ceil >= qf)) return null;
+    const anchor = tlAnchorPrice(sp, now);   // v13.3.4: Exchange-anchored middle ground when a sold/ask reference was observed
+    if (anchor != null) return anchor;
     const top = ordBookTop(sp, now);
     const raw = Math.max(qf, top != null ? top + 1 : 0, Math.round(ev / TL_START_PPO));
     return Math.min(ceil, Math.max(qf, tlRoundPrice(raw)));
@@ -7211,6 +7359,69 @@
     if (free == null) return null;
     return free - legIconReserve(now) - ordKeep();
   }
+  // v13.3.4: every Orders read we can trust (current + last good)
+  function ordMineLists() {
+    const out = [];
+    if (S.mine && !S.mine.bad && Array.isArray(S.mine.open)) out.push(S.mine);
+    if (S.mineGood && S.mineGood !== S.mine && !S.mineGood.bad && Array.isArray(S.mineGood.open)) out.push(S.mineGood);
+    return out;
+  }
+  const ordIsOpenBuy = (o) => !!o && o.side === 'buy' && (o.status === undefined || o.status === 'open') && !(o.qty != null && (Number(o.qty) || 0) <= (Number(o.filled) || 0));
+  function tlProbeBand(sp) {
+    const t = tlMem().tiers[sp.id];
+    return t && t.price > 0 ? t.price : 0;
+  }
+  // v13.3.4: strict max 1 open order per spec. True when sp already has an open order in S.mine / S.mineGood, a tracked probe still open,
+  // a fresh pending probe, or an open qty-1 order of the same rarity+combo at this tier's probe price whose set the read did not include.
+  function tlSpecBusy(sp, now = Date.now()) {
+    if (!sp) return false;
+    const lists = ordMineLists();
+    for (const m of lists) if (ordOpenN(sp, m) > 0) return true;
+    const v = tlMem();
+    const openIds = new Set(), closedIds = new Set();
+    for (const m of lists) {
+      for (const o of m.open) if (o && o.id != null && ordIsOpenBuy(o)) openIds.add(String(o.id));
+      for (const o of (Array.isArray(m.closed) ? m.closed : [])) if (o && o.id != null) closedIds.add(String(o.id));
+    }
+    for (const [id, pr] of Object.entries(v.probes || {})) {
+      if (!pr || pr.done || pr.spId !== sp.id) continue;
+      if (openIds.has(String(id))) return true;
+      if (!closedIds.has(String(id)) && now - (pr.placedAt || 0) <= 20 * 60e3) return true;   // placed recently, not seen closed yet
+    }
+    if ((v.pending || []).some((p) => p && p.spId === sp.id && now - p.placedAt <= 30 * 60e3)) return true;
+    const band = tlProbeBand(sp);
+    if (band > 0 && ordSpecSet(sp) !== 'any') {
+      for (const m of lists) for (const o of m.open) {
+        if (!ordIsOpenBuy(o) || Number(o.qty) !== 1) continue;
+        const s = ordSpecOf(o); if (!s || s.skipOwned === false) continue;
+        if (String(s.rarity || '').toLowerCase() !== sp.rarity || ordNormCombo(s.combo) !== ordNormCombo(sp.combo)) continue;
+        const hasSet = ['set', 'setId', 'difficulties', 'sets', 'pack', 'packId', 'pool', 'setName'].some((k) => s[k] != null && s[k] !== '');
+        if (!hasSet && Math.abs(Number(o.price) - band) <= Math.max(1, band * 0.02)) return true;
+      }
+    }
+    return false;
+  }
+  // names of the actually open buy orders (spec ids, xN for repeats), from the current Orders read (last good read if it failed)
+  function ordOpenSpecNames() {
+    let m = S.mine && !S.mine.bad && Array.isArray(S.mine.open) ? S.mine : (S.mineGood && !S.mineGood.bad && Array.isArray(S.mineGood.open) ? S.mineGood : null);
+    if (!m) return null;
+    const cnt = new Map();
+    for (const o of m.open) {
+      if (!ordIsOpenBuy(o)) continue;
+      const s = ordSpecOf(o);
+      let name;
+      if (s) { const sp = ORD_SPECS.find((y) => ordSpecMatch(s, y)); name = sp ? sp.id : (String(s.rarity || '?') + '-' + (ordNormCombo(s.combo) || 'std') + (ordOrderSet(s) !== 'any' ? '-' + ordOrderSet(s) : '')); }
+      else if (typeof o.item === 'string') name = 'card:' + (o.item.split('|')[1] || '?');
+      else name = 'order';
+      cnt.set(name, (cnt.get(name) || 0) + 1);
+    }
+    return [...cnt.entries()].map(([n, c]) => c > 1 ? n + ' ×' + c : n);
+  }
+  function ordSpecOpenAnywhere(sp) {
+    for (const m of ordMineLists()) if (ordOpenN(sp, m) > 0) return true;
+    return false;
+  }
+
   function tlOpenProbes(now = Date.now()) {
     const v = tlMem();
     const out = [];
@@ -7242,6 +7453,7 @@
     if (!sp || !RLAB[sp.rarity]) return no('unknown spec');
     if (sp.id === 'leg-icon') return no('leg-icon uses main engine, not tier-learn probe');
     if (sp.rarity === 'mythic') return no('mythic tiers are excluded from tier learning');   // v13.3.3 (David: mythics are not worth probing)
+    if (!TL_WHITELIST.includes(sp.id)) return no(sp.id + ' is not a Tier Learning backup tier (only ' + TL_WHITELIST.join(', ') + ')');   // v13.3.4
     if (qty !== 1) return no('tier-learn probe must have qty=1');
     const best = mktBestPts(); if (!(best > 0)) return no('best pack rate unknown');
     if (!S.colKnown) return no('collection unknown');
@@ -7250,8 +7462,8 @@
     if (!S.ordIdleNoStale && now - S.mine.at > ORD_MINE_MAX_AGE) return no('open orders list is stale');
     const held = ordCommitted(); if (held == null) return no('orbs held in orders unknown');
     if (ordOpenFor(sp)) return no('an order for ' + sp.id + ' is already open');
+    if (tlSpecBusy(sp, now)) return no('an order / probe for ' + sp.id + ' is already open or pending (max 1 per tier)');   // v13.3.4
     const v = tlMem();
-    if (v.pending.some((p) => p && p.spId === sp.id && now - p.placedAt <= 15 * 60e3)) return no('a tier-learn probe for ' + sp.id + ' is already pending');
     if (ordSpecSet(sp) !== 'any' && cfg.setCascade === false) return no('set-filtered cascade disabled');
     if (ordEmStdBlocked(sp)) return no('protecting unowned Easy & Medium Legendary levels');
     if (ordSpecLeft(sp) === 0) return no('no unowned ' + sp.rarity + ' levels left');
@@ -7289,6 +7501,7 @@
     for (const sp of ORD_SPECS) {
       if (sp.id === 'leg-icon') continue;
       if (sp.rarity === 'mythic') continue;   // v13.3.3: Mythic tiers are never Tier Learning probe candidates
+      if (!TL_WHITELIST.includes(sp.id)) continue;   // v13.3.4 (David): only the 4 backup tiers em-leg-golden, em-leg-holo, em-leg-fa, epic-icon
       const t = tlTier(sp.id);
       if (t.status === 'consistent') continue;
       if (t.status === 'floor-miss') {
@@ -7302,7 +7515,10 @@
       cands.push({ sp, price, qty: 1, probe: true, v: ev, fillsN: t.fills.length, lastAt: t.lastAttemptAt || 0 });
     }
     if (!cands.length) return null;
-    cands.sort((a, b) => (a.fillsN - b.fillsN) || (a.lastAt - b.lastAt) || (a.price - b.price) || (b.v.ppo - a.v.ppo));
+    // v13.3.4: highest value first (pts/orb, then EV); round-robin (fewer fills, older attempt) only among near-equal top tiers
+    const topPpo = Math.max(...cands.map((c) => c.v.ppo || 0)), topScore = Math.max(...cands.filter((c) => (topPpo - (c.v.ppo || 0)) <= 0.03).map((c) => c.v.score || 0));
+    const tierOf = (c) => ((topPpo - (c.v.ppo || 0)) <= 0.03 && (c.v.score || 0) >= 0.85 * topScore) ? 0 : 1;
+    cands.sort((a, b) => (tierOf(a) - tierOf(b)) || (tierOf(a) === 0 ? ((a.fillsN - b.fillsN) || (a.lastAt - b.lastAt)) : 0) || ((b.v.ppo || 0) - (a.v.ppo || 0)) || ((b.v.score || 0) - (a.v.score || 0)) || (a.fillsN - b.fillsN) || (a.lastAt - b.lastAt));
     const best = cands[0];
     return { sp: best.sp, price: best.price, qty: 1, probe: true, v: best.v };
   }
@@ -7438,6 +7654,17 @@
       const freeAfter = tlFreeAfterLegIcon(now);
       const maxP = freeAfter != null ? tlMaxOpenProbes(freeAfter) : 1;
       const out = [`Tier Learning: ${tierLearnOn() ? 'ON' : 'OFF'} | Probes: ${openP}/${maxP} open | Consistent: ${nCons} | Probing: ${nProb} | Floor-miss: ${nDead}`];
+      try {
+        const ax = [];
+        for (const sp of ORD_SPECS) {
+          if (sp.id === 'leg-icon' || sp.rarity === 'mythic') continue;
+          const x = tlExchangeAsk(sp, now); if (!(x.ref > 0)) continue;
+          const an = tlAnchorPrice(sp, now);
+          ax.push(`${sp.id} sold ${x.soldN ? x.soldMed + '/' + x.soldP75 + ' (n' + x.soldN + ')' : '-'} ask ${x.n ? x.low + '/' + x.p25 + '/' + x.med + ' (n' + x.n + ')' : '-'} -> ref ${x.ref} (${x.src}), anchor ${an != null ? an + 'o' : '-'}`);
+        }
+        out.push('  Exchange ref (24h, sold med/p75; ask low/p25/med): ' + (ax.length ? '' : 'none observed yet'));
+        for (const l of ax) out.push('    ' + l);
+      } catch (_) {}
       const rank = (s) => s === 'consistent' ? 0 : s === 'probing' ? 1 : 2;
       entries.sort((a, b) => rank(a[1].status) - rank(b[1].status) || a[0].localeCompare(b[0]));
       for (const [id, t] of entries) {
@@ -9427,12 +9654,16 @@
     const openArr = (S.mine && !S.mine.bad && Array.isArray(S.mine.open)) ? S.mine.open.filter((o) => o && o.side === 'buy' && (o.status === undefined || o.status === 'open') && (Number(o.qty) || 0) > (Number(o.filled) || 0)) : [];
     set('ordcnt', `${openArr.length} open`);
     const topR = ranked[0];
-    set('ordtop', topR ? `${topR.sp.id} · ${topR.ppo.toFixed(2)}/o` : 'scanning');
+    const openNames = ordOpenSpecNames();   // v13.3.4: show the actually open order specs, not the #1 ranked spec
+    set('ordtop', openNames && openNames.length ? openNames.join(' + ') : (topR ? `${topR.sp.id} · ${topR.ppo.toFixed(2)}/o` : 'scanning'));
     set('ordsub', stalled && sec ? `stalled → +1 ${sec.id}` : (S.ordNote || 'waiting for fills'));
     const ob = h.querySelector('[data-ordbadge]');
     if (ob) { ob.textContent = stalled ? (sec ? `Stall → ${sec.id}` : 'Stalled') : (openArr.length ? `${openArr.length} active` : 'Auto'); ob.className = 'chip ' + (stalled ? 'warn' : 'good'); }
-    const ordRows = ranked.slice(0, 4).map((r, idx) => {
-      const isOpen = S.mine && !S.mine.bad && ordOpenN(r.sp, S.mine) > 0;
+    const openRanked = ranked.filter((r) => ordSpecOpenAnywhere(r.sp));   // v13.3.4: every open spec is listed, even outside the top 4
+    const shownRows = [...openRanked, ...ranked.filter((r) => !openRanked.includes(r)).slice(0, Math.max(0, 4 - openRanked.length))];
+    const ordRows = shownRows.map((r) => {
+      const idx = ranked.indexOf(r);
+      const isOpen = ordSpecOpenAnywhere(r.sp);
       const tag = isOpen ? 'OPEN' : idx === 0 ? '#1' : (sec && r.sp.id === sec.id ? 'STALL' : `#${idx + 1}`);
       const leftStr = r.left != null ? `${r.left} left` : 'pool ok';
       return `<div class="spec-row"><span class="spec-id">${esc(r.sp.id)}</span><span class="spec-ppo">${r.ppo.toFixed(2)} pts/o</span><span class="spec-meta">${r.fp.toLocaleString()}o · ${leftStr} · ${tag}</span></div>`;
@@ -9501,7 +9732,7 @@
     window.__gdao = { ordFreeBal, ordNearCapFallback, ordLegIconOpen, ordFallbackBlocked, ordFallbackStatus, ordPlan, ordMultiCap, ordOpenIn, ordOpenN, aucOrderRate, aucSafeRate, aucDemand, aucDemTier, aucRankDemand, aucDemNoteAuc, aucDemNoteSales, aucDem, aucMinStart, aucGainOk, aucPickTile, aucTileKind, exLegIconSkip, claimPhase, claimOrbs, aucKeyCanon, aucKeySame, aucEffKey, aucSiteItems, aucNoteSiteItems, aucSkipToday, vinKeepForQuote, aucSellOne, aucSellPool, aucSellCandsQ, ordOpenN, ordOpenFor, sellOrbValDry, capLeftMs, hDelay, humanSlack, visitOk, visitNote, ordLegIconLeft, maybeSell, ordFillsFast, sellLossOk, ordFillTimed, ordFillStats, ordSink, sellDest, aucSafeRate, ordWakeOnFunds, mfOrdersHold, ordBestSpec, aucOverflowNeed, aucCeil, aucMineRef, aucOrderKeep, ordFillPrice, ordGatePrice, ordLine, ordLineAdj, ordSeen, ORD_FILL_DEFAULT, ordNeedPpo, mktDay, mfHighBal, ordDayOff, sellNowPick, sellNowOne, onSellNowResponse, isVintageCopy, vinTradeIn, vinKeepPts, vinFlags, vinLines, vinMult, aucSellPool, protectReason, readViewer, mfOrdersUnread, mfCapImminent, mfPassNeeded, mfPassBeforePacks, mfShortenBackoff, maybeOrders, maybeMarket, maybeAuction, ledObserve, ledArmSnap, PT_FORMULA, ledForget, ledEvent, ledHold, ledFee, ledSale, ledSold, ledUnsold, ledDay, ledTick, ledBreakdown, ledHtml, ledHeld, ledOrdersSeen, ledResetPts, pointsToday, onLoaderUpdated, confirmUnknownUpdate, maybeClearUpdateGuard, applyRemoteVersion, onMine, signedRunFactor, soleOk, readViewer, aucCeil, aucCandidates, aucBnEntry, aucPending, aucListFee, aucNet, aucGainOk, aucMinStart, aucSellProtect, aucSellCands, aucDay, aucSellMem, aucLiveInit, aucLines, onAucList, onAucDetail, onAucMine, maybeAuction, aucNow, AUC_DAY_BIDS, AUC_DAY_WINS, AUC_DAY_ORBS, AUC_CEIL_MAX, tgtAwakeMs, tgtRestMark, step, tgtCheck, tgtArmEval, tgtArm, tgtDisarm, tgtLoad, tgtSave, tgtSane, tgtInit, tgtNeed, tgtLine, tgtFunded, tgtMaxPrice, restWithin, mktKeep, mktBigAt, mktBigSave, ordReleasePlan, maybeRelease, isTradeInControl, MKT_DAY_BUYS, MKT_DAY_ORBS, MKT_BIG, TGT_LS, ORD_DAY_N, ORD_DAY_ORBS, pointsToday, ptsNow, ptDayStart, ptNyToUtc, ptNyParts, PT_LS, restGate, restSizing, restPlanNext, restFinish, restLoad, restSave, restSane, restPct, restActive, restLine, restUrgentClaim, claimPhase, REST_LS, REST_CENTER_H, REST_JITTER_H, maybeOrders, ordEval, ordPlan, ordPrice, ordQty, ordScore, ordCommitted, ordDay, onMine, onSpecQuote, ordReadForm, ordFormOk, ordQuoteOk, ORD_SPECS, ORD_HOLD_MAX, maybeMarket, mktEval, mktParseItem, mktTopTargets, mktTileMods, mktBestPts, mktNeedPpo, marketCandidates, mktCeiling, mktValue, mktDay, onMarketList, apiGet, startAwayBreak, breakGate, breakHeadroomMs, nearCap, capGuardLine, oddsBoosted, hpress, hmove, MOUSE, sellDay, wantsToSell, retryNow, openPaceDelay, balance, SCRIPT_VERSION, VIA_LOADER, cfg, S, stats, verCmp, parseMetaVersion, checkForUpdate, tryReloadNow, isIdle, loadUpd, saveUpd, maybeClearUpdateGuard, updateNotice, UPDATE_URL, UPD_LS, RELOAD_MAX, RELOAD_RETRY_MS, UPDATE_EVERY_MS, SIGNED_POLL_MS, CHANCE_MAX_AGE, inDailyDropWindow, nextSignedDelay, signedPollMinGap, trackReleases, releaseRate, releaseActive, chanceMaxAge, rollChanceEvery, logNormalBetween, openPaceDelay, isSignedPickUrgent, upcomingFromPolls, scheduleFromPolls, maybeRefreshSigned, utcMidnight, nextUtcMidnight, fmtCheckTime, lastCheckTitle, applyRemoteVersion, saveForDecision, orphanReadyText, orphanReadyEntries, maxOrbsInWindow, readyCardOfPick, SAVE_DEFAULT_MS, parseChaseCards, normName, nameMatchesChase, findActiveChase, pickBestPackForTarget, CHASE_ODDS_BAND, pickPaidPackFrom, versionTable, packPointsEV, buildOwnership, ownAdd, marginalGain, printTotalSorted, pointsTable, choosePointsPack, chooseBestPointsPack, chooseAffordablePack, historyEV, fmtEvTable, blendWeights, completionStats, blendWhy, bonusOf, onProgress, pickWhyText, signedOwnedCount, signedPullCard, signedMarginalForEntry, unsignedMarginalForEntry, splitReadySigned, readySignedPerOrb, ownedSignedPerOrb, applyReadySignedValue, applyOwnedSignedValue, DUPE_WEIGHT, NEW_CARD_BONUS, currentPoints, onCollection, isFullCollectionUrl, onPulledForEV, encodeTabs, decodeTabs, contentsStale, crawlContents, maybeSyncCollection, ensureFreshForOpen, PAID_COL_MAX_AGE, PAID_SIGNED_MAX_AGE, SWITCH_MARGIN, EV_FLOOR, copyScore, printKey, reveal, closeDialog, packDialog, selectPack, openBtn, agreeGate, AGREE_ERR_RE, orbCap, capGuardLine, nearCap, ORB_CAP_DEFAULT, inMaintenance, isTradePack, rescaleTabs, tradeInPlan, newShareOf, exchangeCeilings, tradeAdvice, markCollectionStale, onTradeInRead, freePacks, paidPacks, lastPullRows, PACK_PTS, CT_LS };
     Object.assign(window.__gdao, { claimPressure, dealHold, dealBuf, dealExcess, ordPendingNeed, sellDest, sellRate, mktReqMatches, onMarketOrder, tgtBlocksOpen, sleep, passGuard, passResume, PASS_ABORT, hpress, apiGet, tgtOnChange, tgtSaneWhy, tgtLoad, tgtSave, tgtArm, tgtDisarm, tgtCheck, tgtNeed, tgtFunded, tgtInit, markGone, goneFromRequest, batchEnd, sellGainOk, protectReason, batchGate, claimMayProceed, ordSizing, ordGatePrice, pullsMissingFrom, onOpenedCards, forgetCopy, wdDecide, wdTick, WD_STUCK_RE, MKT_MIN_PPO, MKT_EDGE, MKT_RESERVE, MKT_PER_BUY_MAX, versionKey, ordKeep, packInfo, dupMarginal, SELL_MIN_GAIN, SELL_MIN_EDGE, loop });
   }
-  if (typeof window !== 'undefined' && window.__GDAO_TEST__) Object.assign(window.__gdao, { AUC_HARD_DAY_LISTS, aucListedToday, aucDayListFull, aucNoteCreated, aucMyOpenCount, aucLiveRows, aucLiveHtml, aucDay, aucDaySave, aucSellMem, onAucMine, aucListDue, copyDiagText, tierLearnOn, TIER_LEARN_LS, TL_START_PPO, TL_FLOOR_PPO, TL_GRAD_MIN_FILLS, TL_GRAD_MAX_MED_MS, TL_GRAD_MIN_MED_PPO, TL_FAST_MS, TL_STEADY_MAX_MS, TL_STEP_UP, TL_STEP_DN, TL_DEAD_COOLDOWN_MS, TL_FLOOR_MISS_MAX, TL_PROBE_STALE_MIN_MS, TL_PROBE_STALE_MAX_MS, TL_DEFAULT_PRICE_CAP, tlMem, tlSave, tlTier, ordEvPts, tlRoundPrice, tlCeilPrice, tlStartPrice, tlProbePrice, tlMaxOpenProbes, tlOpenProbes, tlIsProbeOrder, tlFreeAfterLegIcon, tlEvalProbe, tlPickProbe, tlOnProbePlaced, tlRecordFill, tlOnProbeCancelled, tlSyncMine, tlDiagLines, tlPickProbe, tlEvalProbe, ORD_SPECS, overflowRelaxActive, overflowRelaxBudget, overflowRelaxOk, OVF_FLOOR_PPO, OVF_WAKE, OVF_SLEEP, OVF_HARD_MIN_PPO, OVF_STAGES, OVF_DEPTH_LS, ovfDepthMem, ovfDepthNote, ovfDepthScanExchange, ovfDepthScanAuction, ovfDepthNoteBuy, ovfLearnedLine, ovfStuckMs, ovfStage, ovfDynamicFloor, ovfDiagLine, ovfEtHour, ovfHourLine, ovfHourStats, ovfHoursDiagLine, ovfHourNoteSample, ovfHourNoteFill, OVF_HOUR_WIN, OVF_HOUR_MIN, onMarketList, onAucList, marketCandidates, aucBnScan, ordCancelOne, tboCancelOne, legIconOnlyOn, ordCommitOf, ordReserveStrict, fishStats, fishOrbCap, legIconReserve, fishBlockWhy, ordOpenIsLegIcon, FISH_MAX_OPEN, ordReserveOverflow, ovfSpendBal, ordSpendFree, tboOrderIsLegIcon, ORD_SET_LABELS, ORD_SET_DIFFS, ORD_HIGH_EV_PPO, ordSpecSet, ordSpecMatch, ordSetLabel, ordSetDiffs, ordSetSpecLeft, ordEmStdBlocked, ordMixProfile, ordMixPick, ordReadForm, ordFormOk, ordQuoteOk, TBO_MAX_OPEN, TBO_DAY_MAX, TBO_GAP_MS, TBO_STALE_MS, tboDay, tboPrintKey, tboItemKey, tboOpenOrders, tboOwnershipSets, tboPlanCandidates, tboMixPick, tboStalePick, tboReadForm, tboFormOk, tboCanPlace, tboPlaceOne, maybeTargetedOrders, tboStatusShort, AUC_SNIPE_MIN_PPO, AUC_SNIPE_HIGH_PPO, AUC_SNIPE_DAY_WINS, AUC_SNIPE_DAY_ORBS, aucSnipeEval, aucPlain, DAY_REST_CAP_WAKE, DAY_REST_CAP_SLEEP, dayRestEtParts, dayRestGenerate, dayRestSchedule, dayRestActive, dayRestSummary, DQS_DAILY_MAX_COPIES, DQS_SESSION_COOLDOWN_MS, sellOne, qsLogLoad, qsLogAdd, qsDiagLines, QS_LOG_MAX, dqsTargetOrbs, dqsRate, dqsQuickSellOrbs, dqsCardMarketVal, dqsProtectReason, dqsShouldRun, dqsPlanBatch, dqsMatchDomRow, dqsExecuteBatch, maybeDeepQuickSell, dqsDay, dqsStatusShort, DQS_EV_MARGIN, DQS_AUC_VAL_FLOOR, DQS_DAILY_MAX_SESSIONS, DQS_SESSION_MAX_COPIES, onLoaderUpdated, tryReloadNow, copyDiagText, isIdle, aucInBand, aucBandNow, aucMineMatch, onAucMine, aucSellMem, aucRungLine, aucCandVal, aucCandLabel, aucCandPts, uiAucTop, buildHud, paint, sporadicPick, nonRepeatGap, sporadicOrder, aucEffScore, realRate, ordSpecLeft, ordRankSpecs, ordPrimarySpec, ordSecondarySpec, ordSpecStalled, aucListGapMs, updateTick, directUpdateCheck, applyRemoteVersion, tryReloadNow, ordLegIconStalled, ordLegIconOpenAge, ordPlan, BUY_FLOOR_PPO, buyWaitForCap, mktEval, aucCeil, mfCapImminent, ordNearCapFallback, ordCommitted, ordEval, ORD_SPECS, ordIdleSkip, aucBuyLegIconSkip, aucListDue, ordFillsStalled, ordFillsFast, exLegIconSkip, isPaidPack, paidPacksOff, capSweep, capSweepMode, capSweepNeed, capSweepMissed, mktSpendBal, packBal, marketOnlyStep, windfallWake, ordBookAt, ordBookProbe, open, maybeSell, aucPending, ordBeatsTarget, dealHoldTarget, aucOverflowNeed, aucHasOverflow, aucOrderKeep, aucSnipeKeep, ledEscrowReconcile, aucSnipeWatch, aucBnScan, aucReleasePick, aucBuyBackoff, aucScan, aucExpNet, aucPSell, AUC_PEER_K, aucDay, aucDaySave, mktOrderReserve, ordLastFill, attMarginal, attOptions, attOrderRate, attSupply, attSupplyNote, aucPx, aucPxFill, aucSellCandsQ, aucSellOne, aucWindowNext, AUC_NEVER_KEY, itemKeyOf, aucDecide, aucSellPool, aucSellCands, aucLadder, aucLadderOutcome, aucHoursFor, aucEndOk, aucQuoteMem, aucQuoteFrom, realRate, ordFillPrice, ordQuickFloor, ordStalePick, ordTouch, ordSeen, ordBookMem, ordNeedPpo, ordGatePrice, ordPlan, ordEval, ordSizing, windfall, windfallHeld, mktPerBuyMax, packCal, packCalAdd, packCalMem, ledWallet, ledRefund, ledCredit, mktBestPts, mktEval, regenBal, mktNeedPpo, nearCap });   // v12.1 tests
+  if (typeof window !== 'undefined' && window.__GDAO_TEST__) Object.assign(window.__gdao, { ordSpecOf, ordSpecNormSet, ordOrderSet, ordNormCombo, tlAskMem, tlAskNoteMarket, tlExchangeAsk, tlAnchorPrice, tlSpecBusy, TL_WHITELIST, ordOpenSpecNames, ordSpecOpenAnywhere, ordMineLists, TL_ASK_LS, AUC_HARD_DAY_LISTS, aucListedToday, aucDayListFull, aucNoteCreated, aucMyOpenCount, aucLiveRows, aucLiveHtml, aucDay, aucDaySave, aucSellMem, onAucMine, aucListDue, copyDiagText, tierLearnOn, TIER_LEARN_LS, TL_START_PPO, TL_FLOOR_PPO, TL_GRAD_MIN_FILLS, TL_GRAD_MAX_MED_MS, TL_GRAD_MIN_MED_PPO, TL_FAST_MS, TL_STEADY_MAX_MS, TL_STEP_UP, TL_STEP_DN, TL_DEAD_COOLDOWN_MS, TL_FLOOR_MISS_MAX, TL_PROBE_STALE_MIN_MS, TL_PROBE_STALE_MAX_MS, TL_DEFAULT_PRICE_CAP, tlMem, tlSave, tlTier, ordEvPts, tlRoundPrice, tlCeilPrice, tlStartPrice, tlProbePrice, tlMaxOpenProbes, tlOpenProbes, tlIsProbeOrder, tlFreeAfterLegIcon, tlEvalProbe, tlPickProbe, tlOnProbePlaced, tlRecordFill, tlOnProbeCancelled, tlSyncMine, tlDiagLines, tlPickProbe, tlEvalProbe, ORD_SPECS, overflowRelaxActive, overflowRelaxBudget, overflowRelaxOk, OVF_FLOOR_PPO, OVF_WAKE, OVF_SLEEP, OVF_HARD_MIN_PPO, OVF_STAGES, OVF_DEPTH_LS, ovfDepthMem, ovfDepthNote, ovfDepthScanExchange, ovfDepthScanAuction, ovfDepthNoteBuy, ovfLearnedLine, ovfStuckMs, ovfStage, ovfDynamicFloor, ovfDiagLine, ovfEtHour, ovfHourLine, ovfHourStats, ovfHoursDiagLine, ovfHourNoteSample, ovfHourNoteFill, OVF_HOUR_WIN, OVF_HOUR_MIN, onMarketList, onAucList, marketCandidates, aucBnScan, ordCancelOne, tboCancelOne, legIconOnlyOn, ordCommitOf, ordReserveStrict, fishStats, fishOrbCap, legIconReserve, fishBlockWhy, ordOpenIsLegIcon, FISH_MAX_OPEN, ordReserveOverflow, ovfSpendBal, ordSpendFree, tboOrderIsLegIcon, ORD_SET_LABELS, ORD_SET_DIFFS, ORD_HIGH_EV_PPO, ordSpecSet, ordSpecMatch, ordSetLabel, ordSetDiffs, ordSetSpecLeft, ordEmStdBlocked, ordMixProfile, ordMixPick, ordReadForm, ordFormOk, ordQuoteOk, TBO_MAX_OPEN, TBO_DAY_MAX, TBO_GAP_MS, TBO_STALE_MS, tboDay, tboPrintKey, tboItemKey, tboOpenOrders, tboOwnershipSets, tboPlanCandidates, tboMixPick, tboStalePick, tboReadForm, tboFormOk, tboCanPlace, tboPlaceOne, maybeTargetedOrders, tboStatusShort, AUC_SNIPE_MIN_PPO, AUC_SNIPE_HIGH_PPO, AUC_SNIPE_DAY_WINS, AUC_SNIPE_DAY_ORBS, aucSnipeEval, aucPlain, DAY_REST_CAP_WAKE, DAY_REST_CAP_SLEEP, dayRestEtParts, dayRestGenerate, dayRestSchedule, dayRestActive, dayRestSummary, DQS_DAILY_MAX_COPIES, DQS_SESSION_COOLDOWN_MS, sellOne, qsLogLoad, qsLogAdd, qsDiagLines, QS_LOG_MAX, dqsTargetOrbs, dqsRate, dqsQuickSellOrbs, dqsCardMarketVal, dqsProtectReason, dqsShouldRun, dqsPlanBatch, dqsMatchDomRow, dqsExecuteBatch, maybeDeepQuickSell, dqsDay, dqsStatusShort, DQS_EV_MARGIN, DQS_AUC_VAL_FLOOR, DQS_DAILY_MAX_SESSIONS, DQS_SESSION_MAX_COPIES, onLoaderUpdated, tryReloadNow, copyDiagText, isIdle, aucInBand, aucBandNow, aucMineMatch, onAucMine, aucSellMem, aucRungLine, aucCandVal, aucCandLabel, aucCandPts, uiAucTop, buildHud, paint, sporadicPick, nonRepeatGap, sporadicOrder, aucEffScore, realRate, ordSpecLeft, ordRankSpecs, ordPrimarySpec, ordSecondarySpec, ordSpecStalled, aucListGapMs, updateTick, directUpdateCheck, applyRemoteVersion, tryReloadNow, ordLegIconStalled, ordLegIconOpenAge, ordPlan, BUY_FLOOR_PPO, buyWaitForCap, mktEval, aucCeil, mfCapImminent, ordNearCapFallback, ordCommitted, ordEval, ORD_SPECS, ordIdleSkip, aucBuyLegIconSkip, aucListDue, ordFillsStalled, ordFillsFast, exLegIconSkip, isPaidPack, paidPacksOff, capSweep, capSweepMode, capSweepNeed, capSweepMissed, mktSpendBal, packBal, marketOnlyStep, windfallWake, ordBookAt, ordBookProbe, open, maybeSell, aucPending, ordBeatsTarget, dealHoldTarget, aucOverflowNeed, aucHasOverflow, aucOrderKeep, aucSnipeKeep, ledEscrowReconcile, aucSnipeWatch, aucBnScan, aucReleasePick, aucBuyBackoff, aucScan, aucExpNet, aucPSell, AUC_PEER_K, aucDay, aucDaySave, mktOrderReserve, ordLastFill, attMarginal, attOptions, attOrderRate, attSupply, attSupplyNote, aucPx, aucPxFill, aucSellCandsQ, aucSellOne, aucWindowNext, AUC_NEVER_KEY, itemKeyOf, aucDecide, aucSellPool, aucSellCands, aucLadder, aucLadderOutcome, aucHoursFor, aucEndOk, aucQuoteMem, aucQuoteFrom, realRate, ordFillPrice, ordQuickFloor, ordStalePick, ordTouch, ordSeen, ordBookMem, ordNeedPpo, ordGatePrice, ordPlan, ordEval, ordSizing, windfall, windfallHeld, mktPerBuyMax, packCal, packCalAdd, packCalMem, ledWallet, ledRefund, ledCredit, mktBestPts, mktEval, regenBal, mktNeedPpo, nearCap });   // v12.1 tests
   document.addEventListener('gd-loader-updated', (e) => { if (S.booted) onLoaderUpdated(e); else S.pendingLoaderUpdate = e; });
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', boot); else boot();
 })();
