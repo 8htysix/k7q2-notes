@@ -1,7 +1,8 @@
 // ==UserScript==
 // @name         GD Gacha - Auto Opener (Points + Signed)
 // @namespace    http://tampermonkey.net/
-// @version      13.3.4
+// @version      13.3.5
+// v13.3.5: auction sniper upgrades - watch-and-wake scheduling: a qualifying plain snipe (>= 1.35 pts/orb at the snipe floor, affordable with surplus above the strict open-order reserve) ending within the next 60 min schedules the next auction check inside its final 3-6 min (aucSnipeWatch returns the exact wake delay; aucBuyBackoff honours it on every empty scan, min gap 90 s); post-bid sleep 30-70 -> 8-15 min; bid window lower bound 90 s -> 30 s left (candidates, scan notes, pre-bid check, re-bid stop); snipe floor 1.30 -> 1.35; during buyWaitForCap, snipes allowed with real surplus above ordReserveStrict + reserve, from non-regen payouts (ending < 2 h) or regen orbs (>= 1.35, ending within 12 min); aucOrderKeep no longer holds orbs for hypothetical unopened non-Legendary-Icon orders while the expanded sniper is ON (only an eligible unopened leg-icon that beats the snipe's pts/orb); single-bid ceiling scales above 4,850 up to min(12,000, non-regen balance) when auction payouts allow; Copy Diag sniper line. Zero extra API calls.
 // v13.3.4: Tier Learning probes limited to the 4 backup tiers em-leg-golden, em-leg-holo, em-leg-fa, epic-icon (hi-leg-std, standard/any-set tiers and all Mythics excluded); unfilled probe cancel timer 45-55 min (was 45-70); Tier Learning fixes - hardened buy-order spec matching (set / combo / rarity shapes, string or top-level spec) + max 1 open order per spec (checks S.mine, S.mineGood, tracked probes and pending probes, also right before placing); Overview Buy Orders tile shows the actually open order specs (e.g. "hi-leg-std x2") and the intelligence list marks every open spec OPEN; probes ranked by highest pts/orb then EV (round-robin among near-equal top tiers) instead of cheapest first; passive Exchange reference per tier from the existing /api/market list reads (sold = last sale prices preferred, from = current asks as fallback; 24 h window, gdao:tl-ask:v1) anchors the probe start price to a middle ground between max(quick-sell floor, top bid + 1) and that reference, capped at 90% of the reference and clamped to [quick-sell floor, 1.20 pts/orb ceiling]; no-data tiers keep the 1.50 pts/orb start; Copy Diag shows the reference. Zero extra API calls.
 // v13.3.3: ET time-of-day clearing & fill-velocity tracking for the dynamic overflow-regen floor - gdao:ovf-depth:v1 gains a per-America/New_York-hour "hours" object (last 7 days, up to 40 best-seen pts/orb samples + 20 fill records {t, ppo, waitMs} per hour), fed by the same passive Exchange / auction list observations and overflow-buy records as v13.3.2 (zero extra API calls); ovfDynamicFloor uses the recent 60-minute learned line when >= 6 recent scans exist, falls back to the current ET hour's learned line (ovfHourLine) when recent scans are scarce, and blends 0.65 recent + 0.35 hour when both have >= 6 samples, still clamped to [stage min, stage base] and >= 0.50; Copy Diag "Overflow Hours:" line; v13.3.2 stored depth data loads unchanged; all Mythic tiers (sp.rarity === 'mythic') excluded from Tier Learning Mode probes so calibration focuses on the non-Mythic Legendary & Epic Icon tiers
 // v13.3.2: dynamic self-adapting overflow-regen floor - overflow-regen mode starts at 4,500 regen orbs (was 4,600) and ends at <= 4,000 (was 4,100); the relaxed pts/orb floor steps down with regen urgency and stuck time (0.80 -> 0.72 -> 0.62 -> 0.50, hard floor 0.50) and is pulled toward the passively learned market-depth line (gdao:ovf-depth:v1, recorded from Exchange / auction list responses the script already receives, zero extra API calls), never below the stage minimum; non-regen orbs are still never spent on overflow deals and ordReserveOverflow / ordReserveStrict are unchanged; daytime rest cap-wake aligned to 4,500 / 4,000; Copy Diag "Overflow Floor:" line
@@ -213,7 +214,7 @@
       if (typeof window !== 'undefined' && window.__gdOpenerVersion) return String(window.__gdOpenerVersion);
       if (typeof GM_info !== 'undefined' && GM_info.script && GM_info.script.version) return String(GM_info.script.version);
     } catch (e) {}
-    return '13.3.4';
+    return '13.3.5';
   })();
   function fmtCheckTime(ts) {
     try { return new Date(ts).toLocaleTimeString('en-US', { timeZone: 'America/New_York', hour: 'numeric', minute: '2-digit' }); } catch (e) { return ''; }
@@ -4076,7 +4077,12 @@
       return no(BUY_WAIT_WHY);   // v12.6.7
     }
     const floorPpo = cfg.aucSnipeAll !== false ? Math.max(BUY_FLOOR_PPO, AUC_SNIPE_MIN_PPO) : Math.max(BUY_FLOOR_PPO, aucNeedPpo(best));
-    const C = Math.floor(Math.min(marg / floorPpo, AUC_CEIL_MAX, b - held + mine - aucSnipeKeep() - aucOrderKeep(ppo)));
+    let ceilMax = AUC_CEIL_MAX;
+    if (cfg.aucSnipeAll !== false) {   // v13.3.5: non-regen auction payouts may lift the single-bid ceiling above 4,850 (bounded by non-regen balance, max 12,000)
+      const reg = regenBal(b); const nonReg = Math.max(0, b - (reg == null ? b : reg));
+      ceilMax = Math.max(AUC_CEIL_MAX, Math.min(AUC_CEIL_NONREG_MAX, nonReg));
+    }
+    const C = Math.floor(Math.min(marg / floorPpo, ceilMax, b - held + mine - aucSnipeKeep() - aucOrderKeep(ppo)));
     return { ok: C > 0, why: C > 0 ? 'ok' : 'no orbs free to bid', C, marg, best };
   }
   // v12.3 (David 12:30 AM): open auction pages to buy only with overflow orbs above the current buy order's needs.
@@ -4106,6 +4112,14 @@
       const need = ordNeedPpo(best);
       const isOpen = (sp) => ordOpenIn(sp, m);
       let keep = 0;
+      if (cfg.aucSnipeAll !== false) {
+        // v13.3.5: expanded sniper - no orbs held back for hypothetical unopened non-Legendary-Icon orders; only an eligible, unopened,
+        // not cooling / stalled leg-icon order whose fill line beats this snipe's pts/orb. Real open orders stay protected by ordReserveStrict().
+        const li = ORD_SPECS.find((q) => q.id === 'leg-icon'); if (!li) return 0;
+        const lr = legIconReserve(); if (!(lr > 0)) return 0;
+        const lp = ordScore(li) / lr;
+        return lp > ppo ? lr + ordKeep() : 0;
+      }
       // v12.5: judged at each spec's real fill line and the points gate, independent of how fresh the Orders read is (v12.4 dropped every planned
       // order as "stale/unknown" while the list was being re-read, so snipes kept nothing back for orders)
       for (const sp of ORD_SPECS) {
@@ -4125,7 +4139,7 @@
     const sn = aucNow(), out = [];
     for (const e of m.list.values()) {
       if (now - e.at > 3 * 60e3 || e.status !== 'open' || (view && e.rarity !== view)) continue;
-      const left = e.endsAt - sn; if (!(left > 90e3 && left <= AUC_END_WIN)) continue;
+      const left = e.endsAt - sn; if (!(left > AUC_BID_MIN_LEFT && left <= AUC_END_WIN)) continue;
       if (e.buyNow != null && e.min >= e.buyNow) continue;
       const v = aucCeil(e, now); if (!v.ok || !(e.min <= v.C) || !aucDayOk(e.min)) continue;
       out.push({ e, v, ppo: v.marg / e.min });
@@ -4507,6 +4521,7 @@
     const { dlg, d } = o, p = aucPlain(d);
     if (!p || !aucArtOk(dlg, p)) return 'auction window shows another version';
     if (d.status !== 'open' || d.mine || !(d.endsAt - aucNow() > 8e3)) return 'auction not open';
+    if (!(d.endsAt - aucNow() > AUC_BID_MIN_LEFT)) return 'too little time left (' + Math.max(0, Math.round((d.endsAt - aucNow()) / 1000)) + ' s)';   // v13.3.5: 30 s floor for bids and re-bids
     if (d.myBid && d.myBid.status === 'top') return 'already the top bid';
     if (!(await mktFreshCollection())) return 'could not re-read your collection';
     const v = aucCeil(d); if (!v.ok) return v.why;
@@ -4584,7 +4599,7 @@
       // outbid
       const tleft = d.endsAt - aucNow();
       const v = (await mktFreshCollection()) ? aucCeil(d) : { ok: false, why: 'could not re-read your collection', C: 0 };
-      const stop = L.n >= AUC_MAX_BIDS ? AUC_MAX_BIDS + ' bids used' : !v.ok ? v.why : d.min > v.C ? 'next bid ' + d.min + ' above my ceiling ' + v.C : !aucDayOk(d.min) ? 'daily auction limit' : tleft < 25e3 ? 'too little time left' : '';
+      const stop = L.n >= AUC_MAX_BIDS ? AUC_MAX_BIDS + ' bids used' : !v.ok ? v.why : d.min > v.C ? 'next bid ' + d.min + ' above my ceiling ' + v.C : !aucDayOk(d.min) ? 'daily auction limit' : tleft < AUC_BID_MIN_LEFT ? 'too little time left' : '';
       if (stop) { aucNote('outbid on ' + L.name + ' (top ' + d.top + ') — ' + stop + '; not bidding again'); S.aucLive = null; aucLiveSave(); return; }
       const waitMs = Math.min(rnd(15e3, 70e3), Math.max(15e3, tleft - 10e3));
       L.rebidAt = Date.now() + waitMs; aucLiveSave();
@@ -4820,7 +4835,8 @@
     S.aucBuyMiss = acted ? 0 : prev + 1;
     const [lo, hi] = AUC_BUY_BACKOFF[Math.min(prev, AUC_BUY_BACKOFF.length - 1)];
     let wait = rnd(lo, hi) * 60e3;
-    if (!acted && prev > 0 && watch > 0) wait = Math.min(wait, Math.max(watch, rnd(6, 10) * 60e3));
+    // v13.3.5: honour the watch wake on every empty scan (also the first, prev === 0); watch is the delay to the final 3-6 min before close
+    if (!acted && watch > 0) wait = Math.max(AUC_WATCH_MIN_GAP, watch);   // exact wake: lands inside the final 3-6 min
     S.aucNextAt = Date.now() + wait;
   }
   // ms until the next affordable plain auction (ending after the 12-min window, next bid <= wallet - next pack) enters the snipe window; 0 if none
@@ -4828,12 +4844,19 @@
   function aucSnipeWatch(fresh) {
     const b = balance(); if (b == null) return 0;
     const sn = aucNow(); let out = 0;
+    const held = ordReserveStrict();
     for (const e of fresh) {
       const p = aucPlain(e); if (!p || e.status !== 'open' || !(e.min > 0)) continue;
       if (e.buyNow != null && e.min >= e.buyNow) continue;
-      const left = e.endsAt - sn; if (!(left > AUC_END_WIN && left <= AUC_END_WIN + 45 * 60e3)) continue;
-      if (e.min > b - aucSnipeKeep()) continue;
-      const w = left - AUC_END_WIN + rnd(1, 3) * 60e3;
+      const left = e.endsAt - sn; if (!(left > AUC_END_WIN && left <= AUC_WATCH_HORIZON)) continue;
+      if (cfg.aucSnipeAll !== false) {
+        // v13.3.5: qualifying = would pass the snipe gate once inside the final 12 min, and affordable with surplus above the strict open-order reserve
+        const se = aucSnipeEval({ ...e, endsAt: sn + AUC_END_WIN / 2 }, e.min);
+        if (!se.ok) continue;
+        if (held == null) continue;
+        if (e.min > b - held - aucSnipeKeep() - aucOrderKeep(se.ppo)) continue;
+      } else if (e.min > b - aucSnipeKeep()) continue;
+      const w = Math.max(0, left - rnd(AUC_WATCH_WAKE[0], AUC_WATCH_WAKE[1]) * 60e3);   // v13.3.5: wake inside the final 3-6 min (was: entering the 12-min window)
       if (!out || w < out) out = w;
     }
     return out;
@@ -4932,12 +4955,12 @@
           aucNote('bid ' + r.amount + ' on ' + e.name + ' [' + e.rarity + ' ' + mktVerLabel(S.aucLive) + '] (' + r.v.marg.toFixed(0) + ' pts, ceiling ' + r.v.C + ', ends in ' + fmtDur(e.endsAt - aucNow()) + ')');
           aucBuyWhy('bid placed: ' + r.amount.toLocaleString() + ' on ' + e.name);
           await aucSession();
-          S.aucNextAt = Date.now() + rnd(30, 70) * 60e3; S.aucBuyMiss = 0;
+          S.aucNextAt = Date.now() + rnd(8, 15) * 60e3; S.aucBuyMiss = 0;   // v13.3.5: 8-15 min (was 30-70) so back-to-back expiring auctions are not missed
           return;
         }
         aucNote('no bid on ' + c.e.name + ': ' + r);
       }
-      for (const e of fresh) { const p = aucPlain(e); if (!p) continue; const left = e.endsAt - aucNow(); if (!(left > 90e3 && left <= AUC_END_WIN)) continue; const m = mktValue(p); if (m == null) continue; const ppo = m / e.min; st.bids++; if (!st.bidBest || ppo > st.bidBest.ppo) st.bidBest = { name: e.name, ppo, min: e.min }; }
+      for (const e of fresh) { const p = aucPlain(e); if (!p) continue; const left = e.endsAt - aucNow(); if (!(left > AUC_BID_MIN_LEFT && left <= AUC_END_WIN)) continue; const m = mktValue(p); if (m == null) continue; const ppo = m / e.min; st.bids++; if (!st.bidBest || ppo > st.bidBest.ppo) st.bidBest = { name: e.name, ppo, min: e.min }; }
     }
     // 3) Buy now on the Newest page (later-ending auctions the "Ending soon" page does not show)
     if (!S.aucLive && (await aucSort('new'))) {
@@ -5959,7 +5982,12 @@
   const TBO_TIER_A_MIN_PPO = 1.35;        // Extreme leg-icon on owned levels (max ~3,000 orbs)
   const TBO_TIER_B_MIN_PPO = 1.40;        // Easy & Medium 1.48+ target pool (strict >= 1.40 floor)
   const TBO_TIER_C_MIN_PPO = 1.18;        // Lower cascade only when Tier A & B are exhausted
-  const AUC_SNIPE_MIN_PPO = 1.30;         // Expanded unowned auction sniper floor
+  const AUC_SNIPE_MIN_PPO = 1.35;         // Expanded unowned auction sniper floor (v13.3.5: 1.30 -> 1.35)
+  const AUC_BID_MIN_LEFT = 30e3;          // v13.3.5: bid / re-bid only while > 30 s remain (was 90 s for candidates)
+  const AUC_WATCH_HORIZON = 60 * 60e3;    // v13.3.5: watch qualifying snipes ending within the next 60 min
+  const AUC_WATCH_WAKE = [3, 6];          // v13.3.5: wake inside the final 3-6 min before close
+  const AUC_WATCH_MIN_GAP = 90e3;         // v13.3.5: never schedule the next auction check sooner than 90 s
+  const AUC_CEIL_NONREG_MAX = 12000;      // v13.3.5: single-bid ceiling cap when non-regen auction payouts allow > 4,850
   const AUC_SNIPE_HIGH_PPO = 1.45;        // High-EV non-regen exception floor (ending < 2h)
   const AUC_SNIPE_HIGH_WIN_MS = 2 * 3600e3;
   const AUC_SNIPE_DAY_WINS = 10;          // stealth daily cap for expanded auction snipes
@@ -6765,7 +6793,7 @@
     const ppo = marg / bid;
     if (ppo < BUY_FLOOR_PPO) return no('below 0.70 hard floor');
     if (cfg.aucSnipeAll !== false) {
-      if (ppo < AUC_SNIPE_MIN_PPO) return no('below 1.30 snipe floor');
+      if (ppo < AUC_SNIPE_MIN_PPO) return no('below 1.35 snipe floor');
       const d = aucDay();
       if ((d.wins || 0) >= AUC_SNIPE_DAY_WINS) return no('daily snipe win cap (' + d.wins + '/' + AUC_SNIPE_DAY_WINS + ')');
       if ((d.orbs || 0) + bid > AUC_SNIPE_DAY_ORBS) return no('daily snipe orb cap (' + (d.orbs || 0) + '/' + AUC_SNIPE_DAY_ORBS + ')');
@@ -6774,7 +6802,11 @@
         const b = balance() || 0, reg = regenBal(b) || 0, nonReg = Math.max(0, b - reg);
         const held = ordReserveStrict();
         const highEvOk = unowned && ppo >= AUC_SNIPE_HIGH_PPO && left > 0 && left <= AUC_SNIPE_HIGH_WIN_MS && held != null && (nonReg - held) >= bid + ordKeep();
-        if (!highEvOk) return no(BUY_WAIT_WHY);
+        // v13.3.5: real surplus above the strict open-order reserve + reserve may snipe: non-regen payout orbs (ending < 2 h) or regen orbs (>= 1.35, ending within 12 min)
+        const surplusOk = held != null && (b - held) >= bid + ordKeep();
+        const nonRegOk = surplusOk && nonReg > 0 && left > 0 && left <= AUC_SNIPE_HIGH_WIN_MS && (nonReg - held) >= bid + ordKeep();
+        const regenOk = surplusOk && ppo >= AUC_SNIPE_MIN_PPO && left > AUC_BID_MIN_LEFT && left <= AUC_END_WIN;
+        if (!highEvOk && !nonRegOk && !regenOk) return no(BUY_WAIT_WHY);
       }
     }
     return { ok: true, why: 'ok', ppo, marg, unowned };
@@ -9117,6 +9149,15 @@
   function setActiveTab(t) {
     try { localStorage.setItem(TAB_LS, t); } catch (_) {}
   }
+  function aucSnipeDiagLine() {   // v13.3.5
+    try {
+      const d = aucDay(), b = balance(), held = ordReserveStrict();
+      const reg = b == null ? null : regenBal(b), nonReg = b == null ? 0 : Math.max(0, b - (reg == null ? b : reg));
+      const ceilMax = cfg.aucSnipeAll !== false ? Math.max(AUC_CEIL_MAX, Math.min(AUC_CEIL_NONREG_MAX, nonReg)) : AUC_CEIL_MAX;
+      const nx = S.aucNextAt ? fmtLocalTime(S.aucNextAt) : '-';
+      return `Auction Sniper: ${cfg.aucSnipeAll !== false ? 'ON' : 'OFF'} · floor ${AUC_SNIPE_MIN_PPO.toFixed(2)} pts/orb · today ${d.wins || 0}/${AUC_SNIPE_DAY_WINS} wins, ${(d.orbs || 0).toLocaleString()}/${AUC_SNIPE_DAY_ORBS.toLocaleString()} orbs · bid window 30 s-12 min · single-bid ceiling cap ${ceilMax.toLocaleString()} (non-regen ${Math.round(nonReg).toLocaleString()}) · strict order reserve ${held == null ? '?' : Math.round(held).toLocaleString()} · leg-icon keep ${Math.round(aucOrderKeep(AUC_SNIPE_MIN_PPO)).toLocaleString()} · next auction check ${nx}`;
+    } catch (_) { return 'Auction Sniper: ?'; }
+  }
   function copyDiagText() {
     try {
       const bal = balance(), reg = typeof regenBal === 'function' ? regenBal() : bal;
@@ -9131,8 +9172,9 @@
         `Buy Orders: ${openOrd} open | Primary: ${ordPrimarySpec()?.id || '-'} | Secondary: ${ordSecondarySpec()?.id || '-'}`,
         `Auctions: ${aucOpen}/4 open`,
         `Deep Quick-Sell: ${cfg.deepQuickSell !== false ? 'ON' : 'OFF'} | Today: ${dqsDay().copies}/${DQS_DAILY_MAX_COPIES} sold (${dqsDay().sessions}/${DQS_DAILY_MAX_SESSIONS} sessions), +${dqsDay().orbs.toLocaleString()} orbs, +${Math.round(dqsDay().net).toLocaleString()} net pts | ${dqsStatusShort()}`,
-        `Set Cascade: ${cfg.setCascade !== false ? 'ON' : 'OFF'} | Targeted Orders: ${cfg.targetedOrders !== false ? 'ON' : 'OFF'} (${tboStatusShort()}) | Auction Sniper ≥1.30: ${cfg.aucSnipeAll !== false ? 'ON' : 'OFF'} | Legendary Icon only: ${cfg.legIconOnly !== false ? 'ON' : 'OFF'} | Tier Learn: ${cfg.tierLearn !== false ? 'ON' : 'OFF'}`,
+        `Set Cascade: ${cfg.setCascade !== false ? 'ON' : 'OFF'} | Targeted Orders: ${cfg.targetedOrders !== false ? 'ON' : 'OFF'} (${tboStatusShort()}) | Auction Sniper ≥1.35: ${cfg.aucSnipeAll !== false ? 'ON' : 'OFF'} | Legendary Icon only: ${cfg.legIconOnly !== false ? 'ON' : 'OFF'} | Tier Learn: ${cfg.tierLearn !== false ? 'ON' : 'OFF'}`,
         ...tlDiagLines(),
+        aucSnipeDiagLine(),
         `Day Rest: ${dayRestSummary()}`,
         ovfDiagLine(),
         ovfHoursDiagLine(),
@@ -9342,7 +9384,7 @@
       <div class="tg-sub" style="font-size:11px;opacity:.7;margin:-2px 0 4px 2px">New buy orders only on Legendary Icon · existing open orders stay untouched</div>
       <label class="tg-row" title="ON: runs small qty=1 calibration probe orders on non-Legendary-Icon tiers alongside Legendary Icon only to learn each tier's consistent fill price without ever starving Legendary Icon."><span>Learn other tiers (calibration)</span><input type="checkbox" data-c="tierLearn"></label>
       <div class="tg-sub" style="font-size:11px;opacity:.7;margin:-2px 0 4px 2px">Probes other tiers (qty 1) from ~1.50 down to 1.20 pts/orb · scales 1→2→3 probes on surplus</div>
-      <label class="tg-row"><span>Snipe all unowned auctions ≥1.30</span><input type="checkbox" data-c="aucSnipeAll"></label>
+      <label class="tg-row"><span>Snipe all unowned auctions ≥1.35</span><input type="checkbox" data-c="aucSnipeAll"></label>
       <label class="tg-row"><span>Exchange &amp; Auction Buys</span><input type="checkbox" data-c="market"></label>
       <label class="tg-row"><span>Claim Free &amp; Daily Packs</span><input type="checkbox" data-c="freePacks"></label>
       <label class="tg-row"><span data-paidlab>Paid packs: OFF (market-only)</span><input type="checkbox" data-c="paidPacks"></label>
@@ -9455,7 +9497,7 @@
     { const to = q('targetedOrders'); if (to) { to.checked = cfg.targetedOrders !== false; to.addEventListener('change', () => { cfg.targetedOrders = to.checked; if (cfg.targetedOrders) { S.tboFails = 0; S.tboPausedUntil = 0; S.tboNextAt = 0; } save(); log('targeted single-card orders →', cfg.targetedOrders ? 'ON' : 'OFF'); paintSoon(); wake?.(); }); } }
     { const lo = q('legIconOnly'); if (lo) { lo.checked = cfg.legIconOnly !== false; lo.addEventListener('change', () => { cfg.legIconOnly = lo.checked; save(); log('legendary icon only buy orders →', cfg.legIconOnly ? 'ON' : 'OFF'); paintSoon(); wake?.(); }); } }
     { const tl = q('tierLearn'); if (tl) { tl.checked = cfg.tierLearn !== false; tl.addEventListener('change', () => { cfg.tierLearn = tl.checked; save(); log('learn other tiers (calibration) →', cfg.tierLearn ? 'ON' : 'OFF'); paintSoon(); wake?.(); }); } }
-    { const as = q('aucSnipeAll'); if (as) { as.checked = cfg.aucSnipeAll !== false; as.addEventListener('change', () => { cfg.aucSnipeAll = as.checked; save(); log('snipe all unowned auctions ≥1.30 →', cfg.aucSnipeAll ? 'ON' : 'OFF'); paintSoon(); wake?.(); }); } }
+    { const as = q('aucSnipeAll'); if (as) { as.checked = cfg.aucSnipeAll !== false; as.addEventListener('change', () => { cfg.aucSnipeAll = as.checked; save(); log('snipe all unowned auctions ≥1.35 →', cfg.aucSnipeAll ? 'ON' : 'OFF'); paintSoon(); wake?.(); }); } }
     { const dr = q('dayRest'); if (dr) { dr.checked = cfg.dayRest !== false; dr.addEventListener('change', () => { cfg.dayRest = dr.checked; save(); log('daytime rest windows →', cfg.dayRest ? 'ON' : 'OFF'); paintSoon(); wake?.(); }); } }
     { const snc = q('sellNow'); if (snc) { snc.checked = cfg.sellNow !== false; snc.addEventListener('change', () => { cfg.sellNow = snc.checked; if (snc.checked) { S.sellNowOffUntil = 0; S.sellNowFails = 0; } save(); log('sell to buy orders →', cfg.sellNow ? 'ON' : 'OFF'); }); } }
     // v13.0.1: clicks change the panel instantly and never run the heavy data refresh inside the click handler;
