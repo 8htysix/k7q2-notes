@@ -1,7 +1,8 @@
 // ==UserScript==
 // @name         GD Gacha - Auto Opener (Points + Signed)
 // @namespace    http://tampermonkey.net/
-// @version      14.0.8
+// @version      14.0.9
+// v14.0.9: Deep Quick-Sell rate fix (David 2026-12-19 10:23 AM) - dqsRate no longer falls back to the pack rate just because leg-icon fills took 45-78 min (aucOrderRate needs 2 fills <= 30 min); when aucOrderRate is null and orders are on, Deep Quick-Sell uses the active buy-order reinvestment rate 0.85 x pts/orb of leg-icon (recent fill within 24h at <= 3 h latency, or no latency history yet with ppo >= 1.20) or the best active ranked non-retired order tier (ppo >= 1.20, unowned levels left), never below the pack rate. Badge/Diag show the active cutoff and report "No eligible spares" (badge "No spares") when nothing passes, instead of sitting on "Top-up ready". aucOrderRate / ordFillsFast / auction pricing unchanged.
 // v14.0.8: em-myth-holo and em-myth-fa retired from buy orders (David 2026-12-19) - added to ORD_RETIRED_IDS: never ranked in Dynamic Buy Order Intelligence, never Primary/Secondary, never placed as generic buy orders (ordEval refuses them), never picked by ordMixPick, and never planned by the Targeted Print Sweeper (easy-medium|mythic|foil / full-art). Existing open orders of those tiers are still recognised and left alone (never auto-cancelled).
 // v14.0.7: higher floors for more points per orb (David 2026-12-19) - Targeted Print Sweeper hard floor 1.25 -> 1.40/O (tier A 1.35, tier B 1.25 -> 1.40); normal Exchange & Auction Buy-Now floor 1.30 -> 1.40/O; Auction Sniper floor 1.35 -> 1.40/O (HUD / Diag labels updated). Cap protection unchanged: overflow floor 0.70 (hard min 0.65), cap-pinned 0.50-0.58 (0.40 Night Learning emergency), Night Learning night adjustments intact. Sweeper no longer overbids to rule.target when a lower observed topBid is known: price starts at max(qsFloor, topBid + 1) (still capped by maxBid, still lowered by refAnchor / sold discounts); unknown topBid falls back to rule.target as before.
 // v14.0.6 (sniper close window): new auction bids only when the auction is about to close - <= 90-120 s left (jittered per visit), never with ~12 min left; eligible auctions with more time left (up to 60 min) are watched and a return visit is scheduled to land inside the close window (start ~45-75 s before it, timer may be as short as 20 s, hourly visit limit bypassed for that return); return visits deferred by away break / hourly limit / leg-icon pause retry in 20-30 s while the close window is open; Buy-Now unchanged (immediate).
@@ -225,7 +226,7 @@
       if (typeof window !== 'undefined' && window.__gdOpenerVersion) return String(window.__gdOpenerVersion);
       if (typeof GM_info !== 'undefined' && GM_info.script && GM_info.script.version) return String(GM_info.script.version);
     } catch (e) {}
-    return '14.0.8';
+    return '14.0.9';
   })();
   function fmtCheckTime(ts) {
     try { return new Date(ts).toLocaleTimeString('en-US', { timeZone: 'America/New_York', hour: 'numeric', minute: '2-digit' }); } catch (e) { return ''; }
@@ -3317,13 +3318,56 @@
     const v = sellPrice(c);
     return Number.isFinite(v) && v > 0 ? Math.round(v) : 0;
   }
+  // v14.0.9: active buy-order reinvestment rate for Deep Quick-Sell only (aucOrderRate / ordFillsFast untouched for auctions)
+  function dqsOrderRate(now = Date.now()) {
+    try {
+      if (cfg.orders === false) return null;
+      let best = 0;
+      const li = ORD_SPECS.find((q) => q.id === 'leg-icon');
+      if (li) {
+        const left = ordLegIconLeft();
+        if (left == null || left > 0) {
+          const fp = ordFillPrice(li, now), sc = ordScore(li);
+          if (fp > 0 && sc > 0) {
+            const ppo = sc / fp;
+            const L = ((ordSeen().lat || {})['leg-icon'] || []);
+            const recent = L.some((x) => Array.isArray(x) && now - x[0] <= 24 * 3600e3 && x[0] <= now + 60e3 && x[1] <= 3 * 3600e3);
+            if (recent || (!L.length && ppo >= 1.20 && left > 0)) best = Math.max(best, ORB_VAL_K * ppo);
+          }
+        }
+      }
+      for (const x of ordRankSpecs(now)) {
+        if (!x || !x.sp || ORD_RETIRED_IDS.includes(x.sp.id)) continue;
+        if (!(x.left == null || x.left > 0)) continue;
+        if (!(x.fp > 0) || !(x.ppo >= 1.20)) continue;
+        best = Math.max(best, ORB_VAL_K * x.ppo);
+      }
+      return best > 0 ? best : null;
+    } catch (_) { return null; }
+  }
   function dqsRate(now = Date.now()) {
     try {
       const o = aucOrderRate(now);
       if (o && Number.isFinite(o.r) && o.r > 0) return o.r;
       const s = aucSafeRate();
-      return Number.isFinite(s) && s > 0 ? s : 0;
-    } catch (_) { return 0; }
+      const safe = Number.isFinite(s) && s > 0 ? s : 0;
+      const d = dqsOrderRate(now);
+      if (d && Number.isFinite(d) && d > safe) return d;
+      return safe;
+    } catch (_) { try { const s = aucSafeRate(); return Number.isFinite(s) && s > 0 ? s : 0; } catch (_) { return 0; } }
+  }
+  // v14.0.9: cached eligibility summary so paint() never rescans the collection on every tick
+  function dqsEligSummary(chk, now = Date.now()) {
+    try {
+      if (!chk || !chk.ok) return null;
+      const key = [S.colAt || 0, S.ownedMut || 0, Math.round(chk.r * 100), Math.round(chk.need)].join('|');
+      const c = S.dqsEligCache;
+      if (c && c.key === key && now - c.at < 15e3 && now >= c.at) return c;
+      const plan = dqsPlanBatch(chk.need, chk.r);
+      const v = { key, at: now, n: (plan.rows || []).length, copies: plan.copies || 0, cutoff: plan.cutoff };
+      S.dqsEligCache = v;
+      return v;
+    } catch (_) { return null; }
   }
   function dqsTargetOrbs(now = Date.now()) {
     let base = 3250, mode = 'leg-icon';
@@ -3829,7 +3873,12 @@
 
   function dqsStatusShort(now = Date.now()) {
     const chk = dqsShouldRun(now);
-    if (chk.ok) return 'Ready (need ' + chk.need.toLocaleString() + 'o to ~' + chk.target.toLocaleString() + 'o)';
+    if (chk.ok) {
+      const cut = ' · cutoff ' + (chk.r * DQS_EV_MARGIN).toFixed(2) + '/O';
+      const e = dqsEligSummary(chk, now);
+      if (e && !(e.n > 0)) return 'No eligible spares (cutoff ' + (chk.r * DQS_EV_MARGIN).toFixed(2) + '/O)';
+      return 'Ready (need ' + chk.need.toLocaleString() + 'o to ~' + chk.target.toLocaleString() + 'o' + cut + ')';
+    }
     return chk.why;
   }
 
@@ -10652,9 +10701,10 @@
     const topA = aucCands[0];
     { const dqsD = dqsDay(now), dqsChk = dqsShouldRun(now), db = h.querySelector('[data-dqsbadge]');
       if (db) {
-        const lab = cfg.deepQuickSell === false ? 'OFF' : dqsChk.ok ? 'Top-up ready' : /open leg-icon/i.test(dqsChk.why) ? 'Order open' : /circuit/i.test(dqsChk.why) ? 'Paused' : 'Idle';
+        const dqsE = dqsChk.ok ? dqsEligSummary(dqsChk, now) : null, dqsNone = !!(dqsE && !(dqsE.n > 0));
+        const lab = cfg.deepQuickSell === false ? 'OFF' : dqsChk.ok ? (dqsNone ? 'No spares' : 'Top-up ready') : /open leg-icon/i.test(dqsChk.why) ? 'Order open' : /circuit/i.test(dqsChk.why) ? 'Paused' : 'Idle';
         db.textContent = lab;
-        db.className = 'chip ' + (dqsChk.ok ? 'good' : /circuit/i.test(dqsChk.why) ? 'warn' : '');
+        db.className = 'chip ' + (dqsChk.ok && !dqsNone ? 'good' : /circuit/i.test(dqsChk.why) ? 'warn' : '');
       }
       html('[data-dqsintel]', 'Today: <b>' + dqsD.copies.toLocaleString() + '/' + DQS_DAILY_MAX_COPIES.toLocaleString() + '</b> sold (' + dqsD.sessions + '/' + DQS_DAILY_MAX_SESSIONS + ') · <b>+' + dqsD.orbs.toLocaleString() + 'o</b> · <b>+' + Math.round(dqsD.net).toLocaleString() + ' net pts</b><br>' + esc(dqsStatusShort(now)));
     { const dr = dayRestActive(now), tb = h.querySelector('[data-tbobadge]'), mxO = tboMaxOpen(now), pf = tboProofStats(); if (tb) { tb.textContent = dr.active ? 'Day Rest' : cfg.targetedOrders === false ? 'OFF' : tboPilotOpenOrders().length + '/' + mxO + (tboCoreActive(now) ? ' pilot' : ' open'); tb.className = 'chip ' + (dr.active ? 'warn' : 'good'); } html('[data-tbointel]', 'Sweeper: ' + esc(tboStatusShort(now)) + '<br>Proof: <b>' + pf.fills + '/' + pf.placed + '</b> fills · <b>+' + pf.ptsGained.toLocaleString() + ' pts</b> (' + pf.orbsSpent.toLocaleString() + 'o' + (pf.realizedPpo != null ? ' · ' + pf.realizedPpo.toFixed(2) + '/O' : '') + ')<br>Day Rest: ' + esc(dayRestSummary(now)) + '<br>' + esc(nlDiagLine(now))); }
