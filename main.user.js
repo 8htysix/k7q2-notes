@@ -1,7 +1,8 @@
 // ==UserScript==
 // @name         GD Gacha - Auto Opener (Points + Signed)
 // @namespace    http://tampermonkey.net/
-// @version      14.0.4
+// @version      14.0.5
+// v14.0.5: cap-pinned overflow rule - while regen is pinned at >= 4,950 of 5,000 and the wallet is pure regen (no non-regen orbs), outside Nightly Rest: the overflow per-buy budget regen - sleep (~1,000-1,500o) is lifted to regen - largest single open buy order (ordReserveOverflow), so bigger deals (e.g. a 3,061o 1.33/O icon) can be bought instead of sitting at 5,000; the cap-pinned overflow floor is lowered to <= 0.58/O (never below 0.50/O, or 0.40/O under Night Learning L2/L3 cap emergency at night); relaxed buys already keep only the largest single open order. Not cap-pinned = v14.0.4 behaviour unchanged. Copy Diag overflow line shows cap-pinned state. Paid Packs stay OFF.
 // v14.0.4: night-time learning (ET 22:00-06:59, gdao:nightlearn:v1) - tonight 2026-12-18 is observe-only (passive records of night probe fills/waits, stale cancels, regen peaks, cap hits, est. capped orbs, night market supply; zero behavioural change); from later nights, only if learned nights show cap pressure or slow fills, night hours only: overflow wake 4,500 -> down to 4,000 (snapback 4,000 -> 3,500), overflow floor down toward 0.50 (0.40 only at regen >= 4,850 after cap pressure), probe stale window 45-55 -> 65-80 min, probe bid +3% (never below 1.15/O), Exchange/Buy-Now normal night floor down to 1.20/O under cap pressure; night probe fills/cancels on later nights no longer move shared Tier Learning prices; Copy Diag + HUD "Night Learning" line. Daytime unchanged.
 // v14.0.3: overnight audit — stale Tier Learning probes are cancelled on their 45-55 min timer even when Legendary Icon only is ON (probe recognised by tracked id OR adopted by tier + exact probe price); probe stale cancel no longer needs spec.skipOwned === true, uses the site createdAt when it is earlier, still runs on Orders visits while saving for an Exchange listing or when the wallet is low; a stale probe whose row is hard to tell apart is retried with a looser row match; probe step-up after a stale cancel +6% -> +3%; a tier whose median fill wait is > 75 min re-bids at its fastest proven fill price (em-leg-holo 570 -> 590); Targeted Print Sweeper pilot count only counts Sweeper-placed single-card orders (untracked plain orders shown separately), dedup by id, union of current + last good Orders reads; expanded Auction Sniper now scans/bids during "waiting for buy orders" visits (auction Buy-now stays paused there; after a confirmed cancel the cancel count, cooldown and id removal are saved immediately (the save had been swallowed by a comment).
 // v14.0.2: Targeted Print Sweeper fixes — "By card" form reader now finds the "How many" stepper input through its <label for> (the site renders it as a sibling label, not a wrapping one) and detects the "Buy order" radio by its <b> text; hard per-order TBO_MIN_PPO = 1.25 pts/orb filter in planning, mix pick, pre-placement and form check (a filter, not a shutdown); retired em-leg-golden / epic-icon never shown as Primary
@@ -220,7 +221,7 @@
       if (typeof window !== 'undefined' && window.__gdOpenerVersion) return String(window.__gdOpenerVersion);
       if (typeof GM_info !== 'undefined' && GM_info.script && GM_info.script.version) return String(GM_info.script.version);
     } catch (e) {}
-    return '14.0.4';
+    return '14.0.5';
   })();
   function fmtCheckTime(ts) {
     try { return new Date(ts).toLocaleTimeString('en-US', { timeZone: 'America/New_York', hour: 'numeric', minute: '2-digit' }); } catch (e) { return ''; }
@@ -5502,7 +5503,44 @@
     const b = balance(); if (b == null) return 0;
     const rb = regenBal(b); if (rb == null) return 0;
     if (b - rb > 0) return 0;   // uncapped orbs present: spends take them first -> not an overflow-regen purchase
+    if (capPinnedActive()) {   // v14.0.5: pinned at the cap - lift the regen - sleep cap, keep only the largest single open order
+      const rs = ordReserveOverflow();
+      if (rs != null) return Math.max(0, rb - rs);
+    }
     return Math.max(0, rb - nlOvfSleep());
+  }
+  // ── v14.0.5: cap-pinned overflow rule ──
+  // Active only when regen >= 4,950 (of 5,000) AND the wallet is pure regen (balance - regen <= 0), and never during Nightly Rest.
+  const CAP_PINNED_REGEN = 4950, CAP_PINNED_FLOOR_MAX = 0.58, CAP_PINNED_FLOOR_MIN = 0.50;
+  function capPinnedActive(now = Date.now()) {
+    try {
+      if (restActive(now)) return false;
+      const b = balance(); if (b == null) return false;
+      const rb = regenBal(b); if (rb == null || !(rb >= CAP_PINNED_REGEN)) return false;
+      if (b - rb > 0) return false;   // non-regen (sale / claim / auction payout) orbs present
+      return true;
+    } catch (_) { return false; }
+  }
+  // v14.0.4 relaxed floor, capped at 0.58 when pinned; never below 0.50 unless Night Learning's cap emergency (L2/L3, regen >= 4,850) allows 0.40
+  function capPinnedFloor(now = Date.now()) {
+    const base = Math.max(nlOvfHardMin(now), ovfDynamicFloor(now));
+    try {
+      if (!capPinnedActive(now)) return base;
+      const a = nlAdjust(now);
+      let emerg = false;
+      if (a.active && a.emergency) { const rb = regenBal(balance()); emerg = rb != null && rb >= NL_EMERG_REGEN; }
+      const lo = emerg ? NL_EMERG_FLOOR : CAP_PINNED_FLOOR_MIN;
+      const f = Math.max(lo, Math.min(base, CAP_PINNED_FLOOR_MAX));
+      return Math.round(f * 100) / 100;
+    } catch (_) { return base; }
+  }
+  function capPinnedBudget() { try { const rb = regenBal(balance()), rs = ordReserveOverflow(); if (rb == null || rs == null) return null; return Math.max(0, rb - rs); } catch (_) { return null; } }
+  function capPinnedDiag(now = Date.now()) {
+    try {
+      if (!capPinnedActive(now)) return '';
+      const rs = ordReserveOverflow(), b = capPinnedBudget();
+      return ' | cap-pinned ACTIVE (regen >= ' + CAP_PINNED_REGEN + ', pure regen): per-buy budget ' + (b != null ? Math.round(b).toLocaleString() : '?') + 'o (regen - largest single open order ' + (rs != null ? Math.round(rs).toLocaleString() : '?') + 'o), floor ' + capPinnedFloor(now).toFixed(2) + ' pts/o, unfilled-order reserve skipped';
+    } catch (_) { return ''; }
   }
   function overflowRelaxOk(price, now = Date.now()) {
     return price > 0 && overflowRelaxActive(now) && price <= overflowRelaxBudget();
@@ -5681,7 +5719,7 @@
       const r = L.rates;
       const buys = ovfDepthMem().buys.length;
       return `Ex/BN Floors: normal ${EX_NORMAL_FLOOR_PPO.toFixed(2)} pts/o | overflow ${ovfDynamicFloor(now).toFixed(2)} pts/o (base ${OVF_FLOOR_PPO.toFixed(2)}, stage ${st}, hard min 0.65) | overflow ${on ? 'ACTIVE' : 'off'} (on >= ${OVF_WAKE}, off <= ${OVF_SLEEP}) | regen ${rb != null ? Math.round(rb).toLocaleString() : '?'} | stuck ${Math.round(ovfStuckMs(now) / 60e3)}m | learned depth ${L.line != null ? L.line.toFixed(2) : '-'} (${L.n} scans/60m)`
-        + (r ? ` | scans >=0.80 ${pct(r.b80)}, >=0.70 ${pct(r.b70)}, >=0.60 ${pct(r.b60)}, >=0.50 ${pct(r.b50)}` : '') + ` | overflow buys recorded ${buys} | overflow budget ${Math.round(overflowRelaxBudget()).toLocaleString()}o`;
+        + (r ? ` | scans >=0.80 ${pct(r.b80)}, >=0.70 ${pct(r.b70)}, >=0.60 ${pct(r.b60)}, >=0.50 ${pct(r.b50)}` : '') + ` | overflow buys recorded ${buys} | overflow budget ${Math.round(overflowRelaxBudget()).toLocaleString()}o` + capPinnedDiag(now);
     } catch (e) { return 'Overflow Floor: ?'; }
   }
   function ovfHoursDiagLine(now = Date.now()) {
@@ -5715,7 +5753,7 @@
     const ppo = marg / price;
     const relaxed = !opt.arm && overflowRelaxOk(price, now);   // v13.2.1 / v14.0.0: pure regen overflow >= 4,500 (until <= 4,000), no non-regen orbs
     let need = relaxed
-      ? Math.max(nlOvfHardMin(now), ovfDynamicFloor(now))       // v14.0.0: cap-scare drops Exchange & Auction Buy-Now to 0.70/O (dynamic >= 0.50 if stuck)
+      ? capPinnedFloor(now)       // v14.0.5: = max(nlOvfHardMin, ovfDynamicFloor) unless cap-pinned   // v14.0.0: cap-scare drops Exchange & Auction Buy-Now to 0.70/O (dynamic >= 0.50 if stuck)
       : nlExFloor(Math.max(EX_NORMAL_FLOOR_PPO, mktNeedPpo(best) * (holdT ? 0.92 : 1)), false, now);   // v14.0.0: normal mode & non-regen wallet strictly >= 1.30/O (v14.0.4: 1.20/O on learned cap-pressure nights)
     const r = { marg, ppo, need, best };
     if (!(ppo >= need)) return { ...r, ok: false, why: ppo.toFixed(2) + ' pts/orb < ' + need.toFixed(2) + ' needed' + (relaxed ? ' (cap-scare)' : ' (normal 1.30 floor)') };
@@ -10643,7 +10681,7 @@
     Object.assign(window.__gdao, { claimPressure, dealHold, dealBuf, dealExcess, ordPendingNeed, sellDest, sellRate, mktReqMatches, onMarketOrder, tgtBlocksOpen, sleep, passGuard, passResume, PASS_ABORT, hpress, apiGet, tgtOnChange, tgtSaneWhy, tgtLoad, tgtSave, tgtArm, tgtDisarm, tgtCheck, tgtNeed, tgtFunded, tgtInit, markGone, goneFromRequest, batchEnd, sellGainOk, protectReason, batchGate, claimMayProceed, ordSizing, ordGatePrice, pullsMissingFrom, onOpenedCards, forgetCopy, wdDecide, wdTick, WD_STUCK_RE, MKT_MIN_PPO, MKT_EDGE, MKT_RESERVE, MKT_PER_BUY_MAX, versionKey, ordKeep, packInfo, dupMarginal, SELL_MIN_GAIN, SELL_MIN_EDGE, loop });
   }
   if (typeof window !== 'undefined' && window.__GDAO_TEST__) Object.assign(window.__gdao, { EX_NORMAL_FLOOR_PPO, OVF_FLOOR_PPO, OVF_WAKE, OVF_SLEEP, OVF_HARD_MIN_PPO, OVF_STAGES, overflowRelaxActive, overflowRelaxBudget, overflowRelaxOk, ovfDynamicFloor, ovfDiagLine, TBO_MIN_PPO, tboCandPpo, tboPilotOpenOrders, tboOtherPlainOpen, tboIsSweeperOrder, tlAdoptProbe, ORD_RETIRED_IDS, TBO_SIDE_MAX_OPEN, TBO_MAX_OPEN, TBO_PROOF_LS, TBO_TARGET_BIDS, tboPrintKey, tboOwnershipSets, tboPlanCandidates, tboMixPick, tboCoreActive, tboMaxOpen, tboCorePendingWhy, tboCoreReserve, tboSurplusBal, tboCanPlace, tboOpenOrders, tboOpenPrintSet, tboProofMem, tboProofOnPlaced, tboSyncMine, tboProofStats, tboDiagLines, tboStatusShort, maybeTargetedOrders, ordSpecOf, ordSpecNormSet, ordOrderSet, ordNormCombo, tlAskMem, tlAskNoteMarket, tlExchangeAsk, tlAnchorPrice, tlSpecBusy, TL_WHITELIST, ordOpenSpecNames, ordSpecOpenAnywhere, ordMineLists, TL_ASK_LS, AUC_HARD_DAY_LISTS, aucListedToday, aucDayListFull, aucNoteCreated, aucMyOpenCount, aucLiveRows, aucLiveHtml, aucDay, aucDaySave, aucSellMem, onAucMine, aucListDue, copyDiagText, tierLearnOn, TIER_LEARN_LS, TL_START_PPO, TL_FLOOR_PPO, TL_GRAD_MIN_FILLS, TL_GRAD_MAX_MED_MS, TL_GRAD_MIN_MED_PPO, TL_FAST_MS, TL_STEADY_MAX_MS, TL_STEP_UP, TL_STEP_DN, TL_DEAD_COOLDOWN_MS, TL_FLOOR_MISS_MAX, TL_PROBE_STALE_MIN_MS, TL_PROBE_STALE_MAX_MS, TL_DEFAULT_PRICE_CAP, tlMem, tlSave, tlTier, ordEvPts, tlRoundPrice, tlCeilPrice, tlStartPrice, tlProbePrice, tlMaxOpenProbes, tlOpenProbes, ordLiScaleBase, ordLiQmax, ordLiExtraQty, ordLiWantsMore, ordMoreWaiting, ordCancelLookalikes, ordStalePick, tlIsProbeOrder, tlFreeAfterLegIcon, tlEvalProbe, tlPickProbe, tlOnProbePlaced, tlRecordFill, tlOnProbeCancelled, tlSyncMine, tlDiagLines, tlPickProbe, tlEvalProbe, ORD_SPECS, overflowRelaxActive, overflowRelaxBudget, overflowRelaxOk, OVF_FLOOR_PPO, OVF_WAKE, OVF_SLEEP, OVF_HARD_MIN_PPO, OVF_STAGES, OVF_DEPTH_LS, ovfDepthMem, ovfDepthNote, ovfDepthScanExchange, ovfDepthScanAuction, ovfDepthNoteBuy, ovfLearnedLine, ovfStuckMs, ovfStage, ovfDynamicFloor, ovfDiagLine, ovfEtHour, ovfHourLine, ovfHourStats, ovfHoursDiagLine, ovfHourNoteSample, ovfHourNoteFill, OVF_HOUR_WIN, OVF_HOUR_MIN, onMarketList, onAucList, marketCandidates, aucBnScan, ordCancelOne, tboCancelOne, legIconOnlyOn, ordCommitOf, ordReserveStrict, fishStats, fishOrbCap, legIconReserve, fishBlockWhy, ordOpenIsLegIcon, FISH_MAX_OPEN, ordReserveOverflow, ovfSpendBal, ordSpendFree, tboOrderIsLegIcon, ORD_SET_LABELS, ORD_SET_DIFFS, ORD_HIGH_EV_PPO, ordSpecSet, ordSpecMatch, ordSetLabel, ordSetDiffs, ordSetSpecLeft, ordEmStdBlocked, ordMixProfile, ordMixPick, ordReadForm, ordFormOk, ordQuoteOk, TBO_MAX_OPEN, TBO_DAY_MAX, TBO_GAP_MS, TBO_STALE_MS, tboDay, tboPrintKey, tboItemKey, tboOpenOrders, tboOwnershipSets, tboPlanCandidates, tboMixPick, tboStalePick, tboReadForm, tboFormOk, tboCanPlace, tboPlaceOne, maybeTargetedOrders, tboStatusShort, AUC_SNIPE_MIN_PPO, AUC_SNIPE_HIGH_PPO, AUC_SNIPE_DAY_WINS, AUC_SNIPE_DAY_ORBS, aucSnipeEval, aucPlain, DAY_REST_CAP_WAKE, DAY_REST_CAP_SLEEP, dayRestEtParts, dayRestGenerate, dayRestSchedule, dayRestActive, dayRestSummary, DQS_DAILY_MAX_COPIES, DQS_SESSION_COOLDOWN_MS, sellOne, qsLogLoad, qsLogAdd, qsDiagLines, QS_LOG_MAX, dqsTargetOrbs, dqsRate, dqsQuickSellOrbs, dqsCardMarketVal, dqsProtectReason, dqsShouldRun, dqsPlanBatch, dqsMatchDomRow, dqsClearCollectionFilters, dqsExecuteBatch, maybeDeepQuickSell, ptsNow, dqsDay, dqsStatusShort, DQS_EV_MARGIN, DQS_AUC_VAL_FLOOR, DQS_DAILY_MAX_SESSIONS, DQS_SESSION_MAX_COPIES, onLoaderUpdated, tryReloadNow, copyDiagText, isIdle, aucInBand, aucBandNow, aucMineMatch, onAucMine, aucSellMem, aucRungLine, aucCandVal, aucCandLabel, aucCandPts, uiAucTop, buildHud, paint, sporadicPick, nonRepeatGap, sporadicOrder, aucEffScore, realRate, ordSpecLeft, ordRankSpecs, ordPrimarySpec, ordSecondarySpec, ordSpecStalled, aucListGapMs, updateTick, directUpdateCheck, applyRemoteVersion, tryReloadNow, ordLegIconStalled, ordLegIconOpenAge, ordPlan, BUY_FLOOR_PPO, buyWaitForCap, mktEval, aucCeil, mfCapImminent, ordNearCapFallback, ordCommitted, ordEval, ORD_SPECS, ordIdleSkip, aucBuyLegIconSkip, aucListDue, ordFillsStalled, ordFillsFast, exLegIconSkip, isPaidPack, paidPacksOff, capSweep, capSweepMode, capSweepNeed, capSweepMissed, mktSpendBal, packBal, marketOnlyStep, windfallWake, ordBookAt, ordBookProbe, open, maybeSell, aucPending, ordBeatsTarget, dealHoldTarget, aucOverflowNeed, aucHasOverflow, aucOrderKeep, aucSnipeKeep, ledEscrowReconcile, aucSnipeWatch, aucBnScan, aucReleasePick, aucBuyBackoff, aucScan, aucExpNet, aucPSell, AUC_PEER_K, aucDay, aucDaySave, mktOrderReserve, ordLastFill, attMarginal, attOptions, attOrderRate, attSupply, attSupplyNote, aucPx, aucPxFill, aucSellCandsQ, aucSellOne, aucWindowNext, AUC_NEVER_KEY, itemKeyOf, aucDecide, aucSellPool, aucSellCands, aucLadder, aucLadderOutcome, aucHoursFor, aucEndOk, aucQuoteMem, aucQuoteFrom, realRate, ordFillPrice, ordQuickFloor, ordStalePick, ordTouch, ordSeen, ordBookMem, ordNeedPpo, ordGatePrice, ordPlan, ordEval, ordSizing, windfall, windfallHeld, mktPerBuyMax, packCal, packCalAdd, packCalMem, ledWallet, ledRefund, ledCredit, mktBestPts, mktEval, regenBal, mktNeedPpo, nearCap });   // v12.1 tests
-  if (typeof window !== 'undefined' && window.__GDAO_TEST__) Object.assign(window.__gdao, { nlEt, nlIsNight, nlNightId, nlMem, nlNight, nlMode, nlProfile, nlAdjust, nlIsolate, nlSampleRegen, nlNoteProbeFill, nlNoteOrderFill, nlNoteStaleCancel, nlNoteSupply, nlDiagLine, nlOvfWake, nlOvfSleep, nlOvfFloor, nlOvfHardMin, tlProbePriceDay, copyDiagText });
+  if (typeof window !== 'undefined' && window.__GDAO_TEST__) Object.assign(window.__gdao, { nlEt, nlIsNight, nlNightId, nlMem, nlNight, nlMode, nlProfile, nlAdjust, nlIsolate, nlSampleRegen, nlNoteProbeFill, nlNoteOrderFill, nlNoteStaleCancel, nlNoteSupply, nlDiagLine, nlOvfWake, nlOvfSleep, nlOvfFloor, nlOvfHardMin, tlProbePriceDay, copyDiagText, capPinnedActive, capPinnedFloor, capPinnedBudget, capPinnedDiag, ordReserveOverflow, ovfSpendBal, restActive, balance, regenBal });
   document.addEventListener('gd-loader-updated', (e) => { if (S.booted) onLoaderUpdated(e); else S.pendingLoaderUpdate = e; });
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', boot); else boot();
 })();
