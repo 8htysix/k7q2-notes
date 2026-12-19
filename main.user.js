@@ -1,7 +1,8 @@
 // ==UserScript==
 // @name         GD Gacha - Auto Opener (Points + Signed)
 // @namespace    http://tampermonkey.net/
-// @version      14.0.7
+// @version      14.0.8
+// v14.0.8: em-myth-holo and em-myth-fa retired from buy orders (David 2026-12-19) - added to ORD_RETIRED_IDS: never ranked in Dynamic Buy Order Intelligence, never Primary/Secondary, never placed as generic buy orders (ordEval refuses them), never picked by ordMixPick, and never planned by the Targeted Print Sweeper (easy-medium|mythic|foil / full-art). Existing open orders of those tiers are still recognised and left alone (never auto-cancelled).
 // v14.0.7: higher floors for more points per orb (David 2026-12-19) - Targeted Print Sweeper hard floor 1.25 -> 1.40/O (tier A 1.35, tier B 1.25 -> 1.40); normal Exchange & Auction Buy-Now floor 1.30 -> 1.40/O; Auction Sniper floor 1.35 -> 1.40/O (HUD / Diag labels updated). Cap protection unchanged: overflow floor 0.70 (hard min 0.65), cap-pinned 0.50-0.58 (0.40 Night Learning emergency), Night Learning night adjustments intact. Sweeper no longer overbids to rule.target when a lower observed topBid is known: price starts at max(qsFloor, topBid + 1) (still capped by maxBid, still lowered by refAnchor / sold discounts); unknown topBid falls back to rule.target as before.
 // v14.0.6 (sniper close window): new auction bids only when the auction is about to close - <= 90-120 s left (jittered per visit), never with ~12 min left; eligible auctions with more time left (up to 60 min) are watched and a return visit is scheduled to land inside the close window (start ~45-75 s before it, timer may be as short as 20 s, hourly visit limit bypassed for that return); return visits deferred by away break / hourly limit / leg-icon pause retry in 20-30 s while the close window is open; Buy-Now unchanged (immediate).
 // v14.0.6: time-of-day overflow thresholds (America/New_York, David 2026-12-19) - daytime 07:00-21:59 ET overflow turns on at regen >= 4,700 and snaps back at <= 4,500; nighttime 22:00-06:59 ET baseline on >= 4,200 / snapback <= 4,000. Night Learning still adapts downward at night but never above the 4,200/4,000 night baseline: L0/observe 4,200/4,000, L1 4,150/3,950, L2 4,050/3,850, L3 4,000/3,800; Night Learning floors, stale window and night bid adjustments unchanged. Non-pinned overflow per-buy budget = regen - current snapback. Copy Diag shows the active time-of-day wake/snapback. v14.0.5 cap-pinned rule and all safety bans unchanged.
@@ -224,7 +225,7 @@
       if (typeof window !== 'undefined' && window.__gdOpenerVersion) return String(window.__gdOpenerVersion);
       if (typeof GM_info !== 'undefined' && GM_info.script && GM_info.script.version) return String(GM_info.script.version);
     } catch (e) {}
-    return '14.0.7';
+    return '14.0.8';
   })();
   function fmtCheckTime(ts) {
     try { return new Date(ts).toLocaleTimeString('en-US', { timeZone: 'America/New_York', hour: 'numeric', minute: '2-digit' }); } catch (e) { return ''; }
@@ -4192,6 +4193,7 @@
       // v12.5: judged at each spec's real fill line and the points gate, independent of how fresh the Orders read is (v12.4 dropped every planned
       // order as "stale/unknown" while the list was being re-read, so snipes kept nothing back for orders)
       for (const sp of ORD_SPECS) {
+        if (ORD_RETIRED_IDS.includes(sp.id)) continue;   // v14.0.8
         const fp = ordFillPrice(sp), g = ordGatePrice(sp), sc = ordScore(sp);
         if (!(fp > 0) || g == null || fp > g || !(sc > 0)) continue;
         const p = sc / fp; if (!(p >= need) || !(p > ppo)) continue;
@@ -5311,6 +5313,7 @@
     if (m && !m.bad && Array.isArray(m.open)) for (const o of m.open) { const s2 = ordSpecOf(o); const sp = s2 && ORD_SPECS.find((y) => ordSpecMatch(s2, y)); if (sp && o.side === 'buy') open[sp.id] = (open[sp.id] || 0) + Math.max(0, (Number(o.qty) || 0) - (Number(o.filled) || 0)); }
     let need = 0, lo = Infinity, id = '';
     for (const sp of ORD_SPECS) {
+      if (ORD_RETIRED_IDS.includes(sp.id)) continue;   // v14.0.8
       const fp = ordFillPrice(sp, now), sc = ordScore(sp); if (!(fp > 0 && sc > 0)) continue;
       const q = sc / fp; if (q < bar || q <= ppo || !filled.has(sp.id)) continue;   // only specs that really filled in the last 24 h
       const miss = Math.max(0, sp.qmax - (open[sp.id] || 0)); if (!miss) continue;
@@ -6238,7 +6241,7 @@
   // Pick organically (EV-weighted random) from eligible generic specs: all >= 1.48 pts/orb specs share one high-EV pool;
   // lower < 1.48 specs are ONLY picked when NO >= 1.48 spec is eligible.
   function ordMixPick(plan, now = Date.now(), rng = Math.random) {
-    const ok = (plan || []).filter((x) => x && x.ok && !ordEmStdBlocked(x.sp) && (!legIconOnlyOn() || (x.sp && x.sp.id === 'leg-icon')));   // v13.2.1
+    const ok = (plan || []).filter((x) => x && x.ok && x.sp && !ORD_RETIRED_IDS.includes(x.sp.id) && !ordEmStdBlocked(x.sp) && (!legIconOnlyOn() || (x.sp && x.sp.id === 'leg-icon')));   // v13.2.1
     if (!ok.length) return null;
     if (!legIconOnlyOn() && legIconReserve(now) > 0) { const li = ok.find((x) => x.sp && x.sp.id === 'leg-icon'); if (li) return li; }   // v13.2.3: leg-icon first while eligible and not open
     if (ordLiWantsMore(now)) { const li = ok.find((x) => x.sp && x.sp.id === 'leg-icon'); if (li) return li; }   // v13.5.1: leg-icon first dibs for its extra big-wallet slots
@@ -6713,6 +6716,7 @@
       const bucket = dTier + '|' + rarity + '|' + combo;
       const rule = TBO_TARGET_BIDS[bucket];
       if (!rule) return;
+      if (rule.refSpecId === 'em-myth-holo' || rule.refSpecId === 'em-myth-fa') return;   // v14.0.8: retired
 
       const pts = copyScore({ rarity, modifiers: norm });
       if (!(pts > 0)) return;
@@ -7495,6 +7499,7 @@
       const isOpen = (sp) => !!m && ordOpenIn(sp, m);
       let top = null;
       for (const sp of ORD_SPECS) {
+        if (ORD_RETIRED_IDS.includes(sp.id)) continue;   // v14.0.8
         if (legIconOnlyOn() && sp.id !== 'leg-icon') continue;   // v13.2.1
         if (ordSpecSet(sp) !== 'any' && cfg.setCascade === false) continue;
         if (ordEmStdBlocked(sp)) continue;
@@ -8692,7 +8697,7 @@
   }
   function ordLegIconOpenAge(now = Date.now()) { return ordSpecOpenAge(ORD_SPECS.find((q) => q.id === 'leg-icon'), now); }
   function ordLegIconStalled(now = Date.now()) { return ordSpecStalled(ORD_SPECS.find((q) => q.id === 'leg-icon'), now); }
-  const ORD_RETIRED_IDS = ['em-leg-golden', 'epic-icon'];   // v14.0.2: retired dead ends never rank as Primary / Secondary
+  const ORD_RETIRED_IDS = ['em-leg-golden', 'epic-icon', 'em-myth-holo', 'em-myth-fa'];   // v14.0.8: + em-myth-holo, em-myth-fa   // v14.0.2: retired dead ends never rank as Primary / Secondary
   function ordRankSpecs(now = Date.now()) {
     const out = [];
     const best = mktBestPts();
@@ -8836,6 +8841,7 @@
   function ordEval(sp, price, qty, now = Date.now()) {
     const no = (why) => ({ ok: false, why });
     if (!sp || !RLAB[sp.rarity]) return no('unknown spec');
+    if (sp.id === 'em-myth-holo' || sp.id === 'em-myth-fa') return no(sp.id + ' retired: never placed');
     const best = mktBestPts(); if (!(best > 0)) return no('best pack rate unknown');
     if (!S.colKnown) return no('collection unknown');
     if (!S.mine || !(S.mine.at > 0)) return no('your open orders are unknown');
@@ -10623,7 +10629,7 @@
     set('ordsub', stalled && sec ? `stalled → +1 ${sec.id}` : (S.ordNote || 'waiting for fills'));
     const ob = h.querySelector('[data-ordbadge]');
     if (ob) { ob.textContent = stalled ? (sec ? `Stall → ${sec.id}` : 'Stalled') : (openArr.length ? `${openArr.length} active` : 'Auto'); ob.className = 'chip ' + (stalled ? 'warn' : 'good'); }
-    const uiRanked = ranked.filter((r) => ordSpecOpenAnywhere(r.sp) || r.sp.id === 'leg-icon' || TL_WHITELIST.includes(r.sp.id) || (!legIconOnlyOn() && r.sp.id !== 'em-leg-golden' && r.sp.id !== 'epic-icon' && r.sp.id !== 'hi-leg-std'));   // v14.0.0: clean Overview (no retired / hi-leg-std noise)
+    const uiRanked = ranked.filter((r) => ordSpecOpenAnywhere(r.sp) || r.sp.id === 'leg-icon' || TL_WHITELIST.includes(r.sp.id) || (!legIconOnlyOn() && !ORD_RETIRED_IDS.includes(r.sp.id) && r.sp.id !== 'hi-leg-std'));   // v14.0.0: clean Overview (no retired / hi-leg-std noise)
     const openRanked = uiRanked.filter((r) => ordSpecOpenAnywhere(r.sp));
     const shownRows = [...openRanked, ...uiRanked.filter((r) => !openRanked.includes(r)).slice(0, Math.max(0, 4 - openRanked.length))];
     const ordRows = shownRows.map((r) => {
