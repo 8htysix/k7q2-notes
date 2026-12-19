@@ -1,7 +1,8 @@
 // ==UserScript==
 // @name         GD Gacha - Auto Opener (Points + Signed)
 // @namespace    http://tampermonkey.net/
-// @version      14.1.0
+// @version      14.1.1
+// v14.1.1: Deep Quick-Sell row-match fix (David 2026-12-19 5:05 PM) - Sell custom list rows are recognised in both layouts (market "selling" layout with "Standard · Common" in <small>, and the plain picking layout where <small> is the level code and Version/Rarity are separate columns); version label may carry "Series N" / "Vintage" / signed text; a row locked by the site (Favorite, On hold, Listed ...) shows a text label instead of the stepper and is skipped as locked; search commits with Enter and waits for results to settle; stale search text is cleared first; the batch stops early after 5 consecutive unmatched rows with nothing selected and cools down 12 min; 1-orb Common spares are deprioritised while higher-orb spares are available.
 // v14.1.0: full mechanics coordination overhaul (David 2026-12-19) - unified orbPressure & dynNormalFloor (1.40 -> 1.20/O as free orbs rise toward overflow, hard floor >= 1.20/O outside overflow) wired into Exchange, Buy-Now, Sweeper, and Auction Sniper; non-blocking Legendary Icon coordination (reserve only when affordable or <= 30 min regen away, never freeze surplus orbs); Sweeper dynamic 1->2 slot scaling & learning integration; adaptive generic buy-order stale recycling (medFill x 2 clamped 75-135 min, 60-85 min under pressure, 12 cancels/day with >= 10 min spacing); full downward+upward fill learning across all active non-retired tiers including closed qty-1 fills; DQS cap-safety guard (never fires at freeBal >= 3,300 or pressure >= 0.30) + small non-regen overflow fix (<= 600 non-regen no longer disables overflow at cap); Auction Sniper return-visit priority + 5-10 s imminent sleep; Zorin uid+key defense-in-depth; unified Coordinator diag line.
 // v14.0.11: Targeted Print Sweeper price learning (David 2026-12-19 12:00 PM) - persistent per-bucket learning (gdao:tbolearn:v1): a stale / unfilled Sweeper bid steps that bucket up +5% (min +5o), never above the 1.40/O maxBid; 2 misses at the 1.40/O ceiling cool that bucket for 4 h; a fast fill (<= 20 min) steps it down 3% (never under qsFloor); a slower fill holds the working price. Learned bids are not dragged down by exchange/sold estimates. Stale Sweeper timeout 6 h -> 65 min. Diag line "Sweeper Learning:".
 // v14.0.10: faster leg-icon downward learning (David 2026-12-19 10:40 AM) - a fill within 15 min lowers the learned line 3% (ORD_LINE_SUPER_DN 0.97) instead of 1.5%; 15-20 min fills keep -1.5%; slow-fill bounce-back unchanged. Orders with base >= 2,000o: upward humanising jitter scaled to 0-0.5% (was 0-2%) and rounded up to 5o (was 25o), so step-downs are not erased; still never under the quick-sell floor or competing top bid + 1. base < 2,000o unchanged.
@@ -3466,6 +3467,8 @@
     if (S.mine && !S.mine.bad && Array.isArray(S.mine.open)) return true;
     try { const m = aucMineRef(); return !!(m && !m.bad && Array.isArray(m.open)); } catch (_) { return false; }
   }
+  const DQS_MISMATCH_BREAK = 5;                 // v14.1.1: consecutive unmatched rows (nothing selected) before the batch stops
+  const DQS_MISMATCH_COOLDOWN_MS = 12 * 60e3;   // v14.1.1: short cooldown after the mismatch breaker trips
   function dqsShouldRun(now = Date.now()) {
     const tgt = dqsTargetOrbs(now);
     const r = dqsRate(now);
@@ -3477,6 +3480,7 @@
     try { const dr = dayRestActive(now); if (dr.active || dr.wokeForCap) return { ok: false, why: dr.active ? dr.why : 'daytime rest (cap-wake: no quick-sell)', need: 0, target: tgt.target, r, bal }; } catch (_) {}
     if (now < (S.dqsPausedUntil || 0)) return { ok: false, why: 'circuit breaker (' + fmtDur(S.dqsPausedUntil - now) + ')', need: 0, target: tgt.target, r, bal };
     if (now < (S.dqsCooldownUntil || 0)) return { ok: false, why: 'cooldown (' + fmtDur(S.dqsCooldownUntil - now) + ')', need: 0, target: tgt.target, r, bal };
+    if (now < (S.dqsMismatchBreakUntil || 0)) return { ok: false, why: 'row-mismatch cooldown (' + fmtDur(S.dqsMismatchBreakUntil - now) + ')', need: 0, target: tgt.target, r, bal };   // v14.1.1
     if (!S.colKnown || !Array.isArray(S.ownedCards) || S.colSuspect) return { ok: false, why: 'collection not ready', need: 0, target: tgt.target, r, bal };
     if (!dqsMineKnown()) return { ok: false, why: 'waiting on orders state', need: 0, target: tgt.target, r, bal };
     if (tgt.mode === 'leg-icon' && ordLegIconOpen()) return { ok: false, why: 'waiting on open leg-icon order', need: 0, target: tgt.target, r, bal };
@@ -3540,7 +3544,11 @@
         candidates.push({ c, uid: c.uid, key: String(c.key), name: c.name, rarity: c.rarity, mods, modLabel: dqsModLabel(c.modifiers), rarLabel: DQS_RAR_LABELS[c.rarity] || c.rarity, series, rowKey, item, pos, dpts, orbs: qs, cost });
       }
     }
-    candidates.sort((a, b) => (a.cost - b.cost) || (b.orbs - a.orbs) || a.key.localeCompare(b.key) || (b.pos - a.pos));
+    // v14.1.1: if any eligible Uncommon/Rare+ spare exists (5-15o each), low-orb Common spares go last,
+    // so each Collection search/stepper click earns more orbs; within each group the old cost order is kept.
+    const dqsHasRich = candidates.some((x) => x.rarity !== 'common');
+    const dqsLow = (x) => (dqsHasRich && x.rarity === 'common' ? 1 : 0);
+    candidates.sort((a, b) => (dqsLow(a) - dqsLow(b)) || (a.cost - b.cost) || (b.orbs - a.orbs) || a.key.localeCompare(b.key) || (b.pos - a.pos));
     const totalEligibleCopies = candidates.length;
     const totalEligibleOrbs = candidates.reduce((s, x) => s + x.orbs, 0);
     const byRow = new Map();
@@ -3571,42 +3579,94 @@
   }
 
   // Match a planned item to its EXACT DOM row in Collection list view (fail-closed on any mismatch or ambiguity).
-  function dqsMatchDomRow(rowEls, item) {
+  // v14.1.1: the site renders Sell custom list rows in two layouts:
+  //   - market "selling" layout: <small> = "<version> · <rarity>", owned "×N", stepper, How picker
+  //   - plain picking layout (market data not active): <small> = level code, separate Version / Rarity / Owned columns, stepper
+  // v14.1.0 only understood the first layout, so in the plain layout EVERY row failed ("row mismatch or locked").
+  // A row the site locks (Favorite, On hold, Listed ..., artist/signed) shows a text label where the stepper would be.
+  const dqsNormTxt = (x) => String(x || '').replace(/\s+/g, ' ').trim().toLowerCase();
+  function dqsSeriesOfLabel(v) { const m = /\bseries\s*(\d+)/i.exec(String(v || '')); return m ? Number(m[1]) : 1; }
+  function dqsStripSeries(v) { return dqsNormTxt(String(v || '').replace(/\bseries\s*\d+\+?/ig, ' ').replace(/\s*·\s*(?=·|$)/g, ' ')).replace(/^[·\s]+|[·\s]+$/g, '').replace(/\s*·\s*/g, ' · '); }
+  function dqsRowLocked(el) {
+    if (!el) return false;
+    if (el.querySelector('[aria-label="Locked"]')) return true;
+    if (/\bLocked\b/i.test(txt(el))) return true;
+    if (!el.querySelector('button[aria-label="More"]')) {
+      for (const sp of el.querySelectorAll('span')) {
+        if (/^(favorite|on hold|listed\b.*|artist copy|signed\b.*|no value|can't sell|can’t sell|vintage|not in catalog)$/i.test(txt(sp))) return true;
+      }
+    }
+    return false;
+  }
+  // returns { ver, rar, selling } read from the row, layout-agnostic
+  function dqsRowLabels(el) {
+    const smallEl = el.querySelector('button small');
+    const smallText = smallEl ? dqsNormTxt(txt(smallEl)) : '';
+    if (smallText && smallText.includes('·')) {
+      const parts = smallText.split('·').map((x) => x.trim()).filter(Boolean);
+      if (parts.length >= 2) return { ver: parts.slice(0, -1).join(' · '), rar: parts[parts.length - 1], selling: true };
+    }
+    // plain picking layout: Version and Rarity columns are spans that are not inside a button
+    const spans = [...el.querySelectorAll('span')].filter((sp) => !sp.closest('button') && !sp.querySelector('span, button, output'));
+    const texts = spans.map((sp) => dqsNormTxt(txt(sp))).filter(Boolean);
+    const RARS = ['common', 'uncommon', 'rare', 'epic', 'legendary', 'mythic', 'supreme'];
+    const ri = texts.findIndex((t) => RARS.includes(t));
+    if (ri > 0) return { ver: texts[ri - 1], rar: texts[ri], selling: false };
+    if (ri === 0) return { ver: '', rar: texts[ri], selling: false };
+    return { ver: '', rar: '', selling: false, texts };
+  }
+  function dqsMatchDomRow(rowEls, item, diag) {
     if (!rowEls || !item) return null;
-    const norm = (x) => String(x || '').replace(/\s+/g, ' ').trim().toLowerCase();
+    const norm = dqsNormTxt;
     const wantName = norm(item.name);
-    const wantMod = norm(item.modLabel);
+    const wantMod = dqsStripSeries(item.modLabel);
+    const wantSeries = Number(item.series) > 0 ? Number(item.series) : 1;
     const wantRar = norm(item.rarLabel);
     const matches = [];
+    const why = { rows: 0, name: 0, locked: 0, noStepper: 0, labels: 0, series: 0, count: 0 };
     for (const el of rowEls) {
       if (!el || el.getAttribute('role') !== 'row') continue;
+      why.rows++;
       if (el.querySelector('span') && !el.querySelector('button')) continue;
       const bEl = el.querySelector('button b');
       if (!bEl || norm(txt(bEl)) !== wantName) continue;
+      why.name++;
+      if (dqsRowLocked(el)) { why.locked++; continue; }
       const stepperMore = el.querySelector('button[aria-label="More"]');
       const outEl = el.querySelector('output[aria-label="Selling"]');
-      if (!stepperMore || !outEl) continue;
-      if (el.querySelector('[aria-label="Locked"]') || /\bLocked\b/i.test(txt(el))) continue;
+      if (!stepperMore || !outEl) { why.noStepper++; continue; }
+      const lab = dqsRowLabels(el);
+      const rowVer = dqsStripSeries(lab.ver);
       const rowText = norm(txt(el));
-      const smallEl = el.querySelector('button small');
-      const smallText = smallEl ? norm(txt(smallEl)) : '';
-      const hasRar = smallText ? smallText.includes(wantRar) : rowText.includes(wantRar);
-      if (!hasRar) continue;
-      let verOk = false;
-      if (smallText) {
-        const verPart = smallText.split('·').slice(0, -1).join('·').trim();
-        verOk = verPart === wantMod;
-      } else {
-        verOk = rowText.includes(wantMod);
+      const rarOk = lab.rar ? lab.rar === wantRar : rowText.includes(wantRar);
+      const verOk = lab.ver ? rowVer === wantMod : false;
+      if (!rarOk || !verOk) { why.labels++; continue; }
+      if (dqsSeriesOfLabel(lab.ver) !== wantSeries) { why.series++; continue; }
+      // v14.1.1: read Owned from its own "×N" span first (plain layout text runs "×20" + "3" together), else the row text.
+      let domOwned = NaN;
+      for (const sp of el.querySelectorAll('span')) {
+        const m = /^[×x]\s*([\d,]+)$/i.exec(txt(sp));
+        if (m) { domOwned = Number(m[1].replace(/,/g, '')); break; }
       }
-      if (!verOk) continue;
-      const ownMatch = /[×x]\s*([\d,]+)/i.exec(txt(el));
-      const domOwned = ownMatch ? Number(ownMatch[1].replace(/,/g, '')) : NaN;
-      if (!(Number.isFinite(domOwned) && domOwned >= 2)) continue;
+      if (!Number.isFinite(domOwned)) {
+        const ownMatch = /[×x]\s*([\d,]+)/i.exec(txt(el));
+        domOwned = ownMatch ? Number(ownMatch[1].replace(/,/g, '')) : NaN;
+      }
+      if (!(Number.isFinite(domOwned) && domOwned >= 2)) { why.count++; continue; }
       matches.push({ el, domOwned, stepperMore, outEl });
     }
+    if (diag) Object.assign(diag, why, { matched: matches.length });
     if (matches.length !== 1) return null;
     return matches[0];
+  }
+  function dqsDescribeMismatch(rowEls, item) {
+    const d = {};
+    try { dqsMatchDomRow(rowEls, item, d); } catch (_) {}
+    const list = [...(rowEls || [])];
+    const steppers = list.filter((el) => el && el.querySelector && el.querySelector('button[aria-label="More"]')).length;
+    let s = 'rows ' + (d.rows || 0) + ', name hits ' + (d.name || 0) + ', locked ' + (d.locked || 0) + ', no stepper ' + (d.noStepper || 0) + ', label mismatch ' + (d.labels || 0) + ', series ' + (d.series || 0) + ', count<2 ' + (d.count || 0) + ', matches ' + (d.matched || 0) + ', steppers on page ' + steppers;
+    try { const q = document.querySelector('input[type="search"]'); if (q) s += ', search "' + String(q.value || '').slice(0, 40) + '"'; } catch (_) {}
+    return s;
   }
 
   async function goCollection() {
@@ -3674,17 +3734,69 @@
       await waitFor(() => document.querySelector('[role="table"] [role="row"]'), 6000);
       await pause(300, 650);
 
+      // v14.1.1: make sure Sell custom picking is really on (list rows carry the "More" stepper only then).
+      const dqsEnsurePicking = async () => {
+        const rows = $$('[role="table"] [role="row"]');
+        if (!rows.length) return true;   // empty / loading: handled per row
+        if (rows.some((el) => el.querySelector('button[aria-label="More"]') || el.querySelector('output[aria-label="Selling"]'))) return true;
+        const allLocked = rows.every((el) => el.getAttribute('role') !== 'row' || !el.querySelector('button b') || dqsRowLocked(el));
+        if (allLocked) return true;
+        const sm = document.querySelector('button[aria-label="Sell"]') || byText(document, 'button', /^Sell$/);
+        if (!usable(sm)) return false;
+        await hpress(sm);
+        const co = await waitFor(() => byText(document, 'button, [role="menuitem"], [role="option"]', /Sell custom/i), 3000);
+        if (!usable(co)) return false;
+        await pause(200, 420);
+        await hpress(co);
+        await waitFor(() => $$('[role="table"] [role="row"]').some((el) => el.querySelector('button[aria-label="More"]')), 4000);
+        return $$('[role="table"] [role="row"]').some((el) => el.querySelector('button[aria-label="More"]'));
+      };
+      try { await dqsEnsurePicking(); } catch (e) { if (e && e.passAborted) throw e; }
+      // v14.1.1: a search left over from an earlier visit is cleared before the first card.
+      try {
+        if (searchInp.value) {
+          const clrS = document.querySelector('button[aria-label="Clear search"]');
+          if (clrS && usable(clrS)) { await hpress(clrS); await sleep(rnd(250, 450)); }
+        }
+      } catch (_) {}
+      const dqsCommitSearch = async (inp) => {
+        try {
+          const K = window.KeyboardEvent;
+          inp.dispatchEvent(new K('keydown', { key: 'Enter', code: 'Enter', bubbles: true, cancelable: true }));
+          inp.dispatchEvent(new K('keyup', { key: 'Enter', code: 'Enter', bubbles: true }));
+        } catch (_) {}
+      };
+
       let noMatchStreak = 0;
+      let mismatchStreak = 0, mismatchTotal = 0;   // v14.1.1 consecutive-mismatch circuit breaker
+      let pickingRetried = false;
       for (const item of plan.rows) {
         passGuard();
         if (agreeGate()) return { ok: false, why: 'agree gate active', sold: 0, amount: 0 };
-        const typed = await htype(searchInp, item.name);
+        const q = String(item.name || '').replace(/\s+/g, ' ').trim() || String(item.name || '');
+        const typed = await htype(searchInp, q);
         if (!typed) { warn('deep quick-sell: search input mismatch for ' + item.name + ', skipping row'); continue; }
+        await dqsCommitSearch(searchInp);
         await pause(380, 780);
+        // wait for the search results to settle on this card (or an explicit empty state) before matching
+        const wantN = dqsNormTxt(item.name);
+        await waitFor(() => {
+          const rows = $$('[role="table"] [role="row"]').filter((el) => el.querySelector('button b'));
+          if (/No cards match|No cards yet/i.test(txt(document.body || document.documentElement)) && !rows.length) return true;
+          return rows.length > 0 && rows.some((el) => dqsNormTxt(txt(el.querySelector('button b'))) === wantN);
+        }, 4000);
+        await sleep(rnd(150, 300));
         let matched = await waitFor(() => {
           const rows = $$('[role="table"] [role="row"]');
           return dqsMatchDomRow(rows, item);
         }, 3500);
+        if (!matched && !pickingRetried) {
+          const rows = $$('[role="table"] [role="row"]');
+          if (rows.some((el) => el.querySelector('button b')) && !rows.some((el) => el.querySelector('button[aria-label="More"]'))) {
+            pickingRetried = true;
+            try { if (await dqsEnsurePicking()) matched = await waitFor(() => dqsMatchDomRow($$('[role="table"] [role="row"]'), item), 2500); } catch (e) { if (e && e.passAborted) throw e; }
+          }
+        }
         if (!matched) {
           const bodyTxt = txt(document.body || document.documentElement);
           const isNoCards = /No cards match/i.test(bodyTxt);
@@ -3699,7 +3811,13 @@
             }
           }
           if (!matched) {
-            warn('deep quick-sell: row mismatch or locked for ' + item.name + ' (' + item.modLabel + ' ' + item.rarLabel + '), skipping');
+            mismatchStreak++; mismatchTotal++;
+            warn('deep quick-sell: row mismatch or locked for ' + item.name + ' (' + item.modLabel + ' ' + item.rarLabel + '), skipping [' + dqsDescribeMismatch($$('[role="table"] [role="row"]'), item) + ']');
+            if (mismatchStreak >= DQS_MISMATCH_BREAK && selectedCopies === 0) {
+              S.dqsMismatchBreakUntil = Date.now() + DQS_MISMATCH_COOLDOWN_MS;
+              warn('deep quick-sell: ' + mismatchStreak + ' rows in a row could not be matched with nothing selected — stopping this batch early, cooling down ' + Math.round(DQS_MISMATCH_COOLDOWN_MS / 60000) + ' min');
+              return { ok: false, why: 'row mismatch circuit breaker (' + mismatchStreak + ' consecutive unmatched rows)', sold: 0, amount: 0, mismatchBreak: true };
+            }
             if (isNoCards && noMatchStreak >= 3 && selectedCopies === 0) {
               return { ok: false, why: 'collection filters blocked matches (No cards match)', sold: 0, amount: 0 };
             }
@@ -3707,6 +3825,7 @@
           }
         }
         noMatchStreak = 0;
+        mismatchStreak = 0;
 
         const safeQty = Math.min(item.qty, matched.domOwned - 1);
         if (!(safeQty > 0)) continue;
