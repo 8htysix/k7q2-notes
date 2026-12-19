@@ -1,7 +1,8 @@
 // ==UserScript==
 // @name         GD Gacha - Auto Opener (Points + Signed)
 // @namespace    http://tampermonkey.net/
-// @version      13.5.1
+// @version      14.0.0
+// v14.0.0: Exchange & Auction Buy-Now 1.30/O normal floor + 0.70/O cap-scare overflow floor + Targeted Print Sweeper (TBO v2) side-task pilot + Tier Learning dead-end retirement — raises normal-mode Exchange & Auction Buy-Now floor to 1.30 pts/orb (protecting normal & non-regen auction-payout orbs for 1.30+ buy orders and 1.35+ snipes); in cap-scare / regen overflow (regen >= 4,500 until <= 4,000, pure regen budget only), drops Exchange & Auction Buy-Now floor to 0.70 pts/orb (dynamic self-adapting down to 0.50 hard min if stuck at cap, snapping right back to 1.30/O once regen <= 4,000); retires dead-end Tier Learning tiers em-leg-golden (0 supply) and epic-icon (0.82/O ceiling), preserving learned probe data for em-leg-holo & em-leg-fa and removing hi-leg-std/retired noise from Diag & Overview; keeps generic leg-icon + active Tier Learning probes as the main core with strict slot/orb priority; runs Targeted Print Sweeper strictly as a capped side task (TBO_SIDE_MAX_OPEN=1 while core active, surplus-only, exact printKey key:rarity:mods:signedRun dedup, already-owned levels only, Priority A >=1.35/O -> Priority B >=1.25/O) with zero-extra-API-call fill proof telemetry in HUD & Copy Diag.
 // v13.5.1: big-wallet buy-order deployment - Tier Learning concurrent probe cap 1/2/3/4 by surplus after leg-icon (<4k / >=4k / >=8k / >=12k, was 1/2/3 at <6k / >=6k / >=12k) so all 4 backup tiers can probe beside leg-icon; leg-icon may hold up to 2 open orders when free orbs + open leg-icon commitment >= 7,000 and up to 3 when >= 12,000 (qty stays <= 2 per leg-icon order, so up to 6 cards / ~15-16k orbs, leaving surplus for backup probes; always capped by unowned leg-icon levels minus copies already on order), leg-icon keeps first dibs while it still has a free slot; cancelling one of several identical open leg-icon orders is allowed only when every look-alike is an equally stale candidate (cancel interlock accepts only those verified ids); after a successful placement with >= 6,000 free orbs and another eligible leg-icon order / probe still waiting, the next Orders visit comes in 2-4 min instead of 10-20 min (visitOk hourly limit and in-visit human delays unchanged).
 // v13.5.0: cross-feature integration audit & polish — fixes Collection score NaN bug (uses ptsNow() instead of pack ID S.ptsCurrent), clears stale Collection filters in Deep Spare Quick-Sell before searching + early-aborts stuck No cards match loops, fixes aucBuyBackoff watch-and-wake to Math.min(wait, watch) (keeps intermediate Buy-now/shorter-window scans while landing inside 3–6 min snipe windows), fixes aucListedToday(now) ET day-key & cancelled/24h-yesterday overcounting, and polishes HUD KPI overflow + Auction Sniper live status row.
 // v13.3.5: auction sniper upgrades - watch-and-wake scheduling: a qualifying plain snipe (>= 1.35 pts/orb at the snipe floor, affordable with surplus above the strict open-order reserve) ending within the next 60 min schedules the next auction check inside its final 3-6 min (aucSnipeWatch returns the exact wake delay; aucBuyBackoff honours it on every empty scan, min gap 90 s); post-bid sleep 30-70 -> 8-15 min; bid window lower bound 90 s -> 30 s left (candidates, scan notes, pre-bid check, re-bid stop); snipe floor 1.30 -> 1.35; during buyWaitForCap, snipes allowed with real surplus above ordReserveStrict + reserve, from non-regen payouts (ending < 2 h) or regen orbs (>= 1.35, ending within 12 min); aucOrderKeep no longer holds orbs for hypothetical unopened non-Legendary-Icon orders while the expanded sniper is ON (only an eligible unopened leg-icon that beats the snipe's pts/orb); single-bid ceiling scales above 4,850 up to min(12,000, non-regen balance) when auction payouts allow; Copy Diag sniper line. Zero extra API calls.
@@ -216,7 +217,7 @@
       if (typeof window !== 'undefined' && window.__gdOpenerVersion) return String(window.__gdOpenerVersion);
       if (typeof GM_info !== 'undefined' && GM_info.script && GM_info.script.version) return String(GM_info.script.version);
     } catch (e) {}
-    return '13.5.1';
+    return '14.0.0';
   })();
   function fmtCheckTime(ts) {
     try { return new Date(ts).toLocaleTimeString('en-US', { timeZone: 'America/New_York', hour: 'numeric', minute: '2-digit' }); } catch (e) { return ''; }
@@ -3423,7 +3424,7 @@
     if (!S.colKnown || !Array.isArray(S.ownedCards) || S.colSuspect) return { ok: false, why: 'collection not ready', need: 0, target: tgt.target, r, bal };
     if (!dqsMineKnown()) return { ok: false, why: 'waiting on orders state', need: 0, target: tgt.target, r, bal };
     if (tgt.mode === 'leg-icon' && ordLegIconOpen()) return { ok: false, why: 'waiting on open leg-icon order', need: 0, target: tgt.target, r, bal };
-    if (tgt.mode !== 'leg-icon' && tboOpenOrders().length >= TBO_MAX_OPEN && ordRankSpecs(now).every((x) => ordOpenFor(x.sp))) return { ok: false, why: 'waiting on open high-EV orders', need: 0, target: tgt.target, r, bal };
+    if (tgt.mode !== 'leg-icon' && tboOpenOrders().length >= tboMaxOpen(now) && ordRankSpecs(now).every((x) => ordOpenFor(x.sp))) return { ok: false, why: 'waiting on open high-EV orders', need: 0, target: tgt.target, r, bal };
     if (!(r > 0)) return { ok: false, why: 'reinvestment rate unknown', need: 0, target: tgt.target, r: 0, bal };
     const day = dqsDay(now);
     if (day.sessions >= DQS_DAILY_MAX_SESSIONS) return { ok: false, why: 'daily session cap (' + day.sessions + '/' + DQS_DAILY_MAX_SESSIONS + ')', need: 0, target: tgt.target, r, bal };
@@ -5463,21 +5464,19 @@
   // the single decision function: {ok, why, marg, ppo, need, best}
   // v12.6.7 (David, Dec 17 6:13 PM): auction + Exchange buying wait for buy orders unless regen orbs are minutes from the 5,000 cap,
   // and never buy below BUY_FLOOR_PPO pts/orb (the cap sweep used to take anything above the ~0.40 pack floor; near the cap the gate fell to ~0.45).
+  const EX_NORMAL_FLOOR_PPO = 1.30;   // v14.0.0 (David): normal Exchange & Auction Buy-Now floor (protects normal & non-regen orbs for 1.30+ buy orders & 1.35+ snipes)
   const BUY_FLOOR_PPO = 0.70;
   function buyWaitForCap(now = Date.now()) { try { return !(mfCapImminent() || capSweepMode(now) || overflowRelaxActive(now)); } catch (_) { return true; } }
-  // ───── v13.2.1 overflow-regen relaxation (David: lower the aggressive pts/orb bar to ~0.8-1.2 "only for overflow regen orbs") ─────
-  // Active while regen orbs are near the 5,000 cap: starts at regen >= 4,600 (or during a cap sweep), stays on until regen <= 4,100.
+  // ───── v14.0.0 cap-scare / overflow-regen relaxation (David: 1.30/O normal; drop to 0.70/O only within 500 of the 5,000 regen cap) ─────
+  // Active while regen orbs are near the 5,000 cap: starts at regen >= 4,500 (or during a cap sweep), stays on until regen <= 4,000.
   // A relaxed purchase must be paid entirely from overflow regen orbs: no uncapped orbs (sales / claim) in the wallet, and
-  // price <= regen - 4,100, so regen never drops below the 4,100 line because of a relaxed buy. Never below 0.70 pts/orb (v13.2.2; was 0.80).
-  // v13.3.2 (David, Dec 18 2026): dynamic, self-adapting overflow-regen floor. Overflow-regen mode starts at regen >= 4,500 (500-orb
-  // ~25 min runway before the 5,000 cap; was 4,600) and stays on until regen <= 4,000 (was 4,100). The relaxed floor steps down
-  // 0.80 -> 0.72 -> 0.62 -> 0.50 with regen urgency / stuck time and follows the passively learned market depth, never below 0.50.
-  // OVF_FLOOR_PPO is kept as the Stage 0 base (0.80).
-  const OVF_FLOOR_PPO = 0.80, OVF_WAKE = 4500, OVF_SLEEP = 4000, OVF_HARD_MIN_PPO = 0.50;
+  // price <= regen - 4,000, so regen never drops below 4,000 because of a relaxed buy. Once regen <= 4,000, snaps back to 1.30/O.
+  // If stuck near the cap, dynamically steps down 0.70 -> 0.65 -> 0.58 -> 0.50 (hard min 0.50) using passive market-depth & ET-hour learning.
+  const OVF_FLOOR_PPO = 0.70, OVF_WAKE = 4500, OVF_SLEEP = 4000, OVF_HARD_MIN_PPO = 0.50;
   const OVF_STAGES = [
-    { base: 0.80, min: 0.65, regen: 4500, stuck: 0 },
-    { base: 0.72, min: 0.60, regen: 4700, stuck: 8 * 60e3 },
-    { base: 0.62, min: 0.55, regen: 4850, stuck: 15 * 60e3 },
+    { base: 0.70, min: 0.60, regen: 4500, stuck: 0 },
+    { base: 0.65, min: 0.55, regen: 4700, stuck: 8 * 60e3 },
+    { base: 0.58, min: 0.52, regen: 4850, stuck: 15 * 60e3 },
     { base: 0.50, min: 0.50, regen: 4940, stuck: 22 * 60e3 },
   ];
   const OVF_DEPTH_LS = 'gdao:ovf-depth:v1', OVF_DEPTH_WIN = 60 * 60e3, OVF_DEPTH_MAX = 60, OVF_DEPTH_MIN_SCANS = 6, OVF_DEPTH_GAP = 20e3;
@@ -5624,7 +5623,7 @@
     if (n) {
       const a = s.map((o) => o.b).sort((x, y) => x - y);
       p75 = a[Math.min(a.length - 1, Math.floor(0.75 * (a.length - 1) + 0.5))];
-      line = Math.max(OVF_HARD_MIN_PPO, Math.min(0.85, p75));
+      line = Math.max(OVF_HARD_MIN_PPO, Math.min(OVF_FLOOR_PPO, p75));
     }
     return { h, n, line, p75, fills: f.length, medWaitMs: ovfMedian(f.map((o) => Math.max(0, o.waitMs || 0))), medFillPpo: ovfMedian(f.map((o) => o.ppo || 0)) };
   }
@@ -5637,7 +5636,7 @@
     const a = obs.map((o) => o.b).sort((x, y) => x - y);
     const p75 = a[Math.min(a.length - 1, Math.floor(0.75 * (a.length - 1) + 0.5))];
     const rate = (th) => obs.filter((o) => o.b >= th - 1e-9).length / n;
-    return { line: Math.max(OVF_HARD_MIN_PPO, Math.min(0.85, p75)), n, p75, rates: { b80: rate(0.80), b70: rate(0.70), b60: rate(0.60), b50: rate(0.50) } };
+    return { line: Math.max(OVF_HARD_MIN_PPO, Math.min(OVF_FLOOR_PPO, p75)), n, p75, rates: { b80: rate(0.80), b70: rate(0.70), b60: rate(0.60), b50: rate(0.50) } };
   }
   function ovfStuckMs(now = Date.now()) {
     if (!S.ovfRelaxOn || !(S.ovfOnAt > 0)) return 0;
@@ -5672,7 +5671,7 @@
       const pct = (x) => Math.round(x * 100) + '%';
       const r = L.rates;
       const buys = ovfDepthMem().buys.length;
-      return `Overflow Floor: ${ovfDynamicFloor(now).toFixed(2)} pts/o (stage ${st}, hard min 0.50) | overflow ${on ? 'ACTIVE' : 'off'} (on >= ${OVF_WAKE}, off <= ${OVF_SLEEP}) | regen ${rb != null ? Math.round(rb).toLocaleString() : '?'} | stuck ${Math.round(ovfStuckMs(now) / 60e3)}m | learned depth ${L.line != null ? L.line.toFixed(2) : '-'} (${L.n} scans/60m)`
+      return `Ex/BN Floors: normal ${EX_NORMAL_FLOOR_PPO.toFixed(2)} pts/o | overflow ${ovfDynamicFloor(now).toFixed(2)} pts/o (base ${OVF_FLOOR_PPO.toFixed(2)}, stage ${st}, hard min 0.50) | overflow ${on ? 'ACTIVE' : 'off'} (on >= ${OVF_WAKE}, off <= ${OVF_SLEEP}) | regen ${rb != null ? Math.round(rb).toLocaleString() : '?'} | stuck ${Math.round(ovfStuckMs(now) / 60e3)}m | learned depth ${L.line != null ? L.line.toFixed(2) : '-'} (${L.n} scans/60m)`
         + (r ? ` | scans >=0.80 ${pct(r.b80)}, >=0.70 ${pct(r.b70)}, >=0.60 ${pct(r.b60)}, >=0.50 ${pct(r.b50)}` : '') + ` | overflow buys recorded ${buys} | overflow budget ${Math.round(overflowRelaxBudget()).toLocaleString()}o`;
     } catch (e) { return 'Overflow Floor: ?'; }
   }
@@ -5696,21 +5695,21 @@
   function mktEval(e, price, now = Date.now(), opt = {}) {
     const no = (why) => ({ ok: false, why });
     if (!e) return no('no listing');
-    if (buyWaitForCap(now)) return no(BUY_WAIT_WHY);   // v12.6.7
     const best = mktBestPts(); if (!(best > 0)) return no('best pack rate unknown');
     if (!S.colKnown || !S.own) return no('collection unknown');
     if (!(S.colAt > 0) || now - S.colAt > MKT_COL_MAX_AGE) return no('collection data stale');
     if (!(e.at > 0) || now - e.at > MKT_LIST_MAX_AGE) return no('listing stale');
     if (!(price > 0) || !isFinite(price)) return no('price unknown');
     const marg = mktValue(e); if (marg == null) return no('marginal points unknown');
-    const holdT = !!S.tgt && S.tgt.item === e.item;   // v10.6.1: 8% hysteresis once a save is armed (still >= 1.05 x best pack)
-    const sw = capSweepMode(now);   // v12.6: the cap sweep takes any instant deal beating the pack floor (regen at the cap is otherwise lost)
+    const holdT = !!S.tgt && S.tgt.item === e.item;   // v10.6.1: 8% hysteresis once a save is armed (still >= 1.30/O normal floor)
+    const sw = capSweepMode(now);
     const ppo = marg / price;
-    let need = Math.max(BUY_FLOOR_PPO, sw ? capSweepNeed(best) : mktNeedPpo(best) * (holdT ? 0.92 : 1));   // v12.6.7 floor
-    const relaxed = !opt.arm && overflowRelaxOk(price, now);   // v13.2.1
-    if (relaxed) need = Math.max(OVF_HARD_MIN_PPO, ovfDynamicFloor(now));   // v13.3.2 dynamic overflow floor (>= 0.50)
+    const relaxed = !opt.arm && overflowRelaxOk(price, now);   // v13.2.1 / v14.0.0: pure regen overflow >= 4,500 (until <= 4,000), no non-regen orbs
+    let need = relaxed
+      ? Math.max(OVF_HARD_MIN_PPO, ovfDynamicFloor(now))       // v14.0.0: cap-scare drops Exchange & Auction Buy-Now to 0.70/O (dynamic >= 0.50 if stuck)
+      : Math.max(EX_NORMAL_FLOOR_PPO, mktNeedPpo(best) * (holdT ? 0.92 : 1));   // v14.0.0: normal mode & non-regen wallet strictly >= 1.30/O
     const r = { marg, ppo, need, best };
-    if (!(ppo >= need)) return { ...r, ok: false, why: ppo.toFixed(2) + ' pts/orb < ' + need.toFixed(2) + ' needed' };
+    if (!(ppo >= need)) return { ...r, ok: false, why: ppo.toFixed(2) + ' pts/orb < ' + need.toFixed(2) + ' needed' + (relaxed ? ' (cap-scare)' : ' (normal 1.30 floor)') };
     r.relaxed = relaxed;
     const pmax = mktPerBuyMax(); if (price > pmax) return { ...r, ok: false, why: 'price ' + price + ' > ' + pmax + ' per card' + (pmax > MKT_PER_BUY_MAX ? ' (6,000 + sale/claim orbs)' : '') };
     const d = mktDay();
@@ -5731,7 +5730,7 @@
     return { ...r, ok: true, why: 'ok' };
   }
   // highest price that still passes the points rule
-  function mktCeiling(e) { const best = mktBestPts(), m = mktValue(e); return best > 0 && m != null ? m / mktNeedPpo(best) : 0; }
+  function mktCeiling(e) { const best = mktBestPts(), m = mktValue(e); return best > 0 && m != null ? m / Math.max(EX_NORMAL_FLOOR_PPO, mktNeedPpo(best)) : 0; }
   function marketCandidates() {
     const m = S.mkt; if (!m || !S.colKnown) return [];
     const out = [];
@@ -5864,7 +5863,7 @@
   async function maybeMarket() {
     const now = Date.now();
     if (!cfg.market) return 0;
-    if (buyWaitForCap(now)) { if (!S.exWaitNoteAt || now - S.exWaitNoteAt > 10 * 60e3) { S.exWaitNoteAt = now; mktNote('Exchange paused: ' + BUY_WAIT_WHY); } S.mktNextAt = now + rnd(8, 16) * 60e3; return 0; }   // v12.6.7
+    if (buyWaitForCap(now) && !marketCandidates().length) { if (!S.exWaitNoteAt || now - S.exWaitNoteAt > 10 * 60e3) { S.exWaitNoteAt = now; mktNote('Exchange paused: no >= 1.30/O listing (' + BUY_WAIT_WHY + ')'); } S.mktNextAt = now + rnd(8, 16) * 60e3; return 0; }   // v12.6.7 / v14.0.0
     { const xs = exLegIconSkip(now); if (xs) { if (!S.exSkipNoteAt || now - S.exSkipNoteAt > 10 * 60e3) { S.exSkipNoteAt = now; mktNote(xs); } return 0; } }
     tgtCheck(now);
     if (restWithin(0, now)) return 0;   // v10.4/10.5: no visits during the nightly rest (an armed save just carries over)
@@ -6034,15 +6033,17 @@
   const ORD_MIX_LS = 'gdao:ordmix:v1';
   const ORD_HIGH_EV_PPO = 1.48;
   const TBO_LS = 'gdao:tbo:v1';
-  const TBO_MAX_OPEN = 3;                 // stealth cap: max 3 concurrent targeted single-card orders
+  const TBO_PROOF_LS = 'gdao:tboproof:v1'; // v13.6.0: prove-it-first fill telemetry (placed, fills, orbs, pts, realized pts/orb)
+  const TBO_SIDE_MAX_OPEN = 1;            // v13.6.0: side-task pilot cap (max 1 open targeted order while core leg-icon / Tier Learning is active)
+  const TBO_MAX_OPEN = 3;                 // full cap only when core (generic leg-icon + Tier Learning) is exhausted
   const TBO_DAY_MAX = 15;                 // stealth cap: max 15 targeted placements per ET day
   const TBO_GAP_MS = [4 * 60e3, 12 * 60e3]; // 4-12 min randomized spacing between placements
   const TBO_STALE_MS = 6 * 3600e3;        // rotate stale unfilled targeted order after 6h
   const TBO_CB_MAX_FAILS = 3;
   const TBO_CB_PAUSE_MS = 45 * 60e3;
-  const TBO_TIER_A_MIN_PPO = 1.35;        // Extreme leg-icon on owned levels (max ~3,000 orbs)
-  const TBO_TIER_B_MIN_PPO = 1.40;        // Easy & Medium 1.48+ target pool (strict >= 1.40 floor)
-  const TBO_TIER_C_MIN_PPO = 1.18;        // Lower cascade only when Tier A & B are exhausted
+  const TBO_TIER_A_MIN_PPO = 1.35;        // Priority A: owned Extreme Legendary levels missing icon (max ~3,000 orbs)
+  const TBO_TIER_B_MIN_PPO = 1.25;        // Priority B: owned Easy & Medium Legendary levels missing full-art, foil, or std
+  const TBO_TIER_C_MIN_PPO = 1.18;        // Lower cascade only when Priority A & B are exhausted
   const AUC_SNIPE_MIN_PPO = 1.35;         // Expanded unowned auction sniper floor (v13.3.5: 1.30 -> 1.35)
   const AUC_BID_MIN_LEFT = 30e3;          // v13.3.5: bid / re-bid only while > 30 s remain (was 90 s for candidates)
   const AUC_WATCH_HORIZON = 60 * 60e3;    // v13.3.5: watch qualifying snipes ending within the next 60 min
@@ -6243,8 +6244,10 @@
     const a = tboNormMods(mods);
     return a.length ? a.map((m) => TBO_MOD_LABEL[m] || m).join(' + ') : 'Standard';
   }
-  function tboPrintKey(key, rarity, mods) {
-    return String(key) + '|' + String(rarity || '') + '|' + tboComboOf(mods);
+  // v13.6.0: exact GachaGD print key matching printKey(c) duplicate-decay grouping (key:rarity:mods:signedRun)
+  function tboPrintKey(key, rarity, mods, signedRun = '-') {
+    const sr = signedRun == null || signedRun === '' ? '-' : String(signedRun);
+    return String(key) + ':' + String(rarity || '') + ':' + tboComboOf(mods) + ':' + sr;
   }
   function tboItemKey(key, mods, series = 1) {
     return 'plain|' + String(key) + '|' + tboComboOf(mods) + '|' + (Number(series) > 0 ? Number(series) : 1);
@@ -6254,17 +6257,13 @@
     if (d === 'Easy' || d === 'Medium') return 'easy-medium';
     if (d === 'Hard' || d === 'Insane') return 'hard-insane';
     if (d === 'Extreme') return 'extreme';
-    return '';
+    return 'any';
   }
   function tboQuickFloor(rarity, mods, diff) {
     const q = sellPrice({ rarity, modifiers: tboNormMods(mods), difficulty: diff || 'Extreme' }) || 0;
-    let p = Math.max(1, Math.round(q) + 1);
-    while (p - ordFee(p) <= q) p++;
-    return p;
+    return q > 0 ? q + 1 : 2;
   }
-
   // v13.2.1: is an open targeted (single-card) order a Legendary Icon? An unreadable order counts as NOT leg-icon, so it is kept.
-  // rarity of a level key from the pack card lists (S.contents); '' when unknown or ambiguous
   function tboRarityOfKey(key) {
     try {
       if (key == null || !S.contents) return '';
@@ -6295,12 +6294,13 @@
     const set = new Set();
     for (const o of tboOpenOrders(m)) {
       const pr = mktParseItem(o.item, o.card);
-      const rarity = (o.card && o.card.rarity) || (pr && pr.rarity) || '';
+      let rarity = (o.card && o.card.rarity) || (pr && pr.rarity) || '';
       const key = (o.card && o.card.key != null ? String(o.card.key) : '') || (pr && pr.key ? String(pr.key) : String(o.item).split('|')[1] || '');
+      if (!rarity && key) rarity = tboRarityOfKey(key);
       const mods = (o.card && Array.isArray(o.card.modifiers) ? o.card.modifiers : null) || (pr && pr.mods) || (String(o.item).split('|')[2] ? String(o.item).split('|')[2].split('+') : []);
       if (key) {
         set.add(String(o.item));
-        if (rarity) set.add(tboPrintKey(key, rarity, mods));
+        if (rarity) set.add(tboPrintKey(key, rarity, mods, '-'));
         set.add(String(key) + '|' + tboComboOf(mods));
       }
     }
@@ -6319,45 +6319,259 @@
     const ownedPrints = new Set();
     const ownedLevels = new Set();
     const extremeLegLevels = new Map();
+    const emLegLevels = new Map();
     for (const c of arr) {
       if (!c || c.key == null || !c.rarity) continue;
-      if (c.signature || c.misprint || c.artistCopy || c.valueless) continue;
-      const mods = Array.isArray(c.modifiers) ? c.modifiers : [];
-      if (mods.includes('special') || mods.includes('vintage')) continue;
+      if (c.valueless) continue;
       const k = String(c.key);
       ownedLevels.add(k);
-      ownedPrints.add(tboPrintKey(k, c.rarity, mods));
-      if (c.rarity === 'legendary' && (c.difficulty === 'Extreme' || (c.pulledFrom && /extreme/i.test(String(c.pulledFrom.id || ''))))) {
-        if (!extremeLegLevels.has(k)) extremeLegLevels.set(k, { key: k, name: c.name || k, difficulty: 'Extreme' });
+      if (c.signature || c.misprint || c.artistCopy) {
+        ownedPrints.add(printKey(c));
+        continue;
+      }
+      const mods = Array.isArray(c.modifiers) ? c.modifiers : [];
+      if (mods.includes('special') || mods.includes('vintage')) {
+        ownedPrints.add(printKey(c));
+        continue;
+      }
+      ownedPrints.add(tboPrintKey(k, c.rarity, mods, '-'));
+      if (c.rarity === 'legendary') {
+        const diff = String(c.difficulty || '');
+        const pf = c.pulledFrom ? String(c.pulledFrom.id || '') : '';
+        if (diff === 'Extreme' || /extreme|list[-_]?demon/i.test(pf)) {
+          if (!extremeLegLevels.has(k)) extremeLegLevels.set(k, { key: k, name: c.name || k, difficulty: 'Extreme' });
+        } else if (diff === 'Easy' || diff === 'Medium' || /easy[-_]?med/i.test(pf)) {
+          if (!emLegLevels.has(k)) emLegLevels.set(k, { key: k, name: c.name || k, difficulty: diff === 'Medium' ? 'Medium' : 'Easy' });
+        }
       }
     }
     if (S.verCount && typeof S.verCount.forEach === 'function') {
       S.verCount.forEach((cnt, vk) => {
         if (cnt > 0 && typeof vk === 'string') {
-          const parts = vk.split('|');
-          if (parts.length >= 3) ownedPrints.add(tboPrintKey(parts[0], parts[1], parts[2] ? parts[2].split('+') : []));
+          if (vk.includes(':')) {
+            ownedPrints.add(vk);
+          } else if (vk.includes('|')) {
+            const parts = vk.split('|');
+            if (parts.length >= 3) ownedPrints.add(tboPrintKey(parts[0], parts[1], parts[2] ? parts[2].split('+') : [], '-'));
+          }
         }
       });
     }
-    return { ownedPrints, ownedLevels, extremeLegLevels };
+    if (S.own && S.own.groups && typeof S.own.groups.forEach === 'function') {
+      S.own.groups.forEach((vals, pk) => {
+        if (Array.isArray(vals) && vals.length > 0 && typeof pk === 'string') ownedPrints.add(pk);
+      });
+    }
+    return { ownedPrints, ownedLevels, extremeLegLevels, emLegLevels };
   }
 
+  // v13.6.0: Priority A (>=1.35/O owned Extreme Leg missing icon) -> Priority B (>=1.25/O owned E&M Leg missing FA/foil/std); em-leg-golden retired (0 supply)
   const TBO_TARGET_BIDS = {
-    'extreme|legendary|icon': { target: 2700, maxBid: 3000, minPpo: TBO_TIER_A_MIN_PPO, tier: 'A' },
-    'easy-medium|legendary|golden': { target: 420, maxBid: 500, minPpo: TBO_TIER_B_MIN_PPO, tier: 'B' },
-    'easy-medium|legendary|foil': { target: 525, maxBid: 590, minPpo: TBO_TIER_B_MIN_PPO, tier: 'B' },
-    'easy-medium|legendary|full-art': { target: 625, maxBid: 685, minPpo: TBO_TIER_B_MIN_PPO, tier: 'B' },
-    'easy-medium|mythic|foil': { target: 2250, maxBid: 2380, minPpo: TBO_TIER_B_MIN_PPO, tier: 'B' },
-    'easy-medium|mythic|full-art': { target: 2675, maxBid: 2750, minPpo: TBO_TIER_B_MIN_PPO, tier: 'B' },
-    'easy-medium|legendary|': { target: 155, maxBid: 168, minPpo: TBO_TIER_B_MIN_PPO, tier: 'B' },
-    'easy-medium|mythic|': { target: 801, maxBid: 845, minPpo: TBO_TIER_C_MIN_PPO, tier: 'C' },
-    'hard-insane|mythic|': { target: 801, maxBid: 845, minPpo: TBO_TIER_C_MIN_PPO, tier: 'C' },
-    'hard-insane|legendary|': { target: 205, maxBid: 211, minPpo: TBO_TIER_C_MIN_PPO, tier: 'C' },
+    'extreme|legendary|icon': { target: 2700, maxBid: 3000, minPpo: TBO_TIER_A_MIN_PPO, tier: 'A', refSpecId: 'leg-icon' },
+    'easy-medium|legendary|full-art': { target: 655, maxBid: 800, minPpo: TBO_TIER_B_MIN_PPO, tier: 'B', refSpecId: 'em-leg-fa' },
+    'easy-medium|legendary|foil': { target: 570, maxBid: 705, minPpo: TBO_TIER_B_MIN_PPO, tier: 'B', refSpecId: 'em-leg-holo' },
+    'easy-medium|legendary|': { target: 155, maxBid: 195, minPpo: TBO_TIER_B_MIN_PPO, tier: 'B', refSpecId: 'em-leg-std' },
+    'easy-medium|mythic|foil': { target: 2250, maxBid: 2380, minPpo: TBO_TIER_C_MIN_PPO, tier: 'C', refSpecId: 'em-myth-holo' },
+    'easy-medium|mythic|full-art': { target: 2675, maxBid: 2750, minPpo: TBO_TIER_C_MIN_PPO, tier: 'C', refSpecId: 'em-myth-fa' },
+    'easy-medium|mythic|': { target: 801, maxBid: 845, minPpo: TBO_TIER_C_MIN_PPO, tier: 'C', refSpecId: 'em-myth-std' },
+    'hard-insane|mythic|': { target: 801, maxBid: 845, minPpo: TBO_TIER_C_MIN_PPO, tier: 'C', refSpecId: 'hi-myth-std' },
+    'hard-insane|legendary|': { target: 205, maxBid: 211, minPpo: TBO_TIER_C_MIN_PPO, tier: 'C', refSpecId: 'hi-leg-std' },
   };
+
+  // ───── v13.6.0: Prove-It-First Pilot Mode (Main Core Priority + Proof Telemetry) ─────
+  function tboProofMem() {
+    if (!S.tboProofV) {
+      let v = null;
+      try { v = JSON.parse(localStorage.getItem(TBO_PROOF_LS) || 'null'); } catch (_) {}
+      S.tboProofV = v && typeof v === 'object' ? v : {};
+    }
+    const v = S.tboProofV;
+    if (!v.orders || typeof v.orders !== 'object') v.orders = {};
+    if (!Array.isArray(v.pending)) v.pending = [];
+    if (!Array.isArray(v.fills)) v.fills = [];
+    if (!(v.placed >= 0)) v.placed = 0;
+    if (!(v.filledCount >= 0)) v.filledCount = 0;
+    if (!(v.orbsSpent >= 0)) v.orbsSpent = 0;
+    if (!(v.ptsGained >= 0)) v.ptsGained = 0;
+    return v;
+  }
+  function tboProofSave() { try { localStorage.setItem(TBO_PROOF_LS, JSON.stringify(tboProofMem())); } catch (_) {} }
+  function tboProofRecordFill(meta, cost, df, now = Date.now()) {
+    const v = tboProofMem();
+    const n = Math.max(1, Number(df) || 1);
+    const orbs = Math.max(0, Number(cost) || 0);
+    const pts = Math.max(0, Number(meta && meta.pts) || 0) * n;
+    v.filledCount = (v.filledCount || 0) + n;
+    v.orbsSpent = (v.orbsSpent || 0) + orbs;
+    v.ptsGained = (v.ptsGained || 0) + pts;
+    v.fills.push({
+      ts: now,
+      id: meta && meta.id != null ? String(meta.id) : null,
+      item: meta && meta.item || '',
+      printKey: meta && meta.printKey || '',
+      tier: meta && meta.tier || '',
+      price: orbs,
+      pts,
+      ppo: orbs > 0 ? pts / orbs : 0,
+    });
+    if (v.fills.length > 50) v.fills = v.fills.slice(-50);
+    tboProofSave();
+  }
+  function tboProofOnPlaced(cand, resJson, now = Date.now()) {
+    const v = tboProofMem();
+    v.placed = (v.placed || 0) + 1;
+    const filledNow = resJson && Number(resJson.filled) > 0 ? Number(resJson.filled) : 0;
+    const oid = resJson && (resJson.id ?? resJson.orderId ?? (resJson.order && resJson.order.id));
+    if (filledNow >= 1) {
+      const paid = (resJson && Number(resJson.avgPrice || resJson.fillPrice || resJson.price)) || cand.price;
+      tboProofRecordFill({ id: oid, item: cand.item, printKey: cand.printKey, tier: cand.tier, pts: cand.pts }, paid * filledNow, filledNow, now);
+      return;
+    }
+    const rec = { item: cand.item, printKey: cand.printKey, name: cand.name, rarity: cand.rarity, combo: cand.combo, tier: cand.tier, price: cand.price, pts: cand.pts, placedAt: now, countedFill: 0 };
+    if (oid != null) v.orders[String(oid)] = rec;
+    else v.pending.push(rec);
+    tboProofSave();
+  }
+  function tboSyncMine(j, now = Date.now()) {
+    if (!j || j.bad) return;
+    const v = tboProofMem();
+    const openArr = Array.isArray(j.open) ? j.open : [];
+    const closedArr = Array.isArray(j.closed) ? j.closed : [];
+    const all = [...openArr, ...closedArr];
+    let dirty = false;
+    if (v.pending.length) {
+      const keep = [];
+      for (const p of v.pending) {
+        if (!p || now - p.placedAt > 30 * 60e3) { dirty = true; continue; }
+        const match = all.find((o) => o && o.side === 'buy' && !ordSpecOf(o) && o.id != null && !v.orders[String(o.id)] && String(o.item || '') === String(p.item) && Number(o.price) === Number(p.price));
+        if (match) {
+          v.orders[String(match.id)] = { ...p, countedFill: 0 };
+          dirty = true;
+        } else {
+          keep.push(p);
+        }
+      }
+      v.pending = keep;
+    }
+    const openById = new Map(openArr.filter((o) => o && o.id != null).map((o) => [String(o.id), o]));
+    const closedById = new Map(closedArr.filter((o) => o && o.id != null).map((o) => [String(o.id), o]));
+    for (const [id, tr] of Object.entries(v.orders)) {
+      const o = openById.get(id) || closedById.get(id);
+      if (!o) {
+        if (now - (tr.placedAt || 0) > 24 * 3600e3) { delete v.orders[id]; dirty = true; }
+        continue;
+      }
+      const filled = Math.max(0, Number(o.filled) || 0);
+      const prev = Math.max(0, Number(tr.countedFill) || 0);
+      if (filled > prev) {
+        const df = filled - prev;
+        const unit = Number(o.avgPrice || o.fillPrice || o.price) || tr.price || 0;
+        tboProofRecordFill({ id, item: tr.item, printKey: tr.printKey, tier: tr.tier, pts: tr.pts }, unit * df, df, now);
+        tr.countedFill = filled;
+        dirty = true;
+      }
+      const qty = Number(o.qty) || 1;
+      if (closedById.has(id) || filled >= qty) {
+        delete v.orders[id];
+        dirty = true;
+      }
+    }
+    if (dirty) tboProofSave();
+  }
+  function tboProofStats() {
+    const v = tboProofMem();
+    const orbs = Math.round(v.orbsSpent || 0);
+    const pts = Math.round(v.ptsGained || 0);
+    return {
+      placed: v.placed || 0,
+      fills: v.filledCount || 0,
+      orbsSpent: orbs,
+      ptsGained: pts,
+      realizedPpo: orbs > 0 ? pts / orbs : null,
+      openTracked: Object.keys(v.orders || {}).length,
+    };
+  }
+  // Core (generic leg-icon + active Tier Learning probes) is active whenever unowned leg-icon levels remain (or unknown)
+  // OR Tier Learning has an open probe or any active ungraduated tier in TL_WHITELIST.
+  function tboCoreActive(now = Date.now()) {
+    try {
+      if (cfg.orders === false) return false;
+      const liLeft = ordLegIconLeft();
+      if (liLeft === null || liLeft > 0) return true;
+      if (tierLearnOn()) {
+        if (tlOpenProbes(now).length > 0) return true;
+        for (const id of TL_WHITELIST) {
+          const sp = ORD_SPECS.find((x) => x.id === id);
+          if (!sp) continue;
+          if (ordEmStdBlocked(sp) || ordSpecLeft(sp) === 0) continue;
+          const t = tlTier(id);
+          if (t.status === 'consistent') continue;
+          if (t.status === 'floor-miss' && now < (t.deadUntil || 0)) continue;
+          return true;
+        }
+      }
+      return false;
+    } catch (_) { return true; }
+  }
+  function tboMaxOpen(now = Date.now()) {
+    return tboCoreActive(now) ? TBO_SIDE_MAX_OPEN : TBO_MAX_OPEN;
+  }
+  // Returns a non-empty reason whenever the Main Core (generic leg-icon or active Tier Learning probes)
+  // has pending work that must run first — ensuring Targeted Print Sweeper never displaces or delays core orders.
+  function tboCorePendingWhy(now = Date.now()) {
+    try {
+      if (cfg.orders === false) return '';
+      if (legIconReserve(now) > 0) return 'core priority: generic leg-icon needs first slot';
+      if (ordLiWantsMore(now)) return 'core priority: generic leg-icon wants another slot';
+      if (tierLearnOn()) {
+        const pr = tlPickProbe(now);
+        if (pr && pr.sp) return 'core priority: Tier Learning probe ready (' + pr.sp.id + ')';
+      }
+      return '';
+    } catch (_) { return ''; }
+  }
+  // Orbs held back for the Main Core (generic leg-icon + remaining active Tier Learning probe slots)
+  // on top of ordReserveStrict (already-open orders). Targeted Print Sweeper only spends surplus above this.
+  function tboCoreReserve(now = Date.now()) {
+    try {
+      if (cfg.orders === false) return 0;
+      let res = legIconReserve(now);
+      const li = ORD_SPECS.find((q) => q.id === 'leg-icon');
+      if (li && ordLiWantsMore(now)) {
+        const fp = ordFillPrice(li, now);
+        if (fp > 0) res += fp;
+      }
+      if (tierLearnOn()) {
+        const free = ordFreeBal();
+        const freeAfter = free == null ? 0 : Math.max(0, free - res - ordKeep());
+        const remSlots = Math.max(0, tlMaxOpenProbes(freeAfter) - tlOpenProbes(now).length);
+        if (remSlots > 0) {
+          const prices = [];
+          for (const id of TL_WHITELIST) {
+            const sp = ORD_SPECS.find((x) => x.id === id);
+            if (!sp || tlSpecBusy(sp, now) || ordEmStdBlocked(sp) || ordSpecLeft(sp) === 0 || ordCool(sp, now)) continue;
+            const t = tlTier(id);
+            if (t.status === 'consistent') continue;
+            if (t.status === 'floor-miss' && now < (t.deadUntil || 0)) continue;
+            const pp = tlProbePrice(sp, now);
+            if (pp > 0) prices.push(pp);
+          }
+          prices.sort((a, b) => b - a);
+          for (let i = 0; i < Math.min(remSlots, prices.length); i++) res += prices[i];
+        }
+      }
+      return res;
+    } catch (_) { return 0; }
+  }
+  function tboSurplusBal(now = Date.now()) {
+    const free = ordFreeBal();
+    if (free == null) return null;
+    return Math.max(0, free - ordKeep() - tboCoreReserve(now));
+  }
 
   function tboPlanCandidates(now = Date.now(), opts = {}) {
     if (!opts.cards && (!S.colKnown || !Array.isArray(S.ownedCards))) return [];
-    const { ownedPrints, ownedLevels, extremeLegLevels } = tboOwnershipSets(opts.cards || null);
+    const { ownedPrints, ownedLevels, extremeLegLevels, emLegLevels } = tboOwnershipSets(opts.cards || null);
     const openPrints = opts.openPrints || tboOpenPrintSet(opts.mine || null);
     const seen = new Set();
     const out = [];
@@ -6366,9 +6580,12 @@
       if (!key || !name || !rarity) return;
       const k = String(key);
       if (k === AUC_NEVER_KEY) return;
+      // v13.6.0: strictly ONLY target prints on ALREADY-OWNED levels so Targeted Print Sweeper
+      // NEVER steals or duplicates an unowned level chased by generic leg-icon or generic Easy/Medium orders.
+      if (!ownedLevels.has(k)) return;
       const norm = tboNormMods(mods);
       const combo = norm.join('+');
-      const pk = tboPrintKey(k, rarity, norm);
+      const pk = tboPrintKey(k, rarity, norm, '-');
       if (seen.has(pk)) return;
       if (ownedPrints.has(pk)) return;
       const item = tboItemKey(k, norm, 1);
@@ -6377,10 +6594,6 @@
       const bucket = dTier + '|' + rarity + '|' + combo;
       const rule = TBO_TARGET_BIDS[bucket];
       if (!rule) return;
-      if (rule.tier === 'A' && !ownedLevels.has(k) && (opts.genericLegIconLeft != null ? opts.genericLegIconLeft : ordLegIconLeft()) > 0) return;
-      // Preserve unowned Easy & Medium Legendary levels for higher-point foil/full-art/golden:
-      // targeted easy-medium leg-std is only proposed on levels ALREADY owned in another version (or when emLeft === 0).
-      if (bucket === 'easy-medium|legendary|' && !ownedLevels.has(k) && ordEmStdBlocked({ protectSetLevels: true })) return;
 
       const pts = copyScore({ rarity, modifiers: norm });
       if (!(pts > 0)) return;
@@ -6391,7 +6604,19 @@
 
       const obsTop = marketMeta && Number(marketMeta.topBid) > 0 ? Math.round(Number(marketMeta.topBid)) + 1 : 0;
       const obsSold = marketMeta && Number(marketMeta.sold) > 0 ? Math.round(Number(marketMeta.sold) * 0.92) : 0;
+      let refAnchor = 0;
+      if (rule.refSpecId) {
+        try {
+          const refSp = ORD_SPECS.find((q) => q.id === rule.refSpecId);
+          const x = refSp ? tlExchangeAsk(refSp, now) : null;
+          if (x && x.ref > 0) {
+            const floorBid = Math.max(qsFloor, obsTop);
+            refAnchor = Math.min(Math.floor(x.ref * TL_ASK_DISC), Math.round(floorBid + TL_ASK_MID_K * (x.ref - floorBid)));
+          }
+        } catch (_) {}
+      }
       let price = Math.max(qsFloor, obsTop, rule.target);
+      if (refAnchor >= qsFloor && refAnchor < price && obsTop <= refAnchor) price = Math.max(qsFloor, obsTop, refAnchor);
       if (obsSold >= qsFloor && obsSold < price && obsTop <= obsSold) price = Math.max(qsFloor, obsTop, obsSold);
       if (price > maxBid) price = maxBid;
       if (price < qsFloor) return;
@@ -6424,6 +6649,9 @@
     for (const lv of extremeLegLevels.values()) {
       addCand(lv.key, lv.name, 'legendary', ['icon'], 'Extreme');
     }
+    for (const lv of emLegLevels.values()) {
+      for (const m of [['full-art'], ['foil'], []]) addCand(lv.key, lv.name, 'legendary', m, lv.difficulty);
+    }
 
     const mktItems = Array.isArray(opts.marketItems)
       ? opts.marketItems
@@ -6443,7 +6671,7 @@
         addCand(key, name, 'legendary', ['icon'], 'Extreme', { volume: e.volume });
       }
       if (tboDiffTier(diff) === 'easy-medium' && rarity === 'legendary') {
-        for (const m of [['golden'], ['foil'], ['full-art'], []]) addCand(key, name, 'legendary', m, diff, { volume: e.volume });
+        for (const m of [['full-art'], ['foil'], []]) addCand(key, name, 'legendary', m, diff, { volume: e.volume });
       } else if (tboDiffTier(diff) === 'easy-medium' && rarity === 'mythic') {
         for (const m of [['foil'], ['full-art'], []]) addCand(key, name, 'mythic', m, diff, { volume: e.volume });
       }
@@ -6465,7 +6693,7 @@
             if (diff === 'Extreme' && rar === 'legendary') {
               addCand(k, nm, 'legendary', ['icon'], 'Extreme');
             } else if (diff === 'Easy' && rar === 'legendary') {
-              for (const m of [['golden'], ['foil'], ['full-art'], []]) addCand(k, nm, 'legendary', m, 'Easy');
+              for (const m of [['full-art'], ['foil'], []]) addCand(k, nm, 'legendary', m, 'Easy');
             } else if (diff === 'Easy' && rar === 'mythic') {
               for (const m of [['foil'], ['full-art'], []]) addCand(k, nm, 'mythic', m, 'Easy');
             } else if (diff === 'Hard') {
@@ -6476,28 +6704,28 @@
       }
     }
 
-    if (legIconOnlyOn()) {   // v13.2.1: Legendary Icon only - targeted orders only on Legendary Icon prints
+    if (legIconOnlyOn() && !tierLearnOn()) {
       for (let i = out.length - 1; i >= 0; i--) if (!(out[i].rarity === 'legendary' && out[i].combo === 'icon')) out.splice(i, 1);
     }
-    const hasHigh = out.some((x) => x.ppo >= ORD_HIGH_EV_PPO && (x.tier === 'A' || x.tier === 'B'));
     const hasAB = out.some((x) => x.tier === 'A' || x.tier === 'B');
-    const filtered = opts.includeTierC ? out : (hasAB ? out.filter((x) => x.tier === 'A' || (x.tier === 'B' && x.ppo >= ORD_HIGH_EV_PPO)) : out);
+    const filtered = opts.includeTierC ? out : (hasAB ? out.filter((x) => x.tier === 'A' || x.tier === 'B') : out);
     const rankTier = { A: 0, B: 1, C: 2 };
     filtered.sort((a, b) => (rankTier[a.tier] - rankTier[b.tier]) || (b.ppo - a.ppo) || (b.volume - a.volume) || (b.pts - a.pts));
     return filtered;
   }
 
-  // EV-weighted randomized selection across eligible targeted buckets (non-deterministic across draws/days,
-  // never drops below 1.48 while 1.48+ candidates exist).
+  // EV-weighted randomized selection across eligible targeted buckets:
+  // Priority A (>=1.35/O owned Extreme Leg missing icon) strictly before Priority B (>=1.25/O owned E&M Leg missing FA/foil/std).
   function tboMixPick(cands, maxSpend = Infinity, now = Date.now(), rng = Math.random) {
-    let afford = (cands || []).filter((c) => c && c.qty === 1 && c.price <= maxSpend && (!legIconOnlyOn() || (c.rarity === 'legendary' && c.combo === 'icon')));   // v13.2.1
-    if (!legIconOnlyOn()) {   // v13.2.3: fishing caps + leg-icon first dibs for targeted non-leg-icon orders; targeted leg-icon preferred while leg-icon is due
+    const allowB = !legIconOnlyOn() || tierLearnOn();
+    let afford = (cands || []).filter((c) => c && c.qty === 1 && c.price <= maxSpend && (allowB || tboCandIsLegIcon(c)));
+    if (!legIconOnlyOn() && !tierLearnOn()) {
       afford = afford.filter((c) => tboCandIsLegIcon(c) || !fishBlockWhy(c.price, now));
-      if (legIconReserve(now) > 0 && afford.some(tboCandIsLegIcon)) afford = afford.filter(tboCandIsLegIcon);
     }
     if (!afford.length) return null;
-    const high = afford.filter((c) => c.ppo >= ORD_HIGH_EV_PPO && c.tier !== 'C');
-    const pool = high.length ? high : afford;
+    const tierA = afford.filter((c) => c.tier === 'A');
+    const tierB = afford.filter((c) => c.tier === 'B');
+    const pool = tierA.length ? tierA : (tierB.length ? tierB : afford);
     const byBucket = new Map();
     for (const c of pool) {
       const bk = c.bucket || (c.setTier + '|' + c.rarity + '|' + c.combo);
@@ -6514,7 +6742,6 @@
     const sum = weights.reduce((a, b) => a + b, 0);
     let r = rng() * sum, pickedArr = buckets[buckets.length - 1][1];
     for (let i = 0; i < buckets.length; i++) { r -= weights[i]; if (r <= 0) { pickedArr = buckets[i][1]; break; } }
-    // Pick randomly among the top 8 cards in that bucket so consecutive orders span different levels naturally
     const topK = pickedArr.slice(0, Math.min(8, pickedArr.length));
     return topK[Math.floor(rng() * topK.length)] || topK[0];
   }
@@ -6530,7 +6757,7 @@
       const rarity = (o.card && o.card.rarity) || (pr && pr.rarity) || '';
       const key = (o.card && o.card.key != null ? String(o.card.key) : '') || (pr && pr.key ? String(pr.key) : '');
       const mods = (o.card && Array.isArray(o.card.modifiers) ? o.card.modifiers : null) || (pr && pr.mods) || [];
-      if (key && rarity && ownedPrints.has(tboPrintKey(key, rarity, mods))) {
+      if (key && rarity && ownedPrints.has(tboPrintKey(key, rarity, mods, '-'))) {
         return { o, why: 'print already owned' };
       }
       const x = o.id != null ? ids[String(o.id)] : null;
@@ -6608,19 +6835,26 @@
     if (!m || !Array.isArray(m.open)) return { ok: false, why: 'open orders unknown' };
     const d = tboDay(now);
     if (d.placed >= TBO_DAY_MAX) return { ok: false, why: 'daily cap (' + d.placed + '/' + TBO_DAY_MAX + ')' };
+    const maxOpen = tboMaxOpen(now);
     const open = tboOpenOrders(m);
-    if (open.length >= TBO_MAX_OPEN) return { ok: false, why: 'open cap (' + open.length + '/' + TBO_MAX_OPEN + ')' };
-    return { ok: true, why: 'ready', openCount: open.length, dayPlaced: d.placed };
+    if (open.length >= maxOpen) return { ok: false, why: (tboCoreActive(now) ? 'side-task cap (' : 'open cap (') + open.length + '/' + maxOpen + ')' };
+    const coreWhy = tboCorePendingWhy(now);
+    if (coreWhy) return { ok: false, why: coreWhy };
+    return { ok: true, why: 'ready', openCount: open.length, maxOpen, dayPlaced: d.placed, pilotMode: tboCoreActive(now) };
   }
 
   async function tboPlaceOne(cand) {
     const now = Date.now();
     if (!cand || cand.qty !== 1) return { ok: false, why: 'invalid candidate' };
-    if (legIconOnlyOn() && !(cand.rarity === 'legendary' && cand.combo === 'icon')) return { ok: false, why: 'Legendary Icon only: targeted orders are limited to Legendary Icon' };   // v13.2.1
-    if (!legIconOnlyOn() && !tboCandIsLegIcon(cand)) { const fw = fishBlockWhy(cand.price); if (fw) return { ok: false, why: fw }; }   // v13.2.3
-    { const rs = ordReserveStrict(), b = balance();   // v13.2.1: strict reserve
-      if (rs == null || b == null) return { ok: false, why: ORD_RESERVE_UNKNOWN };
-      if (rs + cand.price > b) return { ok: false, why: 'would leave less than the ' + Math.round(rs).toLocaleString() + ' orbs open buy orders need' }; }
+    if (legIconOnlyOn() && !tierLearnOn() && !(cand.rarity === 'legendary' && cand.combo === 'icon')) return { ok: false, why: 'Legendary Icon only: targeted orders are limited to Legendary Icon' };   // v13.2.1 / v13.6.0
+    const coreWhy = tboCorePendingWhy(now);
+    if (coreWhy) return { ok: false, why: coreWhy };   // v13.6.0: main core (generic leg-icon + Tier Learning) always keeps strict priority
+    if (tboOpenOrders().length >= tboMaxOpen(now)) return { ok: false, why: 'side-task cap reached (' + tboOpenOrders().length + '/' + tboMaxOpen(now) + ')' };
+    if (!legIconOnlyOn() && !tierLearnOn() && !tboCandIsLegIcon(cand)) { const fw = fishBlockWhy(cand.price); if (fw) return { ok: false, why: fw }; }   // v13.2.3
+    { const rs = ordReserveStrict(), b = balance(), surp = tboSurplusBal(now);   // v13.2.1 / v13.6.0: strict reserve + core surplus only
+      if (rs == null || b == null || surp == null) return { ok: false, why: ORD_RESERVE_UNKNOWN };
+      if (rs + cand.price > b) return { ok: false, why: 'would leave less than the ' + Math.round(rs).toLocaleString() + ' orbs open buy orders need' };
+      if (cand.price > surp) return { ok: false, why: 'price ' + cand.price + ' exceeds surplus ' + Math.floor(surp) + ' after core leg-icon & Tier Learning reserve' }; }
     const ex = byText(document, 'button[aria-pressed]', /^Exchange$/);
     if (!ex) return { ok: false, why: 'no Exchange tab' };
     if (!pressed(ex)) { await pause(400, 900); await hpress(ex); await sleep(rnd(800, 1500)); }
@@ -6730,9 +6964,10 @@
     d.orbs = (d.orbs || 0) + cand.price;
     d.lastAt = Date.now();
     tboDaySave();
+    try { tboProofOnPlaced(cand, S.lastMkt && S.lastMkt.json, placedAt); } catch (_) {}
     S.tboFails = 0;
     S.tboNextAt = Date.now() + rnd(TBO_GAP_MS[0], TBO_GAP_MS[1]);
-    tboNote('placed [Tier ' + cand.tier + '] ' + cand.name + ' (' + cand.rarity + ' · ' + cand.verLabel + ') x1 @ ' + cand.price.toLocaleString() + 'o (' + cand.ppo.toFixed(2) + ' pts/o)');
+    tboNote('placed [Pilot T' + cand.tier + '] ' + cand.name + ' (' + cand.rarity + ' · ' + cand.verLabel + ') x1 @ ' + cand.price.toLocaleString() + 'o (' + cand.ppo.toFixed(2) + ' pts/o)');
     return { ok: true, cand };
   }
 
@@ -6778,10 +7013,10 @@
     if (!stale0 && !chk.ok) return 0;
     let picked = null;
     if (!stale0) {
-      const free = ordFreeBal();
-      if (free == null || free < ordKeep() + 150) return 0;
+      const surplus = tboSurplusBal(now);
+      if (surplus == null || surplus < 150) return 0;
       const cands = tboPlanCandidates(now);
-      picked = tboMixPick(cands, free - ordKeep(), now);
+      picked = tboMixPick(cands, surplus, now);
       if (!picked) { S.tboNextAt = now + rnd(TBO_GAP_MS[0], TBO_GAP_MS[1]); return 0; }
     }
     if (!visitOk(now)) { S.tboNextAt = now + Math.min(visitWaitMs(now), Math.max(60e3, hDelay(visitWaitMs(now), now))); return 0; }
@@ -6876,10 +7111,28 @@
 
   function tboStatusShort(now = Date.now()) {
     const chk = tboCanPlace(now);
-    const open = tboOpenOrders().length, d = tboDay(now);
+    const open = tboOpenOrders().length, maxOpen = tboMaxOpen(now), d = tboDay(now);
+    const pf = tboProofStats();
+    const modeTag = tboCoreActive(now) ? 'pilot' : 'full';
     const cands = S.colKnown ? tboPlanCandidates(now) : [];
     const top = cands[0];
-    return open + '/' + TBO_MAX_OPEN + ' open · ' + d.placed + '/' + TBO_DAY_MAX + ' today' + (top ? ' · next [T' + top.tier + '] ' + top.name + ' (' + top.verLabel + ') @ ' + top.price + 'o (' + top.ppo.toFixed(2) + ')' : ' · ' + chk.why);
+    const proofStr = 'proof ' + pf.fills + '/' + pf.placed + ' fills (+' + pf.ptsGained.toLocaleString() + ' pts' + (pf.realizedPpo != null ? ', ' + pf.realizedPpo.toFixed(2) + '/O' : '') + ')';
+    return open + '/' + maxOpen + ' ' + modeTag + ' · ' + d.placed + '/' + TBO_DAY_MAX + ' today · ' + proofStr + (top ? ' · next [T' + top.tier + '] ' + top.name + ' (' + top.verLabel + ') @ ' + top.price + 'o (' + top.ppo.toFixed(2) + ')' : ' · ' + chk.why);
+  }
+  function tboDiagLines(now = Date.now()) {
+    try {
+      const open = tboOpenOrders().length, maxOpen = tboMaxOpen(now), pilot = tboCoreActive(now);
+      const coreRes = Math.round(tboCoreReserve(now) || 0);
+      const surp = tboSurplusBal(now);
+      const coreWhy = tboCorePendingWhy(now);
+      const pf = tboProofStats();
+      const cands = S.colKnown ? tboPlanCandidates(now) : [];
+      const nA = cands.filter((c) => c.tier === 'A').length, nB = cands.filter((c) => c.tier === 'B').length;
+      return [
+        `Targeted Print Sweeper: ${cfg.targetedOrders !== false ? 'ON' : 'OFF'} | Mode: ${pilot ? 'SIDE PILOT (max 1 open while core active)' : 'FULL (max 3 open)'} | Open: ${open}/${maxOpen} | Core reserve: ${coreRes.toLocaleString()}o | Surplus: ${surp == null ? '?' : Math.round(surp).toLocaleString()}o${coreWhy ? ' | Gate: ' + coreWhy : ''}`,
+        `  Proof telemetry: placed ${pf.placed} · fills ${pf.fills} · orbs spent ${pf.orbsSpent.toLocaleString()} · pts gained +${pf.ptsGained.toLocaleString()} · realized ${pf.realizedPpo != null ? pf.realizedPpo.toFixed(2) + ' pts/orb' : '-'} | Eligible owned prints: T-A ${nA}, T-B ${nB}`,
+      ];
+    } catch (_) { return []; }
   }
 
   const ORD_SPECS = [
@@ -6992,6 +7245,7 @@
     v.upAt = now; v.upIds = [...up];
     ordSeenSave();
     try { tlSyncMine(j, now); } catch (_) {}
+    try { tboSyncMine(j, now); } catch (_) {}
   }
   // the one open order (if any) to cancel now: below the fill line, above the gate (overpaying), or no fill for 3–5 h while its orbs could buy Exchange deals
   function ordStalePick(now = Date.now()) {
@@ -7434,7 +7688,7 @@
     return Math.min(ceil, Math.max(qf, Math.floor(p)));
   }
 
-  const TL_WHITELIST = ['em-leg-golden', 'em-leg-holo', 'em-leg-fa', 'epic-icon'];   // v13.3.4: the only Tier Learning probe tiers (leg-icon stays with the main engine)
+  const TL_WHITELIST = ['em-leg-holo', 'em-leg-fa', 'em-leg-std'];   // v13.6.0: retired dead ends em-leg-golden (0 supply) & epic-icon (0.82/O ceiling); active core backup tiers only
   function tlStartPrice(sp, now = Date.now()) {
     const ev = ordEvPts(sp);
     if (!(ev > 0)) return null;
@@ -7462,7 +7716,7 @@
   }
   function tlMaxOpenProbes(freeAfterLegIcon) {
     if (!(freeAfterLegIcon > 0)) return 0;
-    if (freeAfterLegIcon >= 12000) return 4;   // v13.5.1: all 4 backup tiers (em-leg-golden, em-leg-holo, em-leg-fa, epic-icon) may probe at once
+    if (freeAfterLegIcon >= 12000) return 4;   // v13.5.1 / v13.6.0: scales 1/2/3/4 by surplus after leg-icon (capped naturally by active TL_WHITELIST)
     if (freeAfterLegIcon >= 8000) return 3;
     if (freeAfterLegIcon >= 4000) return 2;
     return 1;
@@ -7614,7 +7868,7 @@
     for (const sp of ORD_SPECS) {
       if (sp.id === 'leg-icon') continue;
       if (sp.rarity === 'mythic') continue;   // v13.3.3: Mythic tiers are never Tier Learning probe candidates
-      if (!TL_WHITELIST.includes(sp.id)) continue;   // v13.3.4 (David): only the 4 backup tiers em-leg-golden, em-leg-holo, em-leg-fa, epic-icon
+      if (!TL_WHITELIST.includes(sp.id)) continue;   // v13.6.0: active working backup tiers only (em-leg-golden & epic-icon retired)
       const t = tlTier(sp.id);
       if (t.status === 'consistent') continue;
       if (t.status === 'floor-miss') {
@@ -7756,7 +8010,7 @@
   function tlDiagLines(now = Date.now()) {
     try {
       const v = tlMem();
-      const entries = Object.entries(v.tiers).filter(([, t]) => t && (t.attempts > 0 || (t.fills && t.fills.length > 0) || t.price > 0));
+      const entries = Object.entries(v.tiers).filter(([id, t]) => TL_WHITELIST.includes(id) && t && (t.attempts > 0 || (t.fills && t.fills.length > 0) || t.price > 0));   // v14.0.0: hide retired & hi-leg-std noise; keep active learned tiers
       let nCons = 0, nProb = 0, nDead = 0;
       for (const [, t] of entries) {
         if (t.status === 'consistent') nCons++;
@@ -7770,7 +8024,7 @@
       try {
         const ax = [];
         for (const sp of ORD_SPECS) {
-          if (sp.id === 'leg-icon' || sp.rarity === 'mythic') continue;
+          if (!TL_WHITELIST.includes(sp.id)) continue;   // v14.0.0: active Tier Learning backup tiers only (no hi-leg-std / retired noise)
           const x = tlExchangeAsk(sp, now); if (!(x.ref > 0)) continue;
           const an = tlAnchorPrice(sp, now);
           ax.push(`${sp.id} sold ${x.soldN ? x.soldMed + '/' + x.soldP75 + ' (n' + x.soldN + ')' : '-'} ask ${x.n ? x.low + '/' + x.p25 + '/' + x.med + ' (n' + x.n + ')' : '-'} -> ref ${x.ref} (${x.src}), anchor ${an != null ? an + 'o' : '-'}`);
@@ -7788,7 +8042,8 @@
         const nF = (t.fills || []).length;
         const medM = nF ? Math.round(tlMedian(t.fills.map((x) => x.latMs)) / 60e3) : null;
         const cd = t.status === 'floor-miss' && now < (t.deadUntil || 0) ? `, cd ${Math.ceil((t.deadUntil - now) / 3600e3)}h` : '';
-        out.push(`  ${id}: ${t.status} @ ${p.toLocaleString()}o (${ppo}/O, ${nF} ${nF === 1 ? 'fill' : 'fills'}${medM != null ? `, med ${medM}m` : ''}${cd})`);
+        const retTag = TL_WHITELIST.includes(id) ? '' : ' [retired]';
+        out.push(`  ${id}${retTag}: ${t.status} @ ${p.toLocaleString()}o (${ppo}/O, ${nF} ${nF === 1 ? 'fill' : 'fills'}${medM != null ? `, med ${medM}m` : ''}${cd})`);
       }
       return out;
     } catch (_) { return []; }
@@ -9379,6 +9634,7 @@
         `Deep Quick-Sell: ${cfg.deepQuickSell !== false ? 'ON' : 'OFF'} | Today: ${dqsDay().copies}/${DQS_DAILY_MAX_COPIES} sold (${dqsDay().sessions}/${DQS_DAILY_MAX_SESSIONS} sessions), +${dqsDay().orbs.toLocaleString()} orbs, +${Math.round(dqsDay().net).toLocaleString()} net pts | ${dqsStatusShort()}`,
         `Set Cascade: ${cfg.setCascade !== false ? 'ON' : 'OFF'} | Targeted Orders: ${cfg.targetedOrders !== false ? 'ON' : 'OFF'} (${tboStatusShort()}) | Auction Sniper ≥1.35: ${cfg.aucSnipeAll !== false ? 'ON' : 'OFF'} | Legendary Icon only: ${cfg.legIconOnly !== false ? 'ON' : 'OFF'} | Tier Learn: ${cfg.tierLearn !== false ? 'ON' : 'OFF'}`,
         ...tlDiagLines(),
+        ...tboDiagLines(),
         aucSnipeDiagLine(),
         `Day Rest: ${dayRestSummary()}`,
         ovfDiagLine(),
@@ -9910,8 +10166,9 @@
     set('ordsub', stalled && sec ? `stalled → +1 ${sec.id}` : (S.ordNote || 'waiting for fills'));
     const ob = h.querySelector('[data-ordbadge]');
     if (ob) { ob.textContent = stalled ? (sec ? `Stall → ${sec.id}` : 'Stalled') : (openArr.length ? `${openArr.length} active` : 'Auto'); ob.className = 'chip ' + (stalled ? 'warn' : 'good'); }
-    const openRanked = ranked.filter((r) => ordSpecOpenAnywhere(r.sp));   // v13.3.4: every open spec is listed, even outside the top 4
-    const shownRows = [...openRanked, ...ranked.filter((r) => !openRanked.includes(r)).slice(0, Math.max(0, 4 - openRanked.length))];
+    const uiRanked = ranked.filter((r) => ordSpecOpenAnywhere(r.sp) || r.sp.id === 'leg-icon' || TL_WHITELIST.includes(r.sp.id) || (!legIconOnlyOn() && r.sp.id !== 'em-leg-golden' && r.sp.id !== 'epic-icon' && r.sp.id !== 'hi-leg-std'));   // v14.0.0: clean Overview (no retired / hi-leg-std noise)
+    const openRanked = uiRanked.filter((r) => ordSpecOpenAnywhere(r.sp));
+    const shownRows = [...openRanked, ...uiRanked.filter((r) => !openRanked.includes(r)).slice(0, Math.max(0, 4 - openRanked.length))];
     const ordRows = shownRows.map((r) => {
       const idx = ranked.indexOf(r);
       const isOpen = ordSpecOpenAnywhere(r.sp);
@@ -9937,7 +10194,7 @@
         db.className = 'chip ' + (dqsChk.ok ? 'good' : /circuit/i.test(dqsChk.why) ? 'warn' : '');
       }
       html('[data-dqsintel]', 'Today: <b>' + dqsD.copies.toLocaleString() + '/' + DQS_DAILY_MAX_COPIES.toLocaleString() + '</b> sold (' + dqsD.sessions + '/' + DQS_DAILY_MAX_SESSIONS + ') · <b>+' + dqsD.orbs.toLocaleString() + 'o</b> · <b>+' + Math.round(dqsD.net).toLocaleString() + ' net pts</b><br>' + esc(dqsStatusShort(now)));
-    { const dr = dayRestActive(now), tb = h.querySelector('[data-tbobadge]'); if (tb) { tb.textContent = dr.active ? 'Day Rest' : cfg.targetedOrders === false ? 'OFF' : tboOpenOrders().length + '/' + TBO_MAX_OPEN + ' open'; tb.className = 'chip ' + (dr.active ? 'warn' : 'good'); } html('[data-tbointel]', 'Targeted: ' + esc(tboStatusShort(now)) + '<br>Day Rest: ' + esc(dayRestSummary(now))); }
+    { const dr = dayRestActive(now), tb = h.querySelector('[data-tbobadge]'), mxO = tboMaxOpen(now), pf = tboProofStats(); if (tb) { tb.textContent = dr.active ? 'Day Rest' : cfg.targetedOrders === false ? 'OFF' : tboOpenOrders().length + '/' + mxO + (tboCoreActive(now) ? ' pilot' : ' open'); tb.className = 'chip ' + (dr.active ? 'warn' : 'good'); } html('[data-tbointel]', 'Sweeper: ' + esc(tboStatusShort(now)) + '<br>Proof: <b>' + pf.fills + '/' + pf.placed + '</b> fills · <b>+' + pf.ptsGained.toLocaleString() + ' pts</b> (' + pf.orbsSpent.toLocaleString() + 'o' + (pf.realizedPpo != null ? ' · ' + pf.realizedPpo.toFixed(2) + '/O' : '') + ')<br>Day Rest: ' + esc(dayRestSummary(now))); }
     }
     html('[data-aucintel]', topA
       ? `${esc(aucRungLine())}<br>Top: <b>${esc(aucCandLabel(topA))}</b> · ${aucInBand(topA) ? 'in band' : 'below band'} · ${aucCandVal(topA)} · ${aucCandPts(topA)} · T${topA.dem} (${topA.opp ? topA.opp.toFixed(1) : '?'} o/pt)`
@@ -9991,7 +10248,7 @@
     window.__gdao = { ordFreeBal, ordNearCapFallback, ordLegIconOpen, ordFallbackBlocked, ordFallbackStatus, ordPlan, ordMultiCap, ordOpenIn, ordOpenN, aucOrderRate, aucSafeRate, aucDemand, aucDemTier, aucRankDemand, aucDemNoteAuc, aucDemNoteSales, aucDem, aucMinStart, aucGainOk, aucPickTile, aucTileKind, exLegIconSkip, claimPhase, claimOrbs, aucKeyCanon, aucKeySame, aucEffKey, aucSiteItems, aucNoteSiteItems, aucSkipToday, vinKeepForQuote, aucSellOne, aucSellPool, aucSellCandsQ, ordOpenN, ordOpenFor, sellOrbValDry, capLeftMs, hDelay, humanSlack, visitOk, visitNote, ordLegIconLeft, maybeSell, ordFillsFast, sellLossOk, ordFillTimed, ordFillStats, ordSink, sellDest, aucSafeRate, ordWakeOnFunds, mfOrdersHold, ordBestSpec, aucOverflowNeed, aucCeil, aucMineRef, aucOrderKeep, ordFillPrice, ordGatePrice, ordLine, ordLineAdj, ordSeen, ORD_FILL_DEFAULT, ordNeedPpo, mktDay, mfHighBal, ordDayOff, sellNowPick, sellNowOne, onSellNowResponse, isVintageCopy, vinTradeIn, vinKeepPts, vinFlags, vinLines, vinMult, aucSellPool, protectReason, readViewer, mfOrdersUnread, mfCapImminent, mfPassNeeded, mfPassBeforePacks, mfShortenBackoff, maybeOrders, maybeMarket, maybeAuction, ledObserve, ledArmSnap, PT_FORMULA, ledForget, ledEvent, ledHold, ledFee, ledSale, ledSold, ledUnsold, ledDay, ledTick, ledBreakdown, ledHtml, ledHeld, ledOrdersSeen, ledResetPts, pointsToday, onLoaderUpdated, confirmUnknownUpdate, maybeClearUpdateGuard, applyRemoteVersion, onMine, signedRunFactor, soleOk, readViewer, aucCeil, aucCandidates, aucBnEntry, aucPending, aucListFee, aucNet, aucGainOk, aucMinStart, aucSellProtect, aucSellCands, aucDay, aucSellMem, aucLiveInit, aucLines, onAucList, onAucDetail, onAucMine, maybeAuction, aucNow, AUC_DAY_BIDS, AUC_DAY_WINS, AUC_DAY_ORBS, AUC_CEIL_MAX, tgtAwakeMs, tgtRestMark, step, tgtCheck, tgtArmEval, tgtArm, tgtDisarm, tgtLoad, tgtSave, tgtSane, tgtInit, tgtNeed, tgtLine, tgtFunded, tgtMaxPrice, restWithin, mktKeep, mktBigAt, mktBigSave, ordReleasePlan, maybeRelease, isTradeInControl, MKT_DAY_BUYS, MKT_DAY_ORBS, MKT_BIG, TGT_LS, ORD_DAY_N, ORD_DAY_ORBS, pointsToday, ptsNow, ptDayStart, ptNyToUtc, ptNyParts, PT_LS, restGate, restSizing, restPlanNext, restFinish, restLoad, restSave, restSane, restPct, restActive, restLine, restUrgentClaim, claimPhase, REST_LS, REST_CENTER_H, REST_JITTER_H, maybeOrders, ordEval, ordPlan, ordPrice, ordQty, ordScore, ordCommitted, ordDay, onMine, onSpecQuote, ordReadForm, ordFormOk, ordQuoteOk, ORD_SPECS, ORD_HOLD_MAX, maybeMarket, mktEval, mktParseItem, mktTopTargets, mktTileMods, mktBestPts, mktNeedPpo, marketCandidates, mktCeiling, mktValue, mktDay, onMarketList, apiGet, startAwayBreak, breakGate, breakHeadroomMs, nearCap, capGuardLine, oddsBoosted, hpress, hmove, MOUSE, sellDay, wantsToSell, retryNow, openPaceDelay, balance, SCRIPT_VERSION, VIA_LOADER, cfg, S, stats, verCmp, parseMetaVersion, checkForUpdate, tryReloadNow, isIdle, loadUpd, saveUpd, maybeClearUpdateGuard, updateNotice, UPDATE_URL, UPD_LS, RELOAD_MAX, RELOAD_RETRY_MS, UPDATE_EVERY_MS, SIGNED_POLL_MS, CHANCE_MAX_AGE, inDailyDropWindow, nextSignedDelay, signedPollMinGap, trackReleases, releaseRate, releaseActive, chanceMaxAge, rollChanceEvery, logNormalBetween, openPaceDelay, isSignedPickUrgent, upcomingFromPolls, scheduleFromPolls, maybeRefreshSigned, utcMidnight, nextUtcMidnight, fmtCheckTime, lastCheckTitle, applyRemoteVersion, saveForDecision, orphanReadyText, orphanReadyEntries, maxOrbsInWindow, readyCardOfPick, SAVE_DEFAULT_MS, parseChaseCards, normName, nameMatchesChase, findActiveChase, pickBestPackForTarget, CHASE_ODDS_BAND, pickPaidPackFrom, versionTable, packPointsEV, buildOwnership, ownAdd, marginalGain, printTotalSorted, pointsTable, choosePointsPack, chooseBestPointsPack, chooseAffordablePack, historyEV, fmtEvTable, blendWeights, completionStats, blendWhy, bonusOf, onProgress, pickWhyText, signedOwnedCount, signedPullCard, signedMarginalForEntry, unsignedMarginalForEntry, splitReadySigned, readySignedPerOrb, ownedSignedPerOrb, applyReadySignedValue, applyOwnedSignedValue, DUPE_WEIGHT, NEW_CARD_BONUS, currentPoints, onCollection, isFullCollectionUrl, onPulledForEV, encodeTabs, decodeTabs, contentsStale, crawlContents, maybeSyncCollection, ensureFreshForOpen, PAID_COL_MAX_AGE, PAID_SIGNED_MAX_AGE, SWITCH_MARGIN, EV_FLOOR, copyScore, printKey, reveal, closeDialog, packDialog, selectPack, openBtn, agreeGate, AGREE_ERR_RE, orbCap, capGuardLine, nearCap, ORB_CAP_DEFAULT, inMaintenance, isTradePack, rescaleTabs, tradeInPlan, newShareOf, exchangeCeilings, tradeAdvice, markCollectionStale, onTradeInRead, freePacks, paidPacks, lastPullRows, PACK_PTS, CT_LS };
     Object.assign(window.__gdao, { claimPressure, dealHold, dealBuf, dealExcess, ordPendingNeed, sellDest, sellRate, mktReqMatches, onMarketOrder, tgtBlocksOpen, sleep, passGuard, passResume, PASS_ABORT, hpress, apiGet, tgtOnChange, tgtSaneWhy, tgtLoad, tgtSave, tgtArm, tgtDisarm, tgtCheck, tgtNeed, tgtFunded, tgtInit, markGone, goneFromRequest, batchEnd, sellGainOk, protectReason, batchGate, claimMayProceed, ordSizing, ordGatePrice, pullsMissingFrom, onOpenedCards, forgetCopy, wdDecide, wdTick, WD_STUCK_RE, MKT_MIN_PPO, MKT_EDGE, MKT_RESERVE, MKT_PER_BUY_MAX, versionKey, ordKeep, packInfo, dupMarginal, SELL_MIN_GAIN, SELL_MIN_EDGE, loop });
   }
-  if (typeof window !== 'undefined' && window.__GDAO_TEST__) Object.assign(window.__gdao, { ordSpecOf, ordSpecNormSet, ordOrderSet, ordNormCombo, tlAskMem, tlAskNoteMarket, tlExchangeAsk, tlAnchorPrice, tlSpecBusy, TL_WHITELIST, ordOpenSpecNames, ordSpecOpenAnywhere, ordMineLists, TL_ASK_LS, AUC_HARD_DAY_LISTS, aucListedToday, aucDayListFull, aucNoteCreated, aucMyOpenCount, aucLiveRows, aucLiveHtml, aucDay, aucDaySave, aucSellMem, onAucMine, aucListDue, copyDiagText, tierLearnOn, TIER_LEARN_LS, TL_START_PPO, TL_FLOOR_PPO, TL_GRAD_MIN_FILLS, TL_GRAD_MAX_MED_MS, TL_GRAD_MIN_MED_PPO, TL_FAST_MS, TL_STEADY_MAX_MS, TL_STEP_UP, TL_STEP_DN, TL_DEAD_COOLDOWN_MS, TL_FLOOR_MISS_MAX, TL_PROBE_STALE_MIN_MS, TL_PROBE_STALE_MAX_MS, TL_DEFAULT_PRICE_CAP, tlMem, tlSave, tlTier, ordEvPts, tlRoundPrice, tlCeilPrice, tlStartPrice, tlProbePrice, tlMaxOpenProbes, tlOpenProbes, ordLiScaleBase, ordLiQmax, ordLiExtraQty, ordLiWantsMore, ordMoreWaiting, ordCancelLookalikes, ordStalePick, tlIsProbeOrder, tlFreeAfterLegIcon, tlEvalProbe, tlPickProbe, tlOnProbePlaced, tlRecordFill, tlOnProbeCancelled, tlSyncMine, tlDiagLines, tlPickProbe, tlEvalProbe, ORD_SPECS, overflowRelaxActive, overflowRelaxBudget, overflowRelaxOk, OVF_FLOOR_PPO, OVF_WAKE, OVF_SLEEP, OVF_HARD_MIN_PPO, OVF_STAGES, OVF_DEPTH_LS, ovfDepthMem, ovfDepthNote, ovfDepthScanExchange, ovfDepthScanAuction, ovfDepthNoteBuy, ovfLearnedLine, ovfStuckMs, ovfStage, ovfDynamicFloor, ovfDiagLine, ovfEtHour, ovfHourLine, ovfHourStats, ovfHoursDiagLine, ovfHourNoteSample, ovfHourNoteFill, OVF_HOUR_WIN, OVF_HOUR_MIN, onMarketList, onAucList, marketCandidates, aucBnScan, ordCancelOne, tboCancelOne, legIconOnlyOn, ordCommitOf, ordReserveStrict, fishStats, fishOrbCap, legIconReserve, fishBlockWhy, ordOpenIsLegIcon, FISH_MAX_OPEN, ordReserveOverflow, ovfSpendBal, ordSpendFree, tboOrderIsLegIcon, ORD_SET_LABELS, ORD_SET_DIFFS, ORD_HIGH_EV_PPO, ordSpecSet, ordSpecMatch, ordSetLabel, ordSetDiffs, ordSetSpecLeft, ordEmStdBlocked, ordMixProfile, ordMixPick, ordReadForm, ordFormOk, ordQuoteOk, TBO_MAX_OPEN, TBO_DAY_MAX, TBO_GAP_MS, TBO_STALE_MS, tboDay, tboPrintKey, tboItemKey, tboOpenOrders, tboOwnershipSets, tboPlanCandidates, tboMixPick, tboStalePick, tboReadForm, tboFormOk, tboCanPlace, tboPlaceOne, maybeTargetedOrders, tboStatusShort, AUC_SNIPE_MIN_PPO, AUC_SNIPE_HIGH_PPO, AUC_SNIPE_DAY_WINS, AUC_SNIPE_DAY_ORBS, aucSnipeEval, aucPlain, DAY_REST_CAP_WAKE, DAY_REST_CAP_SLEEP, dayRestEtParts, dayRestGenerate, dayRestSchedule, dayRestActive, dayRestSummary, DQS_DAILY_MAX_COPIES, DQS_SESSION_COOLDOWN_MS, sellOne, qsLogLoad, qsLogAdd, qsDiagLines, QS_LOG_MAX, dqsTargetOrbs, dqsRate, dqsQuickSellOrbs, dqsCardMarketVal, dqsProtectReason, dqsShouldRun, dqsPlanBatch, dqsMatchDomRow, dqsClearCollectionFilters, dqsExecuteBatch, maybeDeepQuickSell, ptsNow, dqsDay, dqsStatusShort, DQS_EV_MARGIN, DQS_AUC_VAL_FLOOR, DQS_DAILY_MAX_SESSIONS, DQS_SESSION_MAX_COPIES, onLoaderUpdated, tryReloadNow, copyDiagText, isIdle, aucInBand, aucBandNow, aucMineMatch, onAucMine, aucSellMem, aucRungLine, aucCandVal, aucCandLabel, aucCandPts, uiAucTop, buildHud, paint, sporadicPick, nonRepeatGap, sporadicOrder, aucEffScore, realRate, ordSpecLeft, ordRankSpecs, ordPrimarySpec, ordSecondarySpec, ordSpecStalled, aucListGapMs, updateTick, directUpdateCheck, applyRemoteVersion, tryReloadNow, ordLegIconStalled, ordLegIconOpenAge, ordPlan, BUY_FLOOR_PPO, buyWaitForCap, mktEval, aucCeil, mfCapImminent, ordNearCapFallback, ordCommitted, ordEval, ORD_SPECS, ordIdleSkip, aucBuyLegIconSkip, aucListDue, ordFillsStalled, ordFillsFast, exLegIconSkip, isPaidPack, paidPacksOff, capSweep, capSweepMode, capSweepNeed, capSweepMissed, mktSpendBal, packBal, marketOnlyStep, windfallWake, ordBookAt, ordBookProbe, open, maybeSell, aucPending, ordBeatsTarget, dealHoldTarget, aucOverflowNeed, aucHasOverflow, aucOrderKeep, aucSnipeKeep, ledEscrowReconcile, aucSnipeWatch, aucBnScan, aucReleasePick, aucBuyBackoff, aucScan, aucExpNet, aucPSell, AUC_PEER_K, aucDay, aucDaySave, mktOrderReserve, ordLastFill, attMarginal, attOptions, attOrderRate, attSupply, attSupplyNote, aucPx, aucPxFill, aucSellCandsQ, aucSellOne, aucWindowNext, AUC_NEVER_KEY, itemKeyOf, aucDecide, aucSellPool, aucSellCands, aucLadder, aucLadderOutcome, aucHoursFor, aucEndOk, aucQuoteMem, aucQuoteFrom, realRate, ordFillPrice, ordQuickFloor, ordStalePick, ordTouch, ordSeen, ordBookMem, ordNeedPpo, ordGatePrice, ordPlan, ordEval, ordSizing, windfall, windfallHeld, mktPerBuyMax, packCal, packCalAdd, packCalMem, ledWallet, ledRefund, ledCredit, mktBestPts, mktEval, regenBal, mktNeedPpo, nearCap });   // v12.1 tests
+  if (typeof window !== 'undefined' && window.__GDAO_TEST__) Object.assign(window.__gdao, { EX_NORMAL_FLOOR_PPO, OVF_FLOOR_PPO, OVF_WAKE, OVF_SLEEP, OVF_HARD_MIN_PPO, OVF_STAGES, overflowRelaxActive, overflowRelaxBudget, overflowRelaxOk, ovfDynamicFloor, ovfDiagLine, TBO_SIDE_MAX_OPEN, TBO_MAX_OPEN, TBO_PROOF_LS, TBO_TARGET_BIDS, tboPrintKey, tboOwnershipSets, tboPlanCandidates, tboMixPick, tboCoreActive, tboMaxOpen, tboCorePendingWhy, tboCoreReserve, tboSurplusBal, tboCanPlace, tboOpenOrders, tboOpenPrintSet, tboProofMem, tboProofOnPlaced, tboSyncMine, tboProofStats, tboDiagLines, tboStatusShort, maybeTargetedOrders, ordSpecOf, ordSpecNormSet, ordOrderSet, ordNormCombo, tlAskMem, tlAskNoteMarket, tlExchangeAsk, tlAnchorPrice, tlSpecBusy, TL_WHITELIST, ordOpenSpecNames, ordSpecOpenAnywhere, ordMineLists, TL_ASK_LS, AUC_HARD_DAY_LISTS, aucListedToday, aucDayListFull, aucNoteCreated, aucMyOpenCount, aucLiveRows, aucLiveHtml, aucDay, aucDaySave, aucSellMem, onAucMine, aucListDue, copyDiagText, tierLearnOn, TIER_LEARN_LS, TL_START_PPO, TL_FLOOR_PPO, TL_GRAD_MIN_FILLS, TL_GRAD_MAX_MED_MS, TL_GRAD_MIN_MED_PPO, TL_FAST_MS, TL_STEADY_MAX_MS, TL_STEP_UP, TL_STEP_DN, TL_DEAD_COOLDOWN_MS, TL_FLOOR_MISS_MAX, TL_PROBE_STALE_MIN_MS, TL_PROBE_STALE_MAX_MS, TL_DEFAULT_PRICE_CAP, tlMem, tlSave, tlTier, ordEvPts, tlRoundPrice, tlCeilPrice, tlStartPrice, tlProbePrice, tlMaxOpenProbes, tlOpenProbes, ordLiScaleBase, ordLiQmax, ordLiExtraQty, ordLiWantsMore, ordMoreWaiting, ordCancelLookalikes, ordStalePick, tlIsProbeOrder, tlFreeAfterLegIcon, tlEvalProbe, tlPickProbe, tlOnProbePlaced, tlRecordFill, tlOnProbeCancelled, tlSyncMine, tlDiagLines, tlPickProbe, tlEvalProbe, ORD_SPECS, overflowRelaxActive, overflowRelaxBudget, overflowRelaxOk, OVF_FLOOR_PPO, OVF_WAKE, OVF_SLEEP, OVF_HARD_MIN_PPO, OVF_STAGES, OVF_DEPTH_LS, ovfDepthMem, ovfDepthNote, ovfDepthScanExchange, ovfDepthScanAuction, ovfDepthNoteBuy, ovfLearnedLine, ovfStuckMs, ovfStage, ovfDynamicFloor, ovfDiagLine, ovfEtHour, ovfHourLine, ovfHourStats, ovfHoursDiagLine, ovfHourNoteSample, ovfHourNoteFill, OVF_HOUR_WIN, OVF_HOUR_MIN, onMarketList, onAucList, marketCandidates, aucBnScan, ordCancelOne, tboCancelOne, legIconOnlyOn, ordCommitOf, ordReserveStrict, fishStats, fishOrbCap, legIconReserve, fishBlockWhy, ordOpenIsLegIcon, FISH_MAX_OPEN, ordReserveOverflow, ovfSpendBal, ordSpendFree, tboOrderIsLegIcon, ORD_SET_LABELS, ORD_SET_DIFFS, ORD_HIGH_EV_PPO, ordSpecSet, ordSpecMatch, ordSetLabel, ordSetDiffs, ordSetSpecLeft, ordEmStdBlocked, ordMixProfile, ordMixPick, ordReadForm, ordFormOk, ordQuoteOk, TBO_MAX_OPEN, TBO_DAY_MAX, TBO_GAP_MS, TBO_STALE_MS, tboDay, tboPrintKey, tboItemKey, tboOpenOrders, tboOwnershipSets, tboPlanCandidates, tboMixPick, tboStalePick, tboReadForm, tboFormOk, tboCanPlace, tboPlaceOne, maybeTargetedOrders, tboStatusShort, AUC_SNIPE_MIN_PPO, AUC_SNIPE_HIGH_PPO, AUC_SNIPE_DAY_WINS, AUC_SNIPE_DAY_ORBS, aucSnipeEval, aucPlain, DAY_REST_CAP_WAKE, DAY_REST_CAP_SLEEP, dayRestEtParts, dayRestGenerate, dayRestSchedule, dayRestActive, dayRestSummary, DQS_DAILY_MAX_COPIES, DQS_SESSION_COOLDOWN_MS, sellOne, qsLogLoad, qsLogAdd, qsDiagLines, QS_LOG_MAX, dqsTargetOrbs, dqsRate, dqsQuickSellOrbs, dqsCardMarketVal, dqsProtectReason, dqsShouldRun, dqsPlanBatch, dqsMatchDomRow, dqsClearCollectionFilters, dqsExecuteBatch, maybeDeepQuickSell, ptsNow, dqsDay, dqsStatusShort, DQS_EV_MARGIN, DQS_AUC_VAL_FLOOR, DQS_DAILY_MAX_SESSIONS, DQS_SESSION_MAX_COPIES, onLoaderUpdated, tryReloadNow, copyDiagText, isIdle, aucInBand, aucBandNow, aucMineMatch, onAucMine, aucSellMem, aucRungLine, aucCandVal, aucCandLabel, aucCandPts, uiAucTop, buildHud, paint, sporadicPick, nonRepeatGap, sporadicOrder, aucEffScore, realRate, ordSpecLeft, ordRankSpecs, ordPrimarySpec, ordSecondarySpec, ordSpecStalled, aucListGapMs, updateTick, directUpdateCheck, applyRemoteVersion, tryReloadNow, ordLegIconStalled, ordLegIconOpenAge, ordPlan, BUY_FLOOR_PPO, buyWaitForCap, mktEval, aucCeil, mfCapImminent, ordNearCapFallback, ordCommitted, ordEval, ORD_SPECS, ordIdleSkip, aucBuyLegIconSkip, aucListDue, ordFillsStalled, ordFillsFast, exLegIconSkip, isPaidPack, paidPacksOff, capSweep, capSweepMode, capSweepNeed, capSweepMissed, mktSpendBal, packBal, marketOnlyStep, windfallWake, ordBookAt, ordBookProbe, open, maybeSell, aucPending, ordBeatsTarget, dealHoldTarget, aucOverflowNeed, aucHasOverflow, aucOrderKeep, aucSnipeKeep, ledEscrowReconcile, aucSnipeWatch, aucBnScan, aucReleasePick, aucBuyBackoff, aucScan, aucExpNet, aucPSell, AUC_PEER_K, aucDay, aucDaySave, mktOrderReserve, ordLastFill, attMarginal, attOptions, attOrderRate, attSupply, attSupplyNote, aucPx, aucPxFill, aucSellCandsQ, aucSellOne, aucWindowNext, AUC_NEVER_KEY, itemKeyOf, aucDecide, aucSellPool, aucSellCands, aucLadder, aucLadderOutcome, aucHoursFor, aucEndOk, aucQuoteMem, aucQuoteFrom, realRate, ordFillPrice, ordQuickFloor, ordStalePick, ordTouch, ordSeen, ordBookMem, ordNeedPpo, ordGatePrice, ordPlan, ordEval, ordSizing, windfall, windfallHeld, mktPerBuyMax, packCal, packCalAdd, packCalMem, ledWallet, ledRefund, ledCredit, mktBestPts, mktEval, regenBal, mktNeedPpo, nearCap });   // v12.1 tests
   document.addEventListener('gd-loader-updated', (e) => { if (S.booted) onLoaderUpdated(e); else S.pendingLoaderUpdate = e; });
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', boot); else boot();
 })();
