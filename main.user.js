@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         GD Gacha - Auto Opener (Points + Signed)
 // @namespace    http://tampermonkey.net/
-// @version      14.0.0
+// @version      14.0.1
 // v14.0.0: Exchange & Auction Buy-Now 1.30/O normal floor + 0.70/O cap-scare overflow floor + Targeted Print Sweeper (TBO v2) side-task pilot + Tier Learning dead-end retirement — raises normal-mode Exchange & Auction Buy-Now floor to 1.30 pts/orb (protecting normal & non-regen auction-payout orbs for 1.30+ buy orders and 1.35+ snipes); in cap-scare / regen overflow (regen >= 4,500 until <= 4,000, pure regen budget only), drops Exchange & Auction Buy-Now floor to 0.70 pts/orb (dynamic self-adapting down to 0.50 hard min if stuck at cap, snapping right back to 1.30/O once regen <= 4,000); retires dead-end Tier Learning tiers em-leg-golden (0 supply) and epic-icon (0.82/O ceiling), preserving learned probe data for em-leg-holo & em-leg-fa and removing hi-leg-std/retired noise from Diag & Overview; keeps generic leg-icon + active Tier Learning probes as the main core with strict slot/orb priority; runs Targeted Print Sweeper strictly as a capped side task (TBO_SIDE_MAX_OPEN=1 while core active, surplus-only, exact printKey key:rarity:mods:signedRun dedup, already-owned levels only, Priority A >=1.35/O -> Priority B >=1.25/O) with zero-extra-API-call fill proof telemetry in HUD & Copy Diag.
 // v13.5.1: big-wallet buy-order deployment - Tier Learning concurrent probe cap 1/2/3/4 by surplus after leg-icon (<4k / >=4k / >=8k / >=12k, was 1/2/3 at <6k / >=6k / >=12k) so all 4 backup tiers can probe beside leg-icon; leg-icon may hold up to 2 open orders when free orbs + open leg-icon commitment >= 7,000 and up to 3 when >= 12,000 (qty stays <= 2 per leg-icon order, so up to 6 cards / ~15-16k orbs, leaving surplus for backup probes; always capped by unowned leg-icon levels minus copies already on order), leg-icon keeps first dibs while it still has a free slot; cancelling one of several identical open leg-icon orders is allowed only when every look-alike is an equally stale candidate (cancel interlock accepts only those verified ids); after a successful placement with >= 6,000 free orbs and another eligible leg-icon order / probe still waiting, the next Orders visit comes in 2-4 min instead of 10-20 min (visitOk hourly limit and in-visit human delays unchanged).
 // v13.5.0: cross-feature integration audit & polish — fixes Collection score NaN bug (uses ptsNow() instead of pack ID S.ptsCurrent), clears stale Collection filters in Deep Spare Quick-Sell before searching + early-aborts stuck No cards match loops, fixes aucBuyBackoff watch-and-wake to Math.min(wait, watch) (keeps intermediate Buy-now/shorter-window scans while landing inside 3–6 min snipe windows), fixes aucListedToday(now) ET day-key & cancelled/24h-yesterday overcounting, and polishes HUD KPI overflow + Auction Sniper live status row.
@@ -5471,13 +5471,12 @@
   // Active while regen orbs are near the 5,000 cap: starts at regen >= 4,500 (or during a cap sweep), stays on until regen <= 4,000.
   // A relaxed purchase must be paid entirely from overflow regen orbs: no uncapped orbs (sales / claim) in the wallet, and
   // price <= regen - 4,000, so regen never drops below 4,000 because of a relaxed buy. Once regen <= 4,000, snaps back to 1.30/O.
-  // If stuck near the cap, dynamically steps down 0.70 -> 0.65 -> 0.58 -> 0.50 (hard min 0.50) using passive market-depth & ET-hour learning.
-  const OVF_FLOOR_PPO = 0.70, OVF_WAKE = 4500, OVF_SLEEP = 4000, OVF_HARD_MIN_PPO = 0.50;
+  // If stuck near the cap, dynamically steps down 0.70 -> 0.65 -> 0.58 -> 0.50 (hard min 0.65) using passive market-depth & ET-hour learning.
+  const OVF_FLOOR_PPO = 0.70, OVF_WAKE = 4500, OVF_SLEEP = 4000, OVF_HARD_MIN_PPO = 0.65;
   const OVF_STAGES = [
-    { base: 0.70, min: 0.60, regen: 4500, stuck: 0 },
-    { base: 0.65, min: 0.55, regen: 4700, stuck: 8 * 60e3 },
-    { base: 0.58, min: 0.52, regen: 4850, stuck: 15 * 60e3 },
-    { base: 0.50, min: 0.50, regen: 4940, stuck: 22 * 60e3 },
+    { base: 0.70, min: 0.70, regen: 4500, stuck: 0 },
+    { base: 0.70, min: 0.65, regen: 4750, stuck: 10 * 60e3 },
+    { base: 0.65, min: 0.65, regen: 4920, stuck: 20 * 60e3 },
   ];
   const OVF_DEPTH_LS = 'gdao:ovf-depth:v1', OVF_DEPTH_WIN = 60 * 60e3, OVF_DEPTH_MAX = 60, OVF_DEPTH_MIN_SCANS = 6, OVF_DEPTH_GAP = 20e3;
   function overflowRelaxActive(now = Date.now()) {
@@ -5671,7 +5670,7 @@
       const pct = (x) => Math.round(x * 100) + '%';
       const r = L.rates;
       const buys = ovfDepthMem().buys.length;
-      return `Ex/BN Floors: normal ${EX_NORMAL_FLOOR_PPO.toFixed(2)} pts/o | overflow ${ovfDynamicFloor(now).toFixed(2)} pts/o (base ${OVF_FLOOR_PPO.toFixed(2)}, stage ${st}, hard min 0.50) | overflow ${on ? 'ACTIVE' : 'off'} (on >= ${OVF_WAKE}, off <= ${OVF_SLEEP}) | regen ${rb != null ? Math.round(rb).toLocaleString() : '?'} | stuck ${Math.round(ovfStuckMs(now) / 60e3)}m | learned depth ${L.line != null ? L.line.toFixed(2) : '-'} (${L.n} scans/60m)`
+      return `Ex/BN Floors: normal ${EX_NORMAL_FLOOR_PPO.toFixed(2)} pts/o | overflow ${ovfDynamicFloor(now).toFixed(2)} pts/o (base ${OVF_FLOOR_PPO.toFixed(2)}, stage ${st}, hard min 0.65) | overflow ${on ? 'ACTIVE' : 'off'} (on >= ${OVF_WAKE}, off <= ${OVF_SLEEP}) | regen ${rb != null ? Math.round(rb).toLocaleString() : '?'} | stuck ${Math.round(ovfStuckMs(now) / 60e3)}m | learned depth ${L.line != null ? L.line.toFixed(2) : '-'} (${L.n} scans/60m)`
         + (r ? ` | scans >=0.80 ${pct(r.b80)}, >=0.70 ${pct(r.b70)}, >=0.60 ${pct(r.b60)}, >=0.50 ${pct(r.b50)}` : '') + ` | overflow buys recorded ${buys} | overflow budget ${Math.round(overflowRelaxBudget()).toLocaleString()}o`;
     } catch (e) { return 'Overflow Floor: ?'; }
   }
