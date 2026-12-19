@@ -1,7 +1,8 @@
 // ==UserScript==
 // @name         GD Gacha - Auto Opener (Points + Signed)
 // @namespace    http://tampermonkey.net/
-// @version      14.0.3
+// @version      14.0.4
+// v14.0.4: night-time learning (ET 22:00-06:59, gdao:nightlearn:v1) - tonight 2026-12-18 is observe-only (passive records of night probe fills/waits, stale cancels, regen peaks, cap hits, est. capped orbs, night market supply; zero behavioural change); from later nights, only if learned nights show cap pressure or slow fills, night hours only: overflow wake 4,500 -> down to 4,000 (snapback 4,000 -> 3,500), overflow floor down toward 0.50 (0.40 only at regen >= 4,850 after cap pressure), probe stale window 45-55 -> 65-80 min, probe bid +3% (never below 1.15/O), Exchange/Buy-Now normal night floor down to 1.20/O under cap pressure; night probe fills/cancels on later nights no longer move shared Tier Learning prices; Copy Diag + HUD "Night Learning" line. Daytime unchanged.
 // v14.0.3: overnight audit — stale Tier Learning probes are cancelled on their 45-55 min timer even when Legendary Icon only is ON (probe recognised by tracked id OR adopted by tier + exact probe price); probe stale cancel no longer needs spec.skipOwned === true, uses the site createdAt when it is earlier, still runs on Orders visits while saving for an Exchange listing or when the wallet is low; a stale probe whose row is hard to tell apart is retried with a looser row match; probe step-up after a stale cancel +6% -> +3%; a tier whose median fill wait is > 75 min re-bids at its fastest proven fill price (em-leg-holo 570 -> 590); Targeted Print Sweeper pilot count only counts Sweeper-placed single-card orders (untracked plain orders shown separately), dedup by id, union of current + last good Orders reads; expanded Auction Sniper now scans/bids during "waiting for buy orders" visits (auction Buy-now stays paused there; after a confirmed cancel the cancel count, cooldown and id removal are saved immediately (the save had been swallowed by a comment).
 // v14.0.2: Targeted Print Sweeper fixes — "By card" form reader now finds the "How many" stepper input through its <label for> (the site renders it as a sibling label, not a wrapping one) and detects the "Buy order" radio by its <b> text; hard per-order TBO_MIN_PPO = 1.25 pts/orb filter in planning, mix pick, pre-placement and form check (a filter, not a shutdown); retired em-leg-golden / epic-icon never shown as Primary
 // v14.0.0: Exchange & Auction Buy-Now 1.30/O normal floor + 0.70/O cap-scare overflow floor + Targeted Print Sweeper (TBO v2) side-task pilot + Tier Learning dead-end retirement — raises normal-mode Exchange & Auction Buy-Now floor to 1.30 pts/orb (protecting normal & non-regen auction-payout orbs for 1.30+ buy orders and 1.35+ snipes); in cap-scare / regen overflow (regen >= 4,500 until <= 4,000, pure regen budget only), drops Exchange & Auction Buy-Now floor to 0.70 pts/orb (dynamic self-adapting down to 0.50 hard min if stuck at cap, snapping right back to 1.30/O once regen <= 4,000); retires dead-end Tier Learning tiers em-leg-golden (0 supply) and epic-icon (0.82/O ceiling), preserving learned probe data for em-leg-holo & em-leg-fa and removing hi-leg-std/retired noise from Diag & Overview; keeps generic leg-icon + active Tier Learning probes as the main core with strict slot/orb priority; runs Targeted Print Sweeper strictly as a capped side task (TBO_SIDE_MAX_OPEN=1 while core active, surplus-only, exact printKey key:rarity:mods:signedRun dedup, already-owned levels only, Priority A >=1.35/O -> Priority B >=1.25/O) with zero-extra-API-call fill proof telemetry in HUD & Copy Diag.
@@ -219,7 +220,7 @@
       if (typeof window !== 'undefined' && window.__gdOpenerVersion) return String(window.__gdOpenerVersion);
       if (typeof GM_info !== 'undefined' && GM_info.script && GM_info.script.version) return String(GM_info.script.version);
     } catch (e) {}
-    return '14.0.3';
+    return '14.0.4';
   })();
   function fmtCheckTime(ts) {
     try { return new Date(ts).toLocaleTimeString('en-US', { timeZone: 'America/New_York', hour: 'numeric', minute: '2-digit' }); } catch (e) { return ''; }
@@ -5490,8 +5491,8 @@
   function overflowRelaxActive(now = Date.now()) {
     try {
       const rb = regenBal(balance()); if (rb == null) return false;
-      if (rb <= OVF_SLEEP) { S.ovfRelaxOn = false; S.ovfOnAt = 0; S.ovfLastBuyAt = 0; return false; }
-      if (rb >= OVF_WAKE || capSweepMode(now)) S.ovfRelaxOn = true;
+      if (rb <= nlOvfSleep(now)) { S.ovfRelaxOn = false; S.ovfOnAt = 0; S.ovfLastBuyAt = 0; return false; }
+      if (rb >= nlOvfWake(now) || capSweepMode(now)) S.ovfRelaxOn = true;
       const on = !!S.ovfRelaxOn;
       if (on && !(S.ovfOnAt > 0)) S.ovfOnAt = now;
       return on;
@@ -5501,7 +5502,7 @@
     const b = balance(); if (b == null) return 0;
     const rb = regenBal(b); if (rb == null) return 0;
     if (b - rb > 0) return 0;   // uncapped orbs present: spends take them first -> not an overflow-regen purchase
-    return Math.max(0, rb - OVF_SLEEP);
+    return Math.max(0, rb - nlOvfSleep());
   }
   function overflowRelaxOk(price, now = Date.now()) {
     return price > 0 && overflowRelaxActive(now) && price <= overflowRelaxBudget();
@@ -5526,6 +5527,7 @@
       if (last && last.s === src && now - last.t < OVF_DEPTH_GAP) { last.b = Math.max(last.b, best); last.n = (last.n || 0) + (n || 0); try { ovfHourNoteSample(src, best, now, true); } catch (_) {} }   // v13.3.3
       else { m.obs.push({ t: now, s: src, b: best, n: n || 0 }); try { ovfHourNoteSample(src, best, now, false); } catch (_) {} }
       m.obs = m.obs.slice(-OVF_DEPTH_MAX);
+      try { nlNoteSupply(best, now); } catch (_) {}
       ovfDepthSave();
     } catch (_) {}
   }
@@ -5669,7 +5671,7 @@
       else if (rOk) learned = L.line;
       else if (hOk) learned = H.line;   // e.g. right after waking / overflow start, before 6 recent scans
       if (learned != null && learned < f) f = Math.max(S0.min, learned);
-      return Math.round(Math.max(OVF_HARD_MIN_PPO, Math.min(S0.base, f)) * 100) / 100;
+      return nlOvfFloor(Math.round(Math.max(OVF_HARD_MIN_PPO, Math.min(S0.base, f)) * 100) / 100, now);
     } catch (_) { return OVF_FLOOR_PPO; }
   }
   function ovfDiagLine(now = Date.now()) {
@@ -5713,8 +5715,8 @@
     const ppo = marg / price;
     const relaxed = !opt.arm && overflowRelaxOk(price, now);   // v13.2.1 / v14.0.0: pure regen overflow >= 4,500 (until <= 4,000), no non-regen orbs
     let need = relaxed
-      ? Math.max(OVF_HARD_MIN_PPO, ovfDynamicFloor(now))       // v14.0.0: cap-scare drops Exchange & Auction Buy-Now to 0.70/O (dynamic >= 0.50 if stuck)
-      : Math.max(EX_NORMAL_FLOOR_PPO, mktNeedPpo(best) * (holdT ? 0.92 : 1));   // v14.0.0: normal mode & non-regen wallet strictly >= 1.30/O
+      ? Math.max(nlOvfHardMin(now), ovfDynamicFloor(now))       // v14.0.0: cap-scare drops Exchange & Auction Buy-Now to 0.70/O (dynamic >= 0.50 if stuck)
+      : nlExFloor(Math.max(EX_NORMAL_FLOOR_PPO, mktNeedPpo(best) * (holdT ? 0.92 : 1)), false, now);   // v14.0.0: normal mode & non-regen wallet strictly >= 1.30/O (v14.0.4: 1.20/O on learned cap-pressure nights)
     const r = { marg, ppo, need, best };
     if (!(ppo >= need)) return { ...r, ok: false, why: ppo.toFixed(2) + ' pts/orb < ' + need.toFixed(2) + ' needed' + (relaxed ? ' (cap-scare)' : ' (normal 1.30 floor)') };
     r.relaxed = relaxed;
@@ -7302,6 +7304,7 @@
   function ordSeen() { if (!S.ordSeenV) { let v = null; try { v = JSON.parse(localStorage.getItem(ORD_SEEN_LS) || 'null'); } catch (_) {} S.ordSeenV = v && typeof v === 'object' ? v : { ids: {}, cancels: {} }; } return S.ordSeenV; }
   function ordSeenSave() { try { const v = ordSeen(), ks = Object.keys(v.ids); for (const k of ks.slice(0, Math.max(0, ks.length - 60))) delete v.ids[k]; localStorage.setItem(ORD_SEEN_LS, JSON.stringify(v)); } catch (_) {} }
   function ordTouch(j, now = Date.now()) {
+    try { nlNoteOrderFill(j, now); nlSampleRegen(now); } catch (_) {}   // v14.0.4 passive night learning
     const v = ordSeen();
     // v12.3.2 audit: an order that filled completely between two reads moves to "closed" - its last fills were never counted (fill rate, fill evidence,
     // a qty-1 order's fill was never seen at all). Closed orders are read only when already tracked (no new entries).
@@ -7348,7 +7351,7 @@
         let pStart = pr && pr.placedAt > 0 ? pr.placedAt : x.t;
         { const c0 = Date.parse(o.createdAt || o.created || '') || 0; if (c0 > 0 && c0 < pStart) pStart = c0; }   // v14.0.3: site createdAt wins when earlier
         const pIdle = Math.max(0, now - pStart);
-        const pStale = (pr && pr.staleMs > 0) ? pr.staleMs : TL_PROBE_STALE_MIN_MS;
+        const pStale = nlStaleMs((pr && pr.staleMs > 0) ? pr.staleMs : TL_PROBE_STALE_MIN_MS, now);   // v14.0.4: wider on learned slow nights
         if (pIdle > pStale) out.push({ o, sp, held, price: p, qty: q, filled: f, why: 'tier-learn probe unfilled for ' + fmtDur(pIdle) + ' (' + held.toLocaleString() + ' orbs held)', idle: true, probe: true });
         continue;
       }
@@ -7415,8 +7418,8 @@
     v.cancels[dk] = (v.cancels[dk] || 0) + 1; const nc = ordNearCapFallback(); v.cancelNext = Date.now() + (nc ? rnd(8, 15) : rnd(25, 60)) * 60e3; (v.cool || (v.cool = {}))[pk.sp.id] = Date.now() + (nc ? rnd(8, 15) : rnd(30, 75)) * 60e3;   // v12.6: near the cap re-place in ~8-15 min
     delete v.ids[String(pk.o.id)]; ordSeenSave();   // v14.0.3: was swallowed by the comment above, so cancels/cooldown were not persisted right away
     stats.ordCancelled = (stats.ordCancelled || 0) + 1;
-    if (pk.probe) tlOnProbeCancelled(pk.sp, pk.o && pk.o.id, pk.price, Date.now());   // v13.3.0: step up tier-learn probe (+6% or floor-miss)
-    else if (pk.idle) ordLineAdj(pk.sp, 1.06);   // sat unfilled at the line: the next one bids a little higher (still under the gate)
+    if (pk.probe) { try { nlNoteStaleCancel(pk.o && pk.o.id, Date.now()); } catch (_) {} tlOnProbeCancelled(pk.sp, pk.o && pk.o.id, pk.price, Date.now()); }   // v13.3.0: step up tier-learn probe (+6% or floor-miss)
+    else if (pk.idle && !nlIsolate(Date.now())) ordLineAdj(pk.sp, 1.06);   // v14.0.4: later-night cancels don't raise the shared line   // sat unfilled at the line: the next one bids a little higher (still under the gate)
     ledRefund((pk.qty - pk.filled) * pk.price, 'the cancelled ' + pk.sp.id + ' order');
     return null;
   }
@@ -7630,6 +7633,256 @@
   const legIconOnlyOn = () => cfg.legIconOnly !== false;
   const tierLearnOn = () => cfg.tierLearn !== false;
 
+  // ───── v14.0.4: Night-Time Learning (ET 22:00-06:59) ─────
+  // Tonight (observeNightId) is OBSERVE ONLY: passive records, zero behavioural change. From the next night on, once a completed night with
+  // real samples exists, nlAdjust(now) may adjust NIGHT HOURS ONLY: overflow wake/snapback, overflow floor (cap-loss protection first:
+  // "even lower pts/orb is better than losing orbs"), probe stale window and a gentle probe bid relaxation. Daytime is never touched.
+  // Zero extra API calls: fed only by Orders reads, Exchange/auction list responses and balance data the page already has.
+  const NL_LS = 'gdao:nightlearn:v1', NL_START_H = 22, NL_END_H = 7, NL_SAMPLE_GAP = 5 * 60e3, NL_KEEP_NIGHTS = 14, NL_ROLL = 7;
+  const NL_CAP_HIT = 4950, NL_NEAR_CAP = 4500, NL_PINNED = 4990;
+  const NL_WAKE_MIN = 4000, NL_SLEEP_MIN = 3500, NL_FLOOR_MIN = 0.50, NL_EMERG_FLOOR = 0.40, NL_EMERG_REGEN = 4850;
+  const NL_NIGHT_STALE_MIN_MS = 65 * 60e3, NL_NIGHT_STALE_MAX_MS = 80 * 60e3;
+  const NL_PROBE_RELAX_PPO = 1.15, NL_EX_NIGHT_FLOOR_PPO = 1.20, NL_PROBE_UP = 1.03;
+  const nlNeutral = () => ({ active: false, level: 0, wake: OVF_WAKE, sleep: OVF_SLEEP, floor: null, staleScale: 1, probeRelax: false, exRelax: false, why: '' });
+  function nlEt(now = Date.now()) {
+    const p = dayRestEtParts(now);
+    return { h: Math.floor(p.minOfDay / 60) % 24, dayKey: p.dayKey };
+  }
+  function nlShiftDay(dayKey, d) {
+    const [y, m, dd] = String(dayKey).split('-').map(Number);
+    return new Date(Date.UTC(y, m - 1, dd + d, 12)).toISOString().slice(0, 10);
+  }
+  const nlIsNight = (now = Date.now()) => { try { const h = nlEt(now).h; return h >= NL_START_H || h < NL_END_H; } catch (_) { return false; } };
+  // night id = ET date of the 22:00 start (22:00 Dec 18 and 02:00 Dec 19 -> 2026-12-18); daytime -> the night that starts that evening
+  function nlNightId(now = Date.now()) {
+    const e = nlEt(now);
+    return e.h < NL_END_H ? nlShiftDay(e.dayKey, -1) : e.dayKey;
+  }
+  function nlMem() {
+    if (!S.nlV) {
+      let v = null; try { v = JSON.parse(localStorage.getItem(NL_LS) || 'null'); } catch (_) {}
+      if (!v || typeof v !== 'object') v = {};
+      if (!v.nights || typeof v.nights !== 'object') v.nights = {};
+      if (!v.observeNightId) {
+        const now = Date.now();
+        v.observeNightId = nlIsNight(now) ? nlNightId(now) : nlEt(now).dayKey;   // next upcoming night when initialised in daytime
+        v.initAt = now;
+        try { localStorage.setItem(NL_LS, JSON.stringify(v)); } catch (_) {}
+      }
+      S.nlV = v;
+    }
+    return S.nlV;
+  }
+  function nlSave() {
+    try {
+      const m = nlMem(), ks = Object.keys(m.nights).sort();
+      for (const k of ks.slice(0, Math.max(0, ks.length - NL_KEEP_NIGHTS))) delete m.nights[k];
+      localStorage.setItem(NL_LS, JSON.stringify(m));
+    } catch (_) {}
+  }
+  function nlNight(id, create = true) {
+    const m = nlMem();
+    if (!m.nights[id] && create) m.nights[id] = { id, regenN: 0, maxRegen: 0, capHits: 0, nearCapSamples: 0, estOrbsCapped: 0, lastRegenAt: 0, lastRegen: null, fills: [], ordFills: 0, stale: 0, sup: [], probeIds: {} };
+    const n = m.nights[id];
+    if (n) { if (!Array.isArray(n.fills)) n.fills = []; if (!Array.isArray(n.sup)) n.sup = []; if (!n.probeIds || typeof n.probeIds !== 'object') n.probeIds = {}; }
+    return n || null;
+  }
+  const nlHasData = (n) => !!n && ((n.regenN || 0) > 0 || (n.fills || []).length > 0 || (n.ordFills || 0) > 0 || (n.stale || 0) > 0 || (n.sup || []).length > 0);
+  // completed nights with real samples, strictly before the reference night, newest last, max 7
+  function nlCompletedNights(refId) {
+    const m = nlMem();
+    return Object.keys(m.nights).filter((k) => k < refId && k >= m.observeNightId && nlHasData(m.nights[k])).sort().slice(-NL_ROLL).map((k) => m.nights[k]);
+  }
+  // 'day' | 'observe' | 'active' (active = a future night after the observe night, with >= 1 completed night of real samples)
+  function nlMode(now = Date.now()) {
+    try {
+      const m = nlMem();
+      if (!nlIsNight(now)) return 'day';
+      const id = nlNightId(now);
+      if (!(id > m.observeNightId)) return 'observe';
+      return nlCompletedNights(id).length ? 'active' : 'observe';
+    } catch (_) { return 'day'; }
+  }
+  function nlMed(a) { if (!a.length) return null; const s = a.slice().sort((x, y) => x - y), k = Math.floor(s.length / 2); return s.length % 2 ? s[k] : (s[k - 1] + s[k]) / 2; }
+  function nlProfile(refId) {
+    const ns = nlCompletedNights(refId);
+    const fills = ns.flatMap((n) => n.fills || []);
+    const lats = fills.map((f) => f.latMs).filter((x) => x >= 0);
+    const stale = ns.reduce((a, n) => a + (n.stale || 0), 0);
+    const capHits = ns.reduce((a, n) => a + (n.capHits || 0), 0);
+    const nearCapSamples = ns.reduce((a, n) => a + (n.nearCapSamples || 0), 0);
+    const maxRegen = ns.reduce((a, n) => Math.max(a, n.maxRegen || 0), 0);
+    const estOrbsCapped = ns.reduce((a, n) => a + (n.estOrbsCapped || 0), 0);
+    const sup = ns.flatMap((n) => n.sup || []);
+    return { nights: ns.length, fills: fills.length, ordFills: ns.reduce((a, n) => a + (n.ordFills || 0), 0), medWaitMs: nlMed(lats), medPpo: nlMed(fills.map((f) => f.ppo).filter((x) => x > 0)), stale, capHits, nearCapSamples, maxRegen, estOrbsCapped, bestSupplyPpo: sup.length ? Math.max(...sup) : null, ids: ns.map((n) => n.id) };
+  }
+  function nlAdjust(now = Date.now()) {
+    const out = nlNeutral();
+    try {
+      if (nlMode(now) !== 'active') { out.why = nlMode(now) === 'observe' ? 'observe only' : 'day (idle)'; return out; }
+      const P = nlProfile(nlNightId(now));
+      out.profile = P;
+      // cap pressure: level 1 light, 2 moderate, 3 hit the cap
+      let lvl = 0;
+      if (P.maxRegen >= 4600 || P.nearCapSamples >= 1) lvl = 1;
+      if (P.maxRegen >= 4900 || P.nearCapSamples >= 4) lvl = 2;
+      if (P.capHits >= 1 || P.maxRegen >= 4950) lvl = 3;
+      const slow = (P.fills >= 1 && P.medWaitMs != null && P.medWaitMs > 60 * 60e3) || (P.stale > P.fills && P.stale >= 1);
+      if (!lvl && !slow) { out.why = 'no adjustment needed'; return out; }
+      out.active = true; out.level = lvl;
+      const why = [];
+      if (lvl) {
+        out.wake = [OVF_WAKE, 4300, 4150, NL_WAKE_MIN][lvl];
+        out.sleep = [OVF_SLEEP, 3800, 3650, NL_SLEEP_MIN][lvl];
+        out.floor = [null, 0.65, 0.58, NL_FLOOR_MIN][lvl];
+        out.emergency = lvl >= 2;
+        why.push('cap pressure L' + lvl + ' (max regen ' + Math.round(P.maxRegen).toLocaleString() + ', cap hits ' + P.capHits + ', near-cap samples ' + P.nearCapSamples + ')');
+      }
+      if (slow) {
+        out.staleScale = NL_NIGHT_STALE_MIN_MS / TL_PROBE_STALE_MIN_MS;   // 45-55 min -> 65-80 min
+        out.probeRelax = true;
+        why.push('slow night fills (med ' + (P.medWaitMs != null ? Math.round(P.medWaitMs / 60e3) + 'm' : '-') + ', ' + P.fills + ' probe fills, ' + P.stale + ' stale cancels)');
+      }
+      out.exRelax = lvl >= 1;   // Exchange / Buy-Now normal night floor may relax to 1.20/O under cap pressure
+      out.why = why.join('; ');
+      return out;
+    } catch (_) { return nlNeutral(); }
+  }
+  // future-night isolation: on nights after the observe night, night probe fills / cancels do not move the shared Tier Learning prices
+  function nlIsolate(now = Date.now()) {
+    try { const m = nlMem(); return nlIsNight(now) && nlNightId(now) > m.observeNightId; } catch (_) { return false; }
+  }
+  // passive regen sample (<= 1 per 5 min, night hours only)
+  function nlSampleRegen(now = Date.now()) {
+    try {
+      if (!nlIsNight(now)) return;
+      const m = nlMem();
+      if (S.nlLastSample && now - S.nlLastSample < NL_SAMPLE_GAP) return;
+      const b = balance(); if (b == null) return;
+      const rb = regenBal(b); if (rb == null || !isFinite(rb)) return;
+      S.nlLastSample = now;
+      const n = nlNight(nlNightId(now));
+      const dt = n.lastRegenAt > 0 ? now - n.lastRegenAt : 0;
+      if (n.lastRegen != null && n.lastRegen >= NL_PINNED && rb >= NL_PINNED && dt > 0 && dt <= 15 * 60e3) {
+        const rate = (typeof refillPerHour === 'function' && refillPerHour() > 0) ? refillPerHour() : 1200;
+        n.estOrbsCapped += Math.round(rate * dt / 3600e3);
+      }
+      n.regenN = (n.regenN || 0) + 1;
+      n.maxRegen = Math.max(n.maxRegen || 0, Math.round(rb));
+      if (rb >= NL_CAP_HIT) n.capHits = (n.capHits || 0) + 1;
+      if (rb >= NL_NEAR_CAP) n.nearCapSamples = (n.nearCapSamples || 0) + 1;
+      n.lastRegenAt = now; n.lastRegen = Math.round(rb);
+      nlSave();
+    } catch (_) {}
+  }
+  function nlNoteProbeFill(sp, price, latMs, now = Date.now()) {
+    try {
+      if (!nlIsNight(now) || !sp) return;
+      const n = nlNight(nlNightId(now));
+      let ppo = 0; try { const ev = ordEvPts(sp); ppo = ev > 0 && price > 0 ? ev / price : 0; } catch (_) {}
+      n.fills.push({ ts: now, sp: sp.id, price: Math.round(price) || 0, ppo: Math.round(ppo * 1000) / 1000, latMs: Math.max(0, Math.round(latMs || 0)) });
+      if (n.fills.length > 60) n.fills = n.fills.slice(-60);
+      nlSave();
+    } catch (_) {}
+  }
+  // every buy-order fill seen on an Orders read (probes + leg-icon + others)
+  function nlNoteOrderFill(j, now = Date.now()) {
+    try {
+      if (!j || j.bad || !nlIsNight(now)) return;
+      const v = ordSeen(), seen = S.nlFillSeen || (S.nlFillSeen = {});
+      let add = 0;
+      for (const o of [...(Array.isArray(j.open) ? j.open : []), ...(Array.isArray(j.closed) ? j.closed : [])]) {
+        if (!o || o.side !== 'buy' || o.id == null) continue;
+        const id = String(o.id), f = Number(o.filled) || 0;
+        if (seen[id] == null) { const x = v.ids[id]; seen[id] = x ? (f > x.f ? x.f : f) : f; }
+        if (f > seen[id]) { add += f - seen[id]; seen[id] = f; }
+      }
+      const ks = Object.keys(seen); if (ks.length > 120) for (const k of ks.slice(0, ks.length - 120)) delete seen[k];
+      if (add > 0) { const n = nlNight(nlNightId(now)); n.ordFills = (n.ordFills || 0) + add; nlSave(); }
+    } catch (_) {}
+  }
+  function nlNoteStaleCancel(orderId, now = Date.now()) {
+    try {
+      if (!nlIsNight(now)) return;
+      const n = nlNight(nlNightId(now));
+      n.stale = (n.stale || 0) + 1;
+      if (orderId != null) n.probeIds[String(orderId)] = now;
+      nlSave();
+    } catch (_) {}
+  }
+  function nlNoteSupply(best, now = Date.now()) {
+    try {
+      if (!nlIsNight(now) || !(best > 0) || !isFinite(best)) return;
+      const n = nlNight(nlNightId(now)), b = Math.round(Math.min(best, 20) * 1000) / 1000;
+      const last = n.sup[n.sup.length - 1];
+      if (n.supAt && now - n.supAt < 60e3) { if (b > last) n.sup[n.sup.length - 1] = Math.max(last || 0, b); return; }
+      n.supAt = now; n.sup.push(b); if (n.sup.length > 80) n.sup = n.sup.slice(-80);
+      nlSave();
+    } catch (_) {}
+  }
+  // ── night-only hooks used by the existing mechanics (all return the unchanged v14.0.3 value unless nlAdjust is active) ──
+  function nlOvfWake(now = Date.now()) { const a = nlAdjust(now); return a.active ? a.wake : OVF_WAKE; }
+  function nlOvfSleep(now = Date.now()) { const a = nlAdjust(now); return a.active ? a.sleep : OVF_SLEEP; }
+  function nlOvfFloor(f, now = Date.now()) {
+    try {
+      const a = nlAdjust(now); if (!a.active || !(a.floor > 0)) return f;
+      let nf = Math.min(f, a.floor), hard = NL_FLOOR_MIN;
+      if (a.emergency) { const rb = regenBal(balance()); if (rb != null && rb >= NL_EMERG_REGEN) { nf = Math.min(nf, NL_EMERG_FLOOR); hard = NL_EMERG_FLOOR; } }
+      return Math.round(Math.max(hard, nf) * 100) / 100;
+    } catch (_) { return f; }
+  }
+  function nlOvfHardMin(now = Date.now()) {
+    try {
+      const a = nlAdjust(now); if (!a.active || !(a.floor > 0)) return OVF_HARD_MIN_PPO;
+      if (a.emergency) { const rb = regenBal(balance()); if (rb != null && rb >= NL_EMERG_REGEN) return NL_EMERG_FLOOR; }
+      return Math.min(OVF_HARD_MIN_PPO, NL_FLOOR_MIN);
+    } catch (_) { return OVF_HARD_MIN_PPO; }
+  }
+  function nlStaleMs(pStale, now = Date.now()) { try { const a = nlAdjust(now); return a.active && a.staleScale > 1 ? Math.round(pStale * a.staleScale) : pStale; } catch (_) { return pStale; } }
+  function nlProbeCeil(sp, ceil, now = Date.now()) {
+    try {
+      const a = nlAdjust(now); if (!a.active || !a.probeRelax || !sp || sp.id === 'leg-icon') return ceil;
+      const ev = ordEvPts(sp); if (!(ev > 0)) return ceil;
+      return Math.max(ceil, Math.min(mktPerBuyMax(), Math.floor(ev / NL_PROBE_RELAX_PPO)));
+    } catch (_) { return ceil; }
+  }
+  function nlProbePrice(sp, p, now = Date.now()) {
+    try {
+      const a = nlAdjust(now); if (!a.active || !a.probeRelax || !(p > 0) || !sp || sp.id === 'leg-icon') return p;
+      const ceil = nlProbeCeil(sp, tlCeilPrice(sp), now);
+      return Math.min(ceil, Math.max(p, tlRoundPrice(p * NL_PROBE_UP)));
+    } catch (_) { return p; }
+  }
+  function nlExFloor(floor, relaxed, now = Date.now()) {
+    try { if (relaxed) return floor; const a = nlAdjust(now); return a.active && a.exRelax ? Math.min(floor, NL_EX_NIGHT_FLOOR_PPO) : floor; } catch (_) { return floor; }
+  }
+  function nlDiagLine(now = Date.now()) {
+    try {
+      nlSampleRegen(now);
+      const m = nlMem(), mode = nlMode(now), id = nlNightId(now);
+      const done = Object.keys(m.nights).filter((k) => k >= m.observeNightId && nlHasData(m.nights[k]) && (k < id || !nlIsNight(now))).length;
+      const cur = m.nights[id] || null;
+      const prevIds = Object.keys(m.nights).filter((k) => k < id && nlHasData(m.nights[k])).sort();
+      const last = prevIds.length ? m.nights[prevIds[prevIds.length - 1]] : null;
+      const show = nlIsNight(now) ? cur : (last || cur);
+      const showLbl = nlIsNight(now) ? 'tonight ' + id : (last ? 'last night ' + last.id : 'none');
+      const modeTxt = mode === 'observe' ? 'OBSERVE ONLY (' + (id === m.observeNightId || !nlIsNight(now) ? 'tonight ' : 'night ') + m.observeNightId + ')' : mode === 'active' ? 'ACTIVE' : 'DAY (idle)';
+      const a = nlAdjust(now);
+      const fm = (n) => n ? Math.round(n.maxRegen || 0).toLocaleString() : '-';
+      const fills = show ? (show.fills || []) : [];
+      const medW = fills.length ? Math.round(nlMed(fills.map((f) => f.latMs)) / 60e3) + 'm' : '-';
+      let adj = 'none';
+      if (mode === 'observe') adj = 'none (observe only)';
+      else if (mode === 'day') {   // preview what the coming night would do
+        const nxId = id > m.observeNightId && nlCompletedNights(id).length ? nlAdjust(ptNyToUtcSafe(id)) : null;
+        adj = !nxId ? 'none (coming night ' + id + ' is observe only)' : nxId.active ? 'next night ' + id + ': wake ' + nxId.wake + '/snapback ' + nxId.sleep + (nxId.floor ? ', overflow floor ' + nxId.floor.toFixed(2) : '') + (nxId.staleScale > 1 ? ', probe stale 65-80m' : '') + (nxId.probeRelax ? ', probe bid +3% (>= 1.15/O)' : '') + (nxId.exRelax ? ', Ex/BN night floor 1.20/O' : '') + ' — ' + nxId.why : 'none — ' + nxId.why;
+      }
+      else if (a.active) adj = 'wake ' + a.wake + '/snapback ' + a.sleep + (a.floor ? ', overflow floor ' + a.floor.toFixed(2) + (a.emergency ? ' (0.40 only if regen >= 4,850)' : '') : '') + (a.staleScale > 1 ? ', probe stale 65-80m' : '') + (a.probeRelax ? ', probe bid +3% (>= 1.15/O)' : '') + (a.exRelax ? ', Ex/BN night floor 1.20/O' : '') + ' — ' + a.why;
+      else adj = a.why || 'none';
+      return 'Night Learning: ' + modeTxt + ' | nights logged ' + done + ' | ' + showLbl + ': max regen ' + fm(show) + ', cap hits ' + (show ? show.capHits || 0 : 0) + ', near-cap ' + (show ? show.nearCapSamples || 0 : 0) + ', ~' + (show ? Math.round(show.estOrbsCapped || 0) : 0) + 'o capped, probe fills ' + fills.length + ' (med wait ' + medW + '), all order fills ' + (show ? show.ordFills || 0 : 0) + ', stale cancels ' + (show ? show.stale || 0 : 0) + ', best night supply ' + (show && (show.sup || []).length ? Math.max(...show.sup).toFixed(2) + '/O' : '-') + ' | adjustments: ' + adj;
+    } catch (e) { return 'Night Learning: ?'; }
+  }
+  function ptNyToUtcSafe(id) { try { const [y, m, d] = id.split('-').map(Number); return ptNyToUtc(y, m, d, 23, 0); } catch (_) { return Date.now(); } }
   // ───── v13.3.0: Tier Learning Mode (calibration probes alongside Legendary Icon only) ─────
   // Runs small qty=1 calibration probe orders on non-leg-icon tiers to discover each tier's consistent clearing price
   // (starting near 1.50 pts/orb, walking down to 1.20 pts/orb floor on unfilled cancels, tightening -3% on fast fills <=25m,
@@ -7693,7 +7946,7 @@
   function tlCeilPrice(sp) {
     const ev = ordEvPts(sp);
     if (!(ev > 0)) return 0;
-    return Math.min(mktPerBuyMax(), Math.floor(ev / TL_FLOOR_PPO));
+    return nlProbeCeil(sp, Math.min(mktPerBuyMax(), Math.floor(ev / TL_FLOOR_PPO)));   // v14.0.4: night-only relaxation down to 1.15/O on learned slow nights
   }
   // ───── v13.3.4 passive Exchange reference per buy-order tier (sold = last sale, from = current lowest ask) ─────
   const TL_ASK_LS = 'gdao:tl-ask:v1';
@@ -7792,7 +8045,7 @@
     const raw = Math.max(qf, top != null ? top + 1 : 0, Math.round(ev / TL_START_PPO));
     return Math.min(ceil, Math.max(qf, tlRoundPrice(raw)));
   }
-  function tlProbePrice(sp, now = Date.now()) {
+  function tlProbePriceDay(sp, now = Date.now()) {
     const ev = ordEvPts(sp);
     if (!(ev > 0)) return null;
     const ceil = tlCeilPrice(sp), qf = ordQuickFloor(sp);
@@ -7811,6 +8064,7 @@
     }
     return tlStartPrice(sp, now);
   }
+  function tlProbePrice(sp, now = Date.now()) { const p = tlProbePriceDay(sp, now); return p > 0 ? nlProbePrice(sp, p, now) : p; }
   // v14.0.3: adopt an open qty-1 order on an active Tier Learning tier whose price equals that tier's last probe price but whose id
   // was never tracked (placement reply without an id and no promotion). Without this, Legendary Icon only treats it as a user order
   // and the 45-55 min probe stale timer never applies. Adoption time = the site's createdAt when known, else when first seen.
@@ -8034,6 +8288,8 @@
     tlSave();
   }
   function tlRecordFill(sp, price, latMs, now = Date.now()) {
+    try { nlNoteProbeFill(sp, price, latMs, now); } catch (_) {}
+    if (nlIsolate(now)) return;   // v14.0.4: later-night fills are logged for night learning only; shared Tier Learning price/median untouched
     const t = tlTier(sp.id);
     const ev = ordEvPts(sp);
     const ppo = ev > 0 && price > 0 ? ev / price : 0;
@@ -8071,6 +8327,7 @@
       delete v.probes[String(orderId)];
     }
     const t = tlTier(sp.id);
+    if (nlIsolate(now)) { tlSave(); return; }   // v14.0.4: later-night stale cancels don't step the shared price up
     const ceil = tlCeilPrice(sp), qf = ordQuickFloor(sp);
     if (price >= ceil) {
       t.floorMisses = (t.floorMisses || 0) + 1;
@@ -8820,7 +9077,7 @@
     if (d.fails >= 3 && now - (d.failAt || 0) >= 60 * 60e3) { d.fails = 0; ordDaySave(); ordNote('buy orders back on after a 1 h pause'); }   // v12.5: was off for the rest of the ET day
     if (d.fails >= 3 || d.n >= ORD_DAY_N) { S.ordNextAt = now + 60 * 60e3; return 0; }
     if ((balance() || 0) < ordKeep() + 300) {
-      let staleProbe = false; try { staleProbe = Object.values(tlMem().probes).some((pr) => pr && !pr.done && now - (pr.placedAt || now) > (pr.staleMs || TL_PROBE_STALE_MAX_MS)); } catch (_) {}
+      let staleProbe = false; try { staleProbe = Object.values(tlMem().probes).some((pr) => pr && !pr.done && now - (pr.placedAt || now) > nlStaleMs(pr.staleMs || TL_PROBE_STALE_MAX_MS, now)); } catch (_) {}
       if (!staleProbe) { S.ordNextAt = now + rnd(8, 15) * 60e3; return 0; }   // v14.0.3: still visit to cancel a stale probe (cancelling frees its orbs)
     }
     { const idle = ordIdleSkip(now);   // v12.6.3: no visit, no hourly visit budget spent
@@ -9364,6 +9621,7 @@
   // ───────────────────────── main loop (one action at a time) ─────────────────────────
   let wake = null;
   async function step() {
+    try { nlSampleRegen(Date.now()); } catch (_) {}
     S.nextAt = 0; S.phase = null;
     if (OLD_HUDS.some((id) => document.getElementById(id))) return setStatus('An older GD auto script is running — disable it in Tampermonkey', 'bad'), 5000;
     if (inMaintenance()) return setStatus('Site maintenance — the page reloads itself when gachagd is back', 'idle'), 15000;
@@ -9774,6 +10032,7 @@
         `Day Rest: ${dayRestSummary()}`,
         ovfDiagLine(),
         ovfHoursDiagLine(),
+        nlDiagLine(),
         ...(d ? [`Today: net ${Math.round((d.pts || 0) - (d.loss || 0)).toLocaleString()} pts, ${Math.round(d.spent || 0).toLocaleString()} orbs spent`] : []),
         `Recent log:`,
         ...(S.uiLog || []).slice(0, 12).map((e) => `  [${new Date(e.t).toTimeString().slice(0, 8)}][${e.cat}] ${e.msg}`),
@@ -10329,7 +10588,7 @@
         db.className = 'chip ' + (dqsChk.ok ? 'good' : /circuit/i.test(dqsChk.why) ? 'warn' : '');
       }
       html('[data-dqsintel]', 'Today: <b>' + dqsD.copies.toLocaleString() + '/' + DQS_DAILY_MAX_COPIES.toLocaleString() + '</b> sold (' + dqsD.sessions + '/' + DQS_DAILY_MAX_SESSIONS + ') · <b>+' + dqsD.orbs.toLocaleString() + 'o</b> · <b>+' + Math.round(dqsD.net).toLocaleString() + ' net pts</b><br>' + esc(dqsStatusShort(now)));
-    { const dr = dayRestActive(now), tb = h.querySelector('[data-tbobadge]'), mxO = tboMaxOpen(now), pf = tboProofStats(); if (tb) { tb.textContent = dr.active ? 'Day Rest' : cfg.targetedOrders === false ? 'OFF' : tboPilotOpenOrders().length + '/' + mxO + (tboCoreActive(now) ? ' pilot' : ' open'); tb.className = 'chip ' + (dr.active ? 'warn' : 'good'); } html('[data-tbointel]', 'Sweeper: ' + esc(tboStatusShort(now)) + '<br>Proof: <b>' + pf.fills + '/' + pf.placed + '</b> fills · <b>+' + pf.ptsGained.toLocaleString() + ' pts</b> (' + pf.orbsSpent.toLocaleString() + 'o' + (pf.realizedPpo != null ? ' · ' + pf.realizedPpo.toFixed(2) + '/O' : '') + ')<br>Day Rest: ' + esc(dayRestSummary(now))); }
+    { const dr = dayRestActive(now), tb = h.querySelector('[data-tbobadge]'), mxO = tboMaxOpen(now), pf = tboProofStats(); if (tb) { tb.textContent = dr.active ? 'Day Rest' : cfg.targetedOrders === false ? 'OFF' : tboPilotOpenOrders().length + '/' + mxO + (tboCoreActive(now) ? ' pilot' : ' open'); tb.className = 'chip ' + (dr.active ? 'warn' : 'good'); } html('[data-tbointel]', 'Sweeper: ' + esc(tboStatusShort(now)) + '<br>Proof: <b>' + pf.fills + '/' + pf.placed + '</b> fills · <b>+' + pf.ptsGained.toLocaleString() + ' pts</b> (' + pf.orbsSpent.toLocaleString() + 'o' + (pf.realizedPpo != null ? ' · ' + pf.realizedPpo.toFixed(2) + '/O' : '') + ')<br>Day Rest: ' + esc(dayRestSummary(now)) + '<br>' + esc(nlDiagLine(now))); }
     }
     html('[data-aucintel]', topA
       ? `${esc(aucRungLine())}<br>Top: <b>${esc(aucCandLabel(topA))}</b> · ${aucInBand(topA) ? 'in band' : 'below band'} · ${aucCandVal(topA)} · ${aucCandPts(topA)} · T${topA.dem} (${topA.opp ? topA.opp.toFixed(1) : '?'} o/pt)`
@@ -10371,7 +10630,7 @@
     try { buildHud(); } catch (e) { warn('hud build', e); }
     setStatus('Starting…', 'work');
     setInterval(() => { try { paint(); } catch (_) {} try { updateTick(); } catch (_) {} }, 1000);   // v12.6.9: update checks driven by the 1 s paint timer too
-    S.wd.tick = Date.now(); setInterval(() => { try { wdTick(); } catch (e) { warn('watchdog error', e); } }, 15e3);   // v11.5
+    S.wd.tick = Date.now(); setInterval(() => { try { wdTick(); } catch (e) { warn('watchdog error', e); } try { nlSampleRegen(Date.now()); } catch (_) {} }, 15e3);   // v11.5
     log(`ready — daily orbs → Daily/free packs → ${cfg.mode} pack pick (one at a time)`);
     try { maybeRefreshMarket().catch((e) => warn('first market refresh', e)); } catch (e) { warn('first market refresh', e); }
     try { armSignedPoll(nextSignedDelay(), false); } catch (e) { warn('signed poll', e); }
@@ -10384,6 +10643,7 @@
     Object.assign(window.__gdao, { claimPressure, dealHold, dealBuf, dealExcess, ordPendingNeed, sellDest, sellRate, mktReqMatches, onMarketOrder, tgtBlocksOpen, sleep, passGuard, passResume, PASS_ABORT, hpress, apiGet, tgtOnChange, tgtSaneWhy, tgtLoad, tgtSave, tgtArm, tgtDisarm, tgtCheck, tgtNeed, tgtFunded, tgtInit, markGone, goneFromRequest, batchEnd, sellGainOk, protectReason, batchGate, claimMayProceed, ordSizing, ordGatePrice, pullsMissingFrom, onOpenedCards, forgetCopy, wdDecide, wdTick, WD_STUCK_RE, MKT_MIN_PPO, MKT_EDGE, MKT_RESERVE, MKT_PER_BUY_MAX, versionKey, ordKeep, packInfo, dupMarginal, SELL_MIN_GAIN, SELL_MIN_EDGE, loop });
   }
   if (typeof window !== 'undefined' && window.__GDAO_TEST__) Object.assign(window.__gdao, { EX_NORMAL_FLOOR_PPO, OVF_FLOOR_PPO, OVF_WAKE, OVF_SLEEP, OVF_HARD_MIN_PPO, OVF_STAGES, overflowRelaxActive, overflowRelaxBudget, overflowRelaxOk, ovfDynamicFloor, ovfDiagLine, TBO_MIN_PPO, tboCandPpo, tboPilotOpenOrders, tboOtherPlainOpen, tboIsSweeperOrder, tlAdoptProbe, ORD_RETIRED_IDS, TBO_SIDE_MAX_OPEN, TBO_MAX_OPEN, TBO_PROOF_LS, TBO_TARGET_BIDS, tboPrintKey, tboOwnershipSets, tboPlanCandidates, tboMixPick, tboCoreActive, tboMaxOpen, tboCorePendingWhy, tboCoreReserve, tboSurplusBal, tboCanPlace, tboOpenOrders, tboOpenPrintSet, tboProofMem, tboProofOnPlaced, tboSyncMine, tboProofStats, tboDiagLines, tboStatusShort, maybeTargetedOrders, ordSpecOf, ordSpecNormSet, ordOrderSet, ordNormCombo, tlAskMem, tlAskNoteMarket, tlExchangeAsk, tlAnchorPrice, tlSpecBusy, TL_WHITELIST, ordOpenSpecNames, ordSpecOpenAnywhere, ordMineLists, TL_ASK_LS, AUC_HARD_DAY_LISTS, aucListedToday, aucDayListFull, aucNoteCreated, aucMyOpenCount, aucLiveRows, aucLiveHtml, aucDay, aucDaySave, aucSellMem, onAucMine, aucListDue, copyDiagText, tierLearnOn, TIER_LEARN_LS, TL_START_PPO, TL_FLOOR_PPO, TL_GRAD_MIN_FILLS, TL_GRAD_MAX_MED_MS, TL_GRAD_MIN_MED_PPO, TL_FAST_MS, TL_STEADY_MAX_MS, TL_STEP_UP, TL_STEP_DN, TL_DEAD_COOLDOWN_MS, TL_FLOOR_MISS_MAX, TL_PROBE_STALE_MIN_MS, TL_PROBE_STALE_MAX_MS, TL_DEFAULT_PRICE_CAP, tlMem, tlSave, tlTier, ordEvPts, tlRoundPrice, tlCeilPrice, tlStartPrice, tlProbePrice, tlMaxOpenProbes, tlOpenProbes, ordLiScaleBase, ordLiQmax, ordLiExtraQty, ordLiWantsMore, ordMoreWaiting, ordCancelLookalikes, ordStalePick, tlIsProbeOrder, tlFreeAfterLegIcon, tlEvalProbe, tlPickProbe, tlOnProbePlaced, tlRecordFill, tlOnProbeCancelled, tlSyncMine, tlDiagLines, tlPickProbe, tlEvalProbe, ORD_SPECS, overflowRelaxActive, overflowRelaxBudget, overflowRelaxOk, OVF_FLOOR_PPO, OVF_WAKE, OVF_SLEEP, OVF_HARD_MIN_PPO, OVF_STAGES, OVF_DEPTH_LS, ovfDepthMem, ovfDepthNote, ovfDepthScanExchange, ovfDepthScanAuction, ovfDepthNoteBuy, ovfLearnedLine, ovfStuckMs, ovfStage, ovfDynamicFloor, ovfDiagLine, ovfEtHour, ovfHourLine, ovfHourStats, ovfHoursDiagLine, ovfHourNoteSample, ovfHourNoteFill, OVF_HOUR_WIN, OVF_HOUR_MIN, onMarketList, onAucList, marketCandidates, aucBnScan, ordCancelOne, tboCancelOne, legIconOnlyOn, ordCommitOf, ordReserveStrict, fishStats, fishOrbCap, legIconReserve, fishBlockWhy, ordOpenIsLegIcon, FISH_MAX_OPEN, ordReserveOverflow, ovfSpendBal, ordSpendFree, tboOrderIsLegIcon, ORD_SET_LABELS, ORD_SET_DIFFS, ORD_HIGH_EV_PPO, ordSpecSet, ordSpecMatch, ordSetLabel, ordSetDiffs, ordSetSpecLeft, ordEmStdBlocked, ordMixProfile, ordMixPick, ordReadForm, ordFormOk, ordQuoteOk, TBO_MAX_OPEN, TBO_DAY_MAX, TBO_GAP_MS, TBO_STALE_MS, tboDay, tboPrintKey, tboItemKey, tboOpenOrders, tboOwnershipSets, tboPlanCandidates, tboMixPick, tboStalePick, tboReadForm, tboFormOk, tboCanPlace, tboPlaceOne, maybeTargetedOrders, tboStatusShort, AUC_SNIPE_MIN_PPO, AUC_SNIPE_HIGH_PPO, AUC_SNIPE_DAY_WINS, AUC_SNIPE_DAY_ORBS, aucSnipeEval, aucPlain, DAY_REST_CAP_WAKE, DAY_REST_CAP_SLEEP, dayRestEtParts, dayRestGenerate, dayRestSchedule, dayRestActive, dayRestSummary, DQS_DAILY_MAX_COPIES, DQS_SESSION_COOLDOWN_MS, sellOne, qsLogLoad, qsLogAdd, qsDiagLines, QS_LOG_MAX, dqsTargetOrbs, dqsRate, dqsQuickSellOrbs, dqsCardMarketVal, dqsProtectReason, dqsShouldRun, dqsPlanBatch, dqsMatchDomRow, dqsClearCollectionFilters, dqsExecuteBatch, maybeDeepQuickSell, ptsNow, dqsDay, dqsStatusShort, DQS_EV_MARGIN, DQS_AUC_VAL_FLOOR, DQS_DAILY_MAX_SESSIONS, DQS_SESSION_MAX_COPIES, onLoaderUpdated, tryReloadNow, copyDiagText, isIdle, aucInBand, aucBandNow, aucMineMatch, onAucMine, aucSellMem, aucRungLine, aucCandVal, aucCandLabel, aucCandPts, uiAucTop, buildHud, paint, sporadicPick, nonRepeatGap, sporadicOrder, aucEffScore, realRate, ordSpecLeft, ordRankSpecs, ordPrimarySpec, ordSecondarySpec, ordSpecStalled, aucListGapMs, updateTick, directUpdateCheck, applyRemoteVersion, tryReloadNow, ordLegIconStalled, ordLegIconOpenAge, ordPlan, BUY_FLOOR_PPO, buyWaitForCap, mktEval, aucCeil, mfCapImminent, ordNearCapFallback, ordCommitted, ordEval, ORD_SPECS, ordIdleSkip, aucBuyLegIconSkip, aucListDue, ordFillsStalled, ordFillsFast, exLegIconSkip, isPaidPack, paidPacksOff, capSweep, capSweepMode, capSweepNeed, capSweepMissed, mktSpendBal, packBal, marketOnlyStep, windfallWake, ordBookAt, ordBookProbe, open, maybeSell, aucPending, ordBeatsTarget, dealHoldTarget, aucOverflowNeed, aucHasOverflow, aucOrderKeep, aucSnipeKeep, ledEscrowReconcile, aucSnipeWatch, aucBnScan, aucReleasePick, aucBuyBackoff, aucScan, aucExpNet, aucPSell, AUC_PEER_K, aucDay, aucDaySave, mktOrderReserve, ordLastFill, attMarginal, attOptions, attOrderRate, attSupply, attSupplyNote, aucPx, aucPxFill, aucSellCandsQ, aucSellOne, aucWindowNext, AUC_NEVER_KEY, itemKeyOf, aucDecide, aucSellPool, aucSellCands, aucLadder, aucLadderOutcome, aucHoursFor, aucEndOk, aucQuoteMem, aucQuoteFrom, realRate, ordFillPrice, ordQuickFloor, ordStalePick, ordTouch, ordSeen, ordBookMem, ordNeedPpo, ordGatePrice, ordPlan, ordEval, ordSizing, windfall, windfallHeld, mktPerBuyMax, packCal, packCalAdd, packCalMem, ledWallet, ledRefund, ledCredit, mktBestPts, mktEval, regenBal, mktNeedPpo, nearCap });   // v12.1 tests
+  if (typeof window !== 'undefined' && window.__GDAO_TEST__) Object.assign(window.__gdao, { nlEt, nlIsNight, nlNightId, nlMem, nlNight, nlMode, nlProfile, nlAdjust, nlIsolate, nlSampleRegen, nlNoteProbeFill, nlNoteOrderFill, nlNoteStaleCancel, nlNoteSupply, nlDiagLine, nlOvfWake, nlOvfSleep, nlOvfFloor, nlOvfHardMin, tlProbePriceDay, copyDiagText });
   document.addEventListener('gd-loader-updated', (e) => { if (S.booted) onLoaderUpdated(e); else S.pendingLoaderUpdate = e; });
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', boot); else boot();
 })();
