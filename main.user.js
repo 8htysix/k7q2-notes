@@ -1,7 +1,8 @@
 // ==UserScript==
 // @name         GD Gacha - Auto Opener (Points + Signed)
 // @namespace    http://tampermonkey.net/
-// @version      14.0.9
+// @version      14.0.10
+// v14.0.10: faster leg-icon downward learning (David 2026-12-19 10:40 AM) - a fill within 15 min lowers the learned line 3% (ORD_LINE_SUPER_DN 0.97) instead of 1.5%; 15-20 min fills keep -1.5%; slow-fill bounce-back unchanged. Orders with base >= 2,000o: upward humanising jitter scaled to 0-0.5% (was 0-2%) and rounded up to 5o (was 25o), so step-downs are not erased; still never under the quick-sell floor or competing top bid + 1. base < 2,000o unchanged.
 // v14.0.9: Deep Quick-Sell rate fix (David 2026-12-19 10:23 AM) - dqsRate no longer falls back to the pack rate just because leg-icon fills took 45-78 min (aucOrderRate needs 2 fills <= 30 min); when aucOrderRate is null and orders are on, Deep Quick-Sell uses the active buy-order reinvestment rate 0.85 x pts/orb of leg-icon (recent fill within 24h at <= 3 h latency, or no latency history yet with ppo >= 1.20) or the best active ranked non-retired order tier (ppo >= 1.20, unowned levels left), never below the pack rate. Badge/Diag show the active cutoff and report "No eligible spares" (badge "No spares") when nothing passes, instead of sitting on "Top-up ready". aucOrderRate / ordFillsFast / auction pricing unchanged.
 // v14.0.8: em-myth-holo and em-myth-fa retired from buy orders (David 2026-12-19) - added to ORD_RETIRED_IDS: never ranked in Dynamic Buy Order Intelligence, never Primary/Secondary, never placed as generic buy orders (ordEval refuses them), never picked by ordMixPick, and never planned by the Targeted Print Sweeper (easy-medium|mythic|foil / full-art). Existing open orders of those tiers are still recognised and left alone (never auto-cancelled).
 // v14.0.7: higher floors for more points per orb (David 2026-12-19) - Targeted Print Sweeper hard floor 1.25 -> 1.40/O (tier A 1.35, tier B 1.25 -> 1.40); normal Exchange & Auction Buy-Now floor 1.30 -> 1.40/O; Auction Sniper floor 1.35 -> 1.40/O (HUD / Diag labels updated). Cap protection unchanged: overflow floor 0.70 (hard min 0.65), cap-pinned 0.50-0.58 (0.40 Night Learning emergency), Night Learning night adjustments intact. Sweeper no longer overbids to rule.target when a lower observed topBid is known: price starts at max(qsFloor, topBid + 1) (still capped by maxBid, still lowered by refAnchor / sold discounts); unknown topBid falls back to rule.target as before.
@@ -226,7 +227,7 @@
       if (typeof window !== 'undefined' && window.__gdOpenerVersion) return String(window.__gdOpenerVersion);
       if (typeof GM_info !== 'undefined' && GM_info.script && GM_info.script.version) return String(GM_info.script.version);
     } catch (e) {}
-    return '14.0.9';
+    return '14.0.10';
   })();
   function fmtCheckTime(ts) {
     try { return new Date(ts).toLocaleTimeString('en-US', { timeZone: 'America/New_York', hour: 'numeric', minute: '2-digit' }); } catch (e) { return ''; }
@@ -7373,6 +7374,7 @@
   // quick-sell after the 2% fee. So an order fills only if  price > quick-sell of the card (after fee)  AND  price > every competing bid for that card.
   // Below that line it sits forever with its orbs held (David's orders at a wallet-capped 633). Price = the fill line, never the gate (the seller gets OUR price).
   // starting fill lines = the median price sellers actually took from orders, Dec 14-16 (public item books, 90 sampled items; ANALYSIS.md §12)
+  const ORD_SUPER_FAST_MS = 15 * 60e3, ORD_LINE_SUPER_DN = 0.97;   // v14.0.10: a fill within 15 min lowers the learned line 3%
   const ORD_LINE_DN = 0.985;   // v12.2: a quick fill lowers the learned line 1.5% (was 3%: it walked bids under the competing line; sim +200 pts/h base, pess/stall unchanged)
   const ORD_FILL_DEFAULT = { 'leg-icon': 2700, 'em-leg-golden': 420, 'em-leg-holo': 525, 'em-leg-fa': 625, 'em-myth-holo': 2250, 'em-myth-fa': 2675, 'em-leg-std': 155, 'em-myth-std': 801, 'hi-myth-std': 801, 'hi-leg-std': 205, 'epic-icon': 610, 'leg-std': 346, 'myth-std': 1510, 'leg-holo': 1510, 'leg-fa': 1550, 'myth-fa': 5900, 'myth-holo': 5400 };   // v13.2.0
   const ORD_BOOK_LS = 'gdao:ordbook:v1', ORD_BOOK_TTL = 3 * 3600e3, ORD_SEEN_LS = 'gdao:ordseen:v1', ORD_CANCEL_DAY_MAX = 6, ORD_REAL_K = 0.8;
@@ -7391,7 +7393,8 @@
     const top = ordBookTop(sp, now);
     const base = Math.max(ordQuickFloor(sp), ordLine(sp), top != null ? top + 1 : 0);
     if (!S.ordJit || now > S.ordJit.until) S.ordJit = { f: 1 + rnd(0, 0.02), until: now + rnd(2, 5) * 3600e3 };
-    const p = Math.ceil(base * S.ordJit.f), step = p >= 2000 ? 25 : p >= 500 ? 5 : 1;
+    const jit = base >= 2000 ? 1 + (S.ordJit.f - 1) * 0.25 : S.ordJit.f;   // v14.0.10: >= 2,000o -> 0-0.5% upward jitter
+    const p = Math.ceil(base * jit), step = base >= 2000 ? 5 : p >= 2000 ? 25 : p >= 500 ? 5 : 1;   // v14.0.10: >= 2,000o rounds up to 5o
     return Math.ceil(p / step) * step;
   }
   // order book probe: the same item read the page makes when a card is opened, for up to 3 listed items of the spec (≤ once per 3 h per spec)
@@ -7571,7 +7574,8 @@
     const v = ordSeen(); v.lat = v.lat || {}; const L = v.lat[sp.id] || (v.lat[sp.id] = []);
     L.push([Date.now(), Math.round(lat)]); while (L.length > 30) L.shift();
     const st = v.walk || (v.walk = {}), w = st[sp.id] || (st[sp.id] = { dn: 0 });
-    if (lat <= ORD_FAST_MS) { ordLineAdj(sp, ORD_LINE_DN); w.dn++; }
+    if (lat <= ORD_SUPER_FAST_MS) { ordLineAdj(sp, ORD_LINE_SUPER_DN); w.dn++; }   // v14.0.10
+    else if (lat <= ORD_FAST_MS) { ordLineAdj(sp, ORD_LINE_DN); w.dn++; }
     else if (lat > 2 * ORD_SLOW_MS) { ordLineAdj(sp, 1.04); w.dn = 0; }
     else if (lat > ORD_SLOW_MS && w.dn > 0) { ordLineAdj(sp, 1 / ORD_LINE_DN); w.dn--; }
     ordSeenSave();
