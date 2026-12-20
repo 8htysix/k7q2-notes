@@ -1,7 +1,8 @@
 // ==UserScript==
 // @name         GD Gacha - Auto Opener (Points + Signed)
 // @namespace    http://tampermonkey.net/
-// @version      14.2.0
+// @version      14.2.1
+// v14.2.1: 5-clean-scan bug hunt (David 2026-12-19) - fixes (1) unescaped '(?!\d)' in tboCancelOne priceRe (was matching 155 inside 1550); (2) unescaped '(^|\D)', '(?!\d)', and '\b' (compiled as ASCII backspace!) in ordCancelOne probe fallback row matcher; (3) HUD dayRest checkbox rendering checked when cfg.dayRest !== true; (4) tboStalePick & tboCancelOne falling back to plain|<key>|<mods>|<series> item parsing + tboProofMem/tboRarityOfKey when o.card is absent.
 // v14.2.0: Consistency overhaul & 5-pass bug hunt (David 2026-12-19) - (1) fixes ordBookProbe S.mkt.list bug (was reading undefined e.card, returning empty!) + tie-preserving mineCnt; active open-order probing (ORD_BOOK_TTL 45m, 1 open spec/visit); strict p < top outbid detection (self-outbid immune, FIFO tie priority, 2/2h anti-ping-pong) + probe outbid + legacy >135m x.stale clamp; (2) fast outbid re-place (2-4m cooldown vs 20-45m trap, ORD_CANCEL_DAY_MAX 18, syncs ordLine to top+1); (3) gentle book-anchored fast-fill step-down (-1.5%/-0.75%, max -25o/-15o on >=2,000o, never below top+1); (4) fixes graduated Tier Learning abandonment (ordSpecGraduated keeps em-leg-holo/em-leg-fa active under legIconOnly with leg-icon first-dibs) + book-anchored tlProbePriceDay; (5) fixes Sweeper book-anchoring, live rule.maxBid (1.20/O ceiling via dynNormalFloor), Tier B cancel bug, and strict p < refTop outbid rotation; (6) Daytime Rest OFF by default (one-time migration; Nightly Rest 80-85% stays ON + wakes Orders/Exchange/Auctions) and tighter ordMixProfile jitter (0.85-1.15); (7) adds ['mythic','Any'] to MKT_VIEWS, preserves S.aucSellOnly in maybeAuction, seeds empty S.mkt.list, updates SCRIPT_VERSION fallback to 14.2.0; (8) adds Consistency telemetry line to Copy Diag. Zero extra API calls; all safety bans unchanged.
 // v14.1.2: Nightly Rest wake fix (David 2026-12-19 8:29 PM) - rest now ends at a jittered 80-85% of the cap (~4,000-4,250 of 5,000, hard ceiling 88% / 4,400) instead of 90-95% / 97%, so waking leaves ~40-50 min of regen before 5,000; a rest already running or planned from an older version is migrated to the new band on its next tick; when rest ends, the Exchange / auction Buy-Now visit timers are cleared so one immediate overflow pass runs instead of waiting out the 4-12 min gap. Start-time logic, jitter and delays unchanged.
 // v14.1.1: Deep Quick-Sell row-match fix (David 2026-12-19 5:05 PM) - Sell custom list rows are recognised in both layouts (market "selling" layout with "Standard · Common" in <small>, and the plain picking layout where <small> is the level code and Version/Rarity are separate columns); version label may carry "Series N" / "Vintage" / signed text; a row locked by the site (Favorite, On hold, Listed ...) shows a text label instead of the stepper and is skipped as locked; search commits with Enter and waits for results to settle; stale search text is cleared first; the batch stops early after 5 consecutive unmatched rows with nothing selected and cools down 12 min; 1-orb Common spares are deprioritised while higher-orb spares are available.
@@ -232,7 +233,7 @@
       if (typeof window !== 'undefined' && window.__gdOpenerVersion) return String(window.__gdOpenerVersion);
       if (typeof GM_info !== 'undefined' && GM_info.script && GM_info.script.version) return String(GM_info.script.version);
     } catch (e) {}
-    return '14.2.0';
+    return '14.2.1';
   })();
   function fmtCheckTime(ts) {
     try { return new Date(ts).toLocaleTimeString('en-US', { timeZone: 'America/New_York', hour: 'numeric', minute: '2-digit' }); } catch (e) { return ''; }
@@ -7217,10 +7218,12 @@
     const ids = ordSeen().ids || {};
     for (const o of open) {
       if (legIconOnlyOn() && !tboOrderIsLegIcon(o) && !(tierLearnOn() && tboIsSweeperOrder(o))) continue;   // v14.2.0: allow cancelling Sweeper's own Tier B orders when tierLearnOn
+      const parts = typeof o.item === 'string' && o.item.startsWith('plain|') ? o.item.split('|') : [];
+      const trRec = o.id != null ? (tboProofMem().orders || {})[String(o.id)] : null;
+      const key = (o.card && o.card.key != null ? String(o.card.key) : '') || (parts[1] || '');
+      const rarity = (o.card && o.card.rarity) || (trRec && trRec.rarity) || (key ? tboRarityOfKey(key) : '') || '';
       const pr = mktParseItem(o.item, o.card);
-      const rarity = (o.card && o.card.rarity) || (pr && pr.rarity) || '';
-      const key = (o.card && o.card.key != null ? String(o.card.key) : '') || (pr && pr.key ? String(pr.key) : '');
-      const mods = (o.card && Array.isArray(o.card.modifiers) ? o.card.modifiers : null) || (pr && pr.mods) || [];
+      const mods = (o.card && Array.isArray(o.card.modifiers) ? o.card.modifiers : null) || (pr && pr.mods) || (parts[2] ? parts[2].split('+').filter(Boolean) : []);
       if (key && rarity && ownedPrints.has(tboPrintKey(key, rarity, mods, '-'))) {
         return { o, why: 'print already owned' };
       }
@@ -7472,7 +7475,7 @@
     if (!bo) return 'no "Buy orders" list';
     await pause(350, 800); await hpress(bo); await sleep(rnd(900, 1600));
     const nm = String((o.card && o.card.name) || '').trim().toLowerCase();
-    const priceRe = new RegExp(String(Number(o.price)).replace(/\B(?=(\d{3})+(?!\d))/g, ',?') + '(?!\d)');
+    const priceRe = new RegExp('(^|\\D)' + String(Number(o.price)).replace(/\B(?=(\d{3})+(?!\d))/g, ',?') + '(?!\\d)');
     const qty = Number(o.qty) || 1, filled = Number(o.filled) || 0;
     const rows = $$('main table tbody tr').filter((tr) => {
       const tx = txt(tr).replace(/\s+/g, ' ');
@@ -7500,10 +7503,12 @@
         const tr = (tboProofMem().orders || {})[String(o.id)];
         let rec = tr ? { ...tr, id: o.id } : null;
         if (!rec) {
+          const parts = typeof o.item === 'string' && o.item.startsWith('plain|') ? o.item.split('|') : [];
+          const key = (o.card && o.card.key != null ? String(o.card.key) : '') || (parts[1] || '');
           const pr = mktParseItem(o.item, o.card);
-          const rarity = (o.card && o.card.rarity) || (pr && pr.rarity) || '';
-          const mods = (o.card && Array.isArray(o.card.modifiers) ? o.card.modifiers : null) || (pr && pr.mods) || [];
-          const diff = (o.card && o.card.difficulty) || (pr && pr.difficulty) || '';
+          const rarity = (o.card && o.card.rarity) || (key ? tboRarityOfKey(key) : '') || '';
+          const mods = (o.card && Array.isArray(o.card.modifiers) ? o.card.modifiers : null) || (pr && pr.mods) || (parts[2] ? parts[2].split('+').filter(Boolean) : []);
+          const diff = (o.card && o.card.difficulty) || '';
           const norm = tboNormMods(mods);
           const bucket = diff ? tboDiffTier(diff) + '|' + rarity + '|' + norm.join('+') : '';
           rec = { id: o.id, bucket, price: Number(o.price) || 0, pts: copyScore({ rarity, modifiers: norm }) };
@@ -7882,7 +7887,7 @@
     if (pk.probe && rows.length === 0) {   // v14.0.3: looser probe row match (version label without " cards"), only if exactly one row and one matching open order
       const loose = $$('main table tbody tr').filter((tr) => {
         const r = tr.querySelector('[data-rarity]'), tx = txt(tr).replace(/\s+/g, ' ');
-        return r && r.getAttribute('data-rarity') === pk.sp.rarity && priceRe.test(tx) && new RegExp('(^|\D)' + pk.filled + ' of ' + pk.qty + '(?!\d)').test(tx) && (!vlab || new RegExp('\b' + vlab + '\b', 'i').test(tx)) && /\bOpen\b/.test(tx);
+        return r && r.getAttribute('data-rarity') === pk.sp.rarity && priceRe.test(tx) && new RegExp('(^|\\D)' + pk.filled + ' of ' + pk.qty + '(?!\\d)').test(tx) && (!vlab || new RegExp('\\b' + vlab + '\\b', 'i').test(tx)) && /\bOpen\b/.test(tx);
       });
       if (loose.length === 1) rows = loose;
     }
@@ -10925,7 +10930,7 @@
     { const lo = q('legIconOnly'); if (lo) { lo.checked = cfg.legIconOnly !== false; lo.addEventListener('change', () => { cfg.legIconOnly = lo.checked; save(); log('legendary icon only buy orders →', cfg.legIconOnly ? 'ON' : 'OFF'); paintSoon(); wake?.(); }); } }
     { const tl = q('tierLearn'); if (tl) { tl.checked = cfg.tierLearn !== false; tl.addEventListener('change', () => { cfg.tierLearn = tl.checked; save(); log('learn other tiers (calibration) →', cfg.tierLearn ? 'ON' : 'OFF'); paintSoon(); wake?.(); }); } }
     { const as = q('aucSnipeAll'); if (as) { as.checked = cfg.aucSnipeAll !== false; as.addEventListener('change', () => { cfg.aucSnipeAll = as.checked; save(); log('snipe all unowned auctions ≥1.40 →', cfg.aucSnipeAll ? 'ON' : 'OFF'); paintSoon(); wake?.(); }); } }
-    { const dr = q('dayRest'); if (dr) { dr.checked = cfg.dayRest !== false; dr.addEventListener('change', () => { cfg.dayRest = dr.checked; save(); log('daytime rest windows →', cfg.dayRest ? 'ON' : 'OFF'); paintSoon(); wake?.(); }); } }
+    { const dr = q('dayRest'); if (dr) { dr.checked = cfg.dayRest === true; dr.addEventListener('change', () => { cfg.dayRest = dr.checked; save(); log('daytime rest windows →', cfg.dayRest ? 'ON' : 'OFF'); paintSoon(); wake?.(); }); } }
     { const snc = q('sellNow'); if (snc) { snc.checked = cfg.sellNow !== false; snc.addEventListener('change', () => { cfg.sellNow = snc.checked; if (snc.checked) { S.sellNowOffUntil = 0; S.sellNowFails = 0; } save(); log('sell to buy orders →', cfg.sellNow ? 'ON' : 'OFF'); }); } }
     // v13.0.1: clicks change the panel instantly and never run the heavy data refresh inside the click handler;
     // the refresh runs right after the click has been painted (setTimeout 0), coalesced if several clicks arrive together.
