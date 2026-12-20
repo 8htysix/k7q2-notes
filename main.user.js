@@ -1,7 +1,8 @@
 // ==UserScript==
 // @name         GD Gacha - Auto Opener (Points + Signed)
 // @namespace    http://tampermonkey.net/
-// @version      14.2.2
+// @version      14.3.0
+// v14.3.0: Electron-microscope upgrade suite (David 2026-12-19) - (1) Instant Sell-to-Buy-Order Arbitrage (Market -> Exchange -> Sell -> 'Buy orders first', default ON, n>=2 keep-1, Zorin/fav/trophy hard-banned, regenBal<4200 cap-safe, 5/visit & 40/day caps, cooldown-first + per-item 10-18m/30-45m/2h backoff + 3-fail breaker, structured .sellopt DOM + live /api/market/item cross-check); (2) Breaks 4-way non-escrow buy-order deadlock via ordOrderFreeBal() (balance - largestSingleOtherOpen for first leg-icon slot while keeping strict ordReserveStrict() on Exchange/Auction cash spends); (3) Fixes orbPressure() cap-blindness (uses max(free, regenBal) so dynNormalFloor glides 1.40->1.20 smoothly before overflow + lets Exchange scan under >=50% pressure when leg-icon is already open); (4) Unblocks em-leg-std (Easy-Medium Legendary Standard) with 175o normal / 200o pressure-or-night price caps and leg-icon first-dibs; (5) Vintage Auction Sniping (default ON, 98.2% fresh printKeys + 1.8% collision-safe via printKey, 90-120s sniper + Zorin guards); (6) Read-only Passive Collector Trophy Alert (non-Zorin Special/Signed/Supreme HUD + Diag alert, never auto-lists); (7) Copy Diag label fix ('close window 90-120 s'). Zero extra API calls; all safety invariants unchanged.
 // v14.2.2: targeted stale-cancel loop hotfix (David 2026-12-19 21:19 ET: "cycling the buy order page over and over") - (1) maybeTargetedOrders skipped S.tboNextAt / S.tboPausedUntil whenever a stale targeted order existed (only checked inside tboCanPlace), so a failed stale cancel re-ran every tick (~20 s); now both are checked before the stale pick, and every path after a targeted visit (including exceptions and "Market page did not open") leaves a >= 4 min gap; (2) tboCancelOne, ordCancelOne and the release cancel matched rows on tr.textContent, which glues table cells together ("...Legendary2,7000 of 1OpenCancel"), so the price (?!\d), "0 of 1" (^|\D) and \bOpen\b checks could never match a real row (0 rows); rows are now matched cell by cell (each td read separately): card name, exact price cell, exact "filled of qty" cell, Open / Not enough orbs status, Cancel button present; ambiguous matches refused; failures log a short safe row summary; (3) per-order cancel-failure backoff (10-18m, 30-45m, then 2 h after 3 fails) so a DOM mismatch can never spin.
 // v14.2.1: 5-clean-scan bug hunt (David 2026-12-19) - fixes (1) unescaped '(?!\d)' in tboCancelOne priceRe (was matching 155 inside 1550); (2) unescaped '(^|\D)', '(?!\d)', and '\b' (compiled as ASCII backspace!) in ordCancelOne probe fallback row matcher; (3) HUD dayRest checkbox rendering checked when cfg.dayRest !== true; (4) tboStalePick & tboCancelOne falling back to plain|<key>|<mods>|<series> item parsing + tboProofMem/tboRarityOfKey when o.card is absent.
 // v14.2.0: Consistency overhaul & 5-pass bug hunt (David 2026-12-19) - (1) fixes ordBookProbe S.mkt.list bug (was reading undefined e.card, returning empty!) + tie-preserving mineCnt; active open-order probing (ORD_BOOK_TTL 45m, 1 open spec/visit); strict p < top outbid detection (self-outbid immune, FIFO tie priority, 2/2h anti-ping-pong) + probe outbid + legacy >135m x.stale clamp; (2) fast outbid re-place (2-4m cooldown vs 20-45m trap, ORD_CANCEL_DAY_MAX 18, syncs ordLine to top+1); (3) gentle book-anchored fast-fill step-down (-1.5%/-0.75%, max -25o/-15o on >=2,000o, never below top+1); (4) fixes graduated Tier Learning abandonment (ordSpecGraduated keeps em-leg-holo/em-leg-fa active under legIconOnly with leg-icon first-dibs) + book-anchored tlProbePriceDay; (5) fixes Sweeper book-anchoring, live rule.maxBid (1.20/O ceiling via dynNormalFloor), Tier B cancel bug, and strict p < refTop outbid rotation; (6) Daytime Rest OFF by default (one-time migration; Nightly Rest 80-85% stays ON + wakes Orders/Exchange/Auctions) and tighter ordMixProfile jitter (0.85-1.15); (7) adds ['mythic','Any'] to MKT_VIEWS, preserves S.aucSellOnly in maybeAuction, seeds empty S.mkt.list, updates SCRIPT_VERSION fallback to 14.2.0; (8) adds Consistency telemetry line to Copy Diag. Zero extra API calls; all safety bans unchanged.
@@ -218,6 +219,8 @@
   if (cfg.migratedMarket10 !== true) { cfg.market = true; cfg.migratedMarket10 = true; save0(); }
   if (cfg.migratedOrders103 !== true) { cfg.orders = true; cfg.migratedOrders103 = true; save0(); }
   if (cfg.setCascade === undefined) cfg.setCascade = true;
+  if (cfg.sellToBuyOrder === undefined) cfg.sellToBuyOrder = true;
+  if (cfg.aucSnipeVintage === undefined) cfg.aucSnipeVintage = true;
   if (cfg.targetedOrders === undefined) cfg.targetedOrders = true;
   if (cfg.aucSnipeAll === undefined) cfg.aucSnipeAll = true;
   if (cfg.migratedDayRestOff142 !== true) { cfg.dayRest = false; cfg.migratedDayRestOff142 = true; save0(); }   // v14.2.0: Daytime Rest OFF by default (Nightly Rest stays ON)
@@ -234,7 +237,7 @@
       if (typeof window !== 'undefined' && window.__gdOpenerVersion) return String(window.__gdOpenerVersion);
       if (typeof GM_info !== 'undefined' && GM_info.script && GM_info.script.version) return String(GM_info.script.version);
     } catch (e) {}
-    return '14.2.2';
+    return '14.3.0';
   })();
   function fmtCheckTime(ts) {
     try { return new Date(ts).toLocaleTimeString('en-US', { timeZone: 'America/New_York', hour: 'numeric', minute: '2-digit' }); } catch (e) { return ''; }
@@ -551,7 +554,9 @@
         if (isFullCollectionUrl(url)) onCollection(j, t0);   // v10.5.1: ?recent=1 / ?keys= / ?key= / ?player= answer with a few cards, never the whole collection
         else log('ignored a partial collection read (' + String(url).split('?')[1] + ')');
       } else if (method === 'GET' && path === '/api/market/item') {
-        try { const it = new URL(url, location.href).searchParams.get('item'); S.pageItem = { item: it, q: aucQuoteFrom(it, j), at: Date.now(), seq: ((S.pageItem && S.pageItem.seq) || 0) + 1 }; } catch (_) {}
+        try { const it = new URL(url, location.href).searchParams.get('item'); S.pageItem = { item: it, q: aucQuoteFrom(it, j), mine: j && j.mine ? j.mine : null, at: Date.now(), seq: ((S.pageItem && S.pageItem.seq) || 0) + 1 }; } catch (_) {}
+      } else if (method === 'GET' && path === '/api/market/sellable') {
+        try { const u = new URL(url, location.href); if (Array.isArray(j.items)) S.sellable = { items: j.items, sort: u.searchParams.get('sort') || 'orders', page: Number(j.page) || 1, pages: Number(j.pages) || 1, at: Date.now(), seq: ((S.sellable && S.sellable.seq) || 0) + 1 }; } catch (_) {}
       } else if (method === 'GET' && path === '/api/gallery/progress' && !/[?&]player=/.test(url || '')) {
         onProgress(j);
       } else if (method === 'GET' && path === '/api/status') {
@@ -4305,12 +4310,37 @@
     if (!m[2] && res && res.ok && !(o && o.error)) { aucNoteCreated(o); if (S.aucListArm) S.aucListCounted = true; }   // v13.3.1: count + persist every successful auction creation (script or manual) as soon as the reply arrives
     if (res.ok && m[2] !== 'bid') { S.lastColChangeAt = Date.now(); markCollectionStale(m[2] === 'buy' ? 'auction buy' : 'auction listing'); }
   }
-  // the identifiable plain print of an auction (never signed / special / vintage / golden); null otherwise
+  // v14.3.0: parse eligible vintage auction item (vintage|<key>|<rarity>|<combo>|<series>); Zorin / special / signed / misprint hard-rejected
+  function mktParseVintage(item, card) {
+    const parts = String(item || '').split('|');
+    if ((parts.length !== 4 && parts.length !== 5) || parts[0] !== 'vintage' || !parts[1] || !parts[2]) return null;
+    const key = parts[1], rar = parts[2], comboStr = parts[3] || '', ser = parts[4] || '1';
+    if (ser !== '1') return null;
+    if (String(key) === AUC_NEVER_KEY || (card && (String(card.key) === AUC_NEVER_KEY || String(card.uid) === AUC_NEVER_UID))) return null;
+    if (!(rar in BASE)) return null;
+    const mods = comboStr ? comboStr.split('+').filter(Boolean) : [];
+    if (mods.some((m) => !MKT_MODS.includes(m))) return null;
+    if (new Set(mods).size !== mods.length) return null;
+    if (!card || String(card.key) !== key || card.rarity !== rar) return null;
+    if (card.signature || card.misprint || card.artistCopy || card.valueless) return null;
+    const cm = [...(card.modifiers || [])].sort().join('+');
+    if (cm !== [...mods].sort().join('+')) return null;
+    return { mods: MKT_MODS.filter((m) => mods.includes(m)), vintage: true };
+  }
+  // the identifiable plain or eligible vintage print of an auction (never signed / special / Zorin); null otherwise
   function aucPlain(e) {
-    if (!e || e.kind !== 'plain' || e.mine) return null;
-    const pr = mktParseItem(e.item, e.card); if (!pr) return null;
-    if (pr.mods.includes('golden') && cfg.aucSnipeAll === false) return null;
-    return { key: e.key, rarity: e.rarity, mods: pr.mods, name: e.name, item: e.item };
+    if (!e || e.mine) return null;
+    if (String(e.key) === AUC_NEVER_KEY || (e.card && (String(e.card.key) === AUC_NEVER_KEY || String(e.card.uid) === AUC_NEVER_UID))) return null;
+    if (e.kind === 'plain') {
+      const pr = mktParseItem(e.item, e.card); if (!pr) return null;
+      if (pr.mods.includes('golden') && cfg.aucSnipeAll === false) return null;
+      return { key: e.key, rarity: e.rarity, mods: pr.mods, name: e.name, item: e.item, vintage: false };
+    }
+    if (e.kind === 'vintage' && cfg.aucSnipeVintage !== false && cfg.aucSnipeAll !== false) {
+      const pr = mktParseVintage(e.item, e.card); if (!pr) return null;
+      return { key: e.key, rarity: e.rarity, mods: pr.mods, name: e.name, item: e.item, vintage: true };
+    }
+    return null;
   }
   // v12.3: bid gate = the Exchange gate (best attainable pts/orb now; was max(0.75, 1.7 x best pack), which skipped most auctions that beat the Exchange)
   const aucNeedPpo = (best) => mktNeedPpo(best);
@@ -5682,7 +5712,8 @@
   function orbPressure(now = Date.now()) {
     try {
       const free = ordFreeBal();
-      const b = free != null ? free : balance();
+      const bal = balance(), reg = regenBal(bal);
+      const b = Math.max(free != null && isFinite(free) ? free : 0, reg != null && isFinite(reg) ? reg : (bal != null && isFinite(bal) ? bal : 0));   // v14.3.0: cap-blindness fix
       if (b == null || !isFinite(b)) return 0;
       const wake = nlOvfWake(now);
       const hi = Math.max(ORB_PRESSURE_LO + 200, wake - ORB_PRESSURE_MARGIN);
@@ -6139,7 +6170,7 @@
   async function maybeMarket() {
     const now = Date.now();
     if (!cfg.market) return 0;
-    const exSurplus = (() => { const fb = ordFreeBal(); return fb != null && fb - legIconReserve(now) - mktKeep() >= 150; })();
+    const exSurplus = (() => { const fb = ordFreeBal(), ob = (orbPressure(now) >= 0.50 && ordLegIconOpen()) ? ovfSpendBal() : null; const avail = ob != null && (fb == null || ob > fb) ? ob : fb; return avail != null && avail - legIconReserve(now) - mktKeep() >= 150; })();
     const mktEmpty = !(S.mkt && S.mkt.list && S.mkt.list.size > 0);
     if (buyWaitForCap(now) && !mktEmpty && !marketCandidates().length && !(orbPressure(now) > 0 && exSurplus && !exLegIconSkip(now))) { if (!S.exWaitNoteAt || now - S.exWaitNoteAt > 10 * 60e3) { S.exWaitNoteAt = now; mktNote('Exchange paused: no >= ' + dynNormalFloor(now).toFixed(2) + '/O listing (' + BUY_WAIT_WHY + ')'); } S.mktNextAt = now + rnd(8, 16) * 60e3; return 0; }   // v14.2.0: allow initial read when S.mkt.list is empty
     { const xs = exLegIconSkip(now); if (xs) { if (!S.exSkipNoteAt || now - S.exSkipNoteAt > 10 * 60e3) { S.exSkipNoteAt = now; mktNote(xs); } return 0; } }
@@ -6502,8 +6533,11 @@
 
   // CRITICAL level-preservation guard: NEVER place generic Easy & Medium leg-std (Skip levels I have)
   // while unowned Easy & Medium Legendary levels can still be targeted by higher-point foil/full-art/golden orders!
+  // v14.3.0: em-leg-std is unblocked (182 unowned prints, 225 fills/day @ 153o = 1.63/O); generic any-set leg-std stays protected
+  function ordEmStdCap(now = Date.now()) { return (orbPressure(now) >= 0.35 || nlIsNight(now)) ? 200 : 175; }
   function ordEmStdBlocked(sp) {
     if (!sp || !sp.protectSetLevels) return false;
+    if (sp.id === 'em-leg-std') return false;   // v14.3.0: unblocked with 175o/200o cap & leg-icon first-dibs
     const emLeft = ordSetSpecLeft({ rarity: 'legendary', set: 'easy-medium' });
     if (emLeft === 0) return false;
     const higherActive = ORD_SPECS.some((q) => q.set === 'easy-medium' && q.rarity === 'legendary' && q.combo && q.id !== sp.id);
@@ -7661,6 +7695,277 @@
     }
   }
 
+
+  // ───── v14.3.0: Instant Sell-to-Buy-Order Arbitrage (Market -> Exchange -> Sell -> "Buy orders first") ─────
+  const SBO_LS = 'gdao:sboday:v1';
+  const SBO_DAY_MAX = 40;
+  const SBO_BATCH_MAX = 5;
+  const SBO_GAP_MS = [12 * 60e3, 22 * 60e3];
+  const SBO_CB_MAX_FAILS = 3, SBO_CB_PAUSE_MS = 45 * 60e3;
+  const SBO_REGEN_CEIL = 4200;   // never sell dupes when regenBal >= 4,200 (never push wallet near 5,000 cap)
+
+  function sboDay(now = Date.now()) {
+    const k = new Date(now).toLocaleDateString('en-CA', { timeZone: 'America/New_York' });
+    if (!S.sboDayV || S.sboDayV.k !== k) {
+      let v = null;
+      try { v = JSON.parse(localStorage.getItem(SBO_LS) || 'null'); } catch (_) {}
+      S.sboDayV = v && v.k === k ? v : { k, sold: 0, orbs: 0, netPts: 0, lastAt: 0 };
+    }
+    return S.sboDayV;
+  }
+  function sboDaySave() { try { localStorage.setItem(SBO_LS, JSON.stringify(S.sboDayV)); } catch (_) {} }
+  function sboNote(t) { S.sboLog = [fmtCheckTime(Date.now()) + ' ' + t, ...(S.sboLog || [])].slice(0, 6); log('sell-to-buy-order:', t); }
+
+  function sboItemFailActive(item, now = Date.now()) {
+    const m = S.sboItemFail; if (!m || !item) return false;
+    const f = m[String(item)];
+    return !!(f && f.until > now);
+  }
+  function sboItemFailNote(item, why, now = Date.now()) {
+    if (!item) return 0;
+    const m = S.sboItemFail || (S.sboItemFail = {});
+    const f = m[String(item)] || (m[String(item)] = { n: 0, until: 0 });
+    f.n++;
+    const ms = f.n <= 1 ? rnd(10, 18) * 60e3 : f.n === 2 ? rnd(30, 45) * 60e3 : 2 * 3600e3;
+    f.until = now + ms;
+    warn('sell-to-buy-order skipped ' + item + ' (' + f.n + 'x: ' + String(why || '').slice(0, 160) + ') - backing off ' + Math.round(ms / 60e3) + 'm');
+    return ms;
+  }
+  function sboItemFailClear(item) { try { if (item && S.sboItemFail) delete S.sboItemFail[String(item)]; } catch (_) {} }
+
+  function sboNetFromGross(gross) {
+    const g = Math.floor(Number(gross) || 0);
+    if (!(g > 0)) return 0;
+    return Math.max(0, g - Math.max(1, Math.floor(g * 0.02)));   // exact AppState Mt(price, 'plain') 2% fee
+  }
+  // Evaluate one /api/market/sellable item strictly: n>=2 keep-1, never Zorin/fav/special/signed/supreme/vintage, beats QS & EV gate
+  function sboEvalItem(it, now = Date.now()) {
+    const no = (why) => ({ ok: false, why });
+    if (!it || typeof it.item !== 'string' || !it.card) return no('invalid item');
+    if (sboItemFailActive(it.item, now)) return no('item backoff');
+    if (!it.item.startsWith('plain|')) return no('not plain');
+    const c = it.card;
+    if (String(c.key) === AUC_NEVER_KEY || String(c.uid) === AUC_NEVER_UID) return no('Zorin');
+    if (c.signature || c.misprint || c.artistCopy || c.valueless || c.rarity === 'impossible') return no('trophy/protected');
+    if ((c.modifiers || []).includes('special')) return no('special');
+    if (S.favs && S.favs.has(String(c.key))) return no('favorite');
+    if (protectReason(c)) return no('protected: ' + protectReason(c));
+    const pr = mktParseItem(it.item, c);
+    if (!pr) return no('unparseable plain item');
+    const cntSite = Number(it.count) || 0;
+    if (cntSite < 2) return no('need n>=2 (site count ' + cntSite + ')');
+    if (!S.colKnown || !S.own || !S.own.groups || S.colSuspect) return no('collection not ready');
+    const pk = printKey({ key: c.key, rarity: c.rarity, modifiers: pr.mods });
+    const grp = S.own.groups.get(pk);
+    const nHave = grp ? grp.length : 0;
+    if (nHave < 2) return no('need n>=2 (owned ' + nHave + ')');
+    const gross = Number(it.sellNow) || 0;
+    if (!(gross > 0)) return no('no buy order');
+    const net = sboNetFromGross(gross);
+    const qs = dqsQuickSellOrbs(c) || sellPrice(c) || 0;
+    if (!(net > qs)) return no('net ' + net + ' <= quick-sell ' + qs);
+    const rate = Math.max(dqsRate(now) || 0, aucSafeRate() || 0);
+    if (!(rate > 0)) return no('reinvestment rate unknown');
+    const sc = copyScore({ rarity: c.rarity, modifiers: pr.mods });
+    const loss = dupMarginal(sc, nHave);
+    const gain = net * rate - loss;
+    const minGain = Math.max(0.20 * loss, 15);
+    if (!(gain >= minGain)) return no('net pts gain ' + gain.toFixed(1) + ' < ' + minGain.toFixed(1));
+    const verLabel = tboVerLabel(pr.mods);
+    return { ok: true, item: it.item, name: String(c.name || ''), key: String(c.key), uid: c.uid || null, rarity: c.rarity, mods: pr.mods, verLabel, nHave, cntSite, gross, net, qs, loss, gain, rate };
+  }
+  // Structured DOM reader for the card drawer's Sell-now block (.sellopt) — never brittle flat-row text regex
+  function sboReadSellOpt(root = document) {
+    const blocks = $$('div[class*="sellopt"]', root);
+    for (const blk of blocks) {
+      const btn = $$('button', blk).find((b) => /^Sell now\b/i.test(txt(b)) && usable(b));
+      if (!btn) continue;
+      let price = 0, net = 0;
+      const kids = $$('div, span, p', blk);
+      for (const el of kids) {
+        const t = txt(el);
+        const m1 = /^Sell now\s+([\d,]+)$/i.exec(t);
+        if (m1 && !price) price = Number(m1[1].replace(/,/g, '')) || 0;
+        const m2 = /^You get\s+([\d,]+)$/i.exec(t);
+        if (m2 && !net) net = Number(m2[1].replace(/,/g, '')) || 0;
+      }
+      if (!price) {
+        const mb = /^Sell now\s+([\d,]+)$/i.exec(txt(btn));
+        if (mb) price = Number(mb[1].replace(/,/g, '')) || 0;
+      }
+      if (!net && price > 0) net = sboNetFromGross(price);
+      if (price > 0 && net > 0) return { blk, btn, price, net };
+    }
+    return null;
+  }
+  // Find exact duplicate tile on Exchange -> Sell grid (requires name + version + xN badge with N >= 2)
+  function sboFindTile(cand, root = document) {
+    const nm = cand.name.trim().toLowerCase();
+    const ver = cand.verLabel.trim().toLowerCase();
+    const tiles = $$('section[class*="grid"] button', root);
+    const hits = tiles.filter((b) => {
+      const titleEl = b.querySelector('b');
+      if (!titleEl || txt(titleEl).trim().toLowerCase() !== nm) return false;
+      const verEl = b.querySelector('[class*="version"]');
+      if (verEl && !txt(verEl).toLowerCase().includes(ver)) return false;
+      const badgeMatch = /\u00d7(\d+)/.exec(txt(b));
+      if (!badgeMatch || Number(badgeMatch[1]) < 2) return false;
+      return usable(b);
+    });
+    return hits.length === 1 ? hits[0] : null;
+  }
+  function sboCanRun(now = Date.now()) {
+    if (cfg.sellToBuyOrder === false || cfg.sell === false || !cfg.running) return { ok: false, why: 'disabled' };
+    if (S.breakUntil > now || agreeGate() || restGate(now) || dayRestActive(now).active) return { ok: false, why: 'paused/rest' };
+    if (S.aucLive || S.tgt) return { ok: false, why: 'auction/save active' };
+    if ((S.sboPausedUntil || 0) > now) return { ok: false, why: 'circuit breaker (' + fmtDur(S.sboPausedUntil - now) + ')' };
+    if ((S.sboNextAt || 0) > now) return { ok: false, why: 'spacing (' + fmtDur(S.sboNextAt - now) + ')' };
+    const reg = regenBal(balance());
+    if (reg != null && reg >= SBO_REGEN_CEIL) return { ok: false, why: 'regen ' + Math.round(reg) + ' >= ' + SBO_REGEN_CEIL + ' (cap-safe pause)' };
+    if (!S.colKnown || !S.own || !S.own.groups || S.colSuspect) return { ok: false, why: 'collection not ready' };
+    const d = sboDay(now);
+    if (d.sold >= SBO_DAY_MAX) return { ok: false, why: 'daily cap (' + d.sold + '/' + SBO_DAY_MAX + ')' };
+    return { ok: true, why: 'ready' };
+  }
+  async function maybeSellToBuyOrder(now = Date.now()) {
+    const chk = sboCanRun(now);
+    if (!chk.ok) return 0;
+    if (!visitOk(now)) { S.sboNextAt = now + Math.min(visitWaitMs(now), Math.max(60e3, hDelay(visitWaitMs(now), now))); return 0; }
+    visitNote(now);
+    S.sboNextAt = now + rnd(SBO_GAP_MS[0], SBO_GAP_MS[1]);
+    let wentMarket = false, soldNow = 0;
+    try {
+      setStatus('Checking Sell -> Buy orders first for high-EV duplicate arbitrage…', 'work');
+      if (!location.pathname.startsWith('/market')) {
+        const mk = navLink(/^Market$/);
+        if (!mk) { sboNote('no Market link'); return 0; }
+        S.mktAway = true; wentMarket = true;
+        await pause(450, 1000); await hpress(mk);
+        if (!(await waitFor(() => location.pathname.startsWith('/market'), 8000))) { sboNote('Market page did not open'); return 0; }
+        await sleep(rnd(900, 1600));
+      }
+      const ex = byText(document, 'button[aria-pressed]', /^Exchange$/);
+      if (!ex) { sboNote('no Exchange tab'); return 0; }
+      if (!pressed(ex)) { await pause(350, 800); await hpress(ex); await sleep(rnd(700, 1300)); }
+      const t0 = Date.now();
+      const sellSeg = byText(document, 'button[aria-pressed]', /^Sell$/);
+      if (!sellSeg) { sboNote('no Sell sub-tab'); return 0; }
+      const wasSell = pressed(sellSeg);
+      if (!wasSell) { await pause(350, 800); await hpress(sellSeg); }
+      if (!wasSell || !S.sellable || Date.now() - S.sellable.at > 60e3) await waitFor(() => S.sellable && S.sellable.at > t0, 7000);
+      await sleep(rnd(600, 1200));
+      const sortSel = document.querySelector('select[aria-label="Sort"]');
+      if (sortSel && sortSel.value !== 'orders') {
+        const t1 = Date.now();
+        const selSet = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value')?.set;
+        if (selSet) selSet.call(sortSel, 'orders'); else sortSel.value = 'orders';
+        sortSel.dispatchEvent(new Event('change', { bubbles: true }));
+        await waitFor(() => S.sellable && S.sellable.at > t1 && S.sellable.sort === 'orders', 6000);
+        await sleep(rnd(500, 1000));
+      }
+      const items = (S.sellable && Array.isArray(S.sellable.items)) ? S.sellable.items : [];
+      const cands = items.map((it) => sboEvalItem(it, Date.now())).filter((x) => x.ok).sort((a, b) => b.gain - a.gain).slice(0, SBO_BATCH_MAX);
+      if (!cands.length) {
+        sboNote('no qualifying duplicate buy-order arbitrage on page 1');
+        S.sboNextAt = Date.now() + rnd(20, 35) * 60e3;
+        return 0;
+      }
+      const d = sboDay();
+      for (const cand of cands) {
+        if (d.sold >= SBO_DAY_MAX) break;
+        const regNow = regenBal(balance());
+        if (regNow != null && regNow >= SBO_REGEN_CEIL) break;
+        const tile = sboFindTile(cand, document);
+        if (!tile) { sboItemFailNote(cand.item, 'tile not uniquely isolated on grid'); continue; }
+        const seqItem = (S.pageItem && S.pageItem.seq) || 0;
+        await pause(400, 900); await hpress(tile);
+        await waitFor(() => S.pageItem && S.pageItem.seq > seqItem && S.pageItem.item === cand.item, 6000);
+        await sleep(rnd(500, 1000));
+        const liveMine = S.pageItem && S.pageItem.item === cand.item ? S.pageItem.mine : null;
+        if (liveMine && Number(liveMine.have) < 2) { sboItemFailNote(cand.item, 'live have < 2'); await closeMktDialogs(); continue; }
+        const opt = sboReadSellOpt(document);
+        const liveNet = liveMine && liveMine.sale && liveMine.sale.to === 'order' ? Number(liveMine.sale.net) || 0 : 0;
+        const expectNet = liveNet > 0 ? liveNet : (opt ? opt.net : 0);
+        if (!opt || !(expectNet > cand.qs) || expectNet * cand.rate - cand.loss < Math.max(0.20 * cand.loss, 15)) {
+          sboItemFailNote(cand.item, 'drawer Sell-now payout dropped or missing');
+          await closeMktDialogs();
+          continue;
+        }
+        const seq = S.sellNowSeq || 0;
+        S.sellNowBlocked = false;
+        S.sellNowArm = { item: cand.item, expect: expectNet, uid: cand.uid, until: Date.now() + 25e3 };
+        try {
+          await pause(400, 900); await hpress(opt.btn);
+          const cb = await waitFor(() => { const b = confirmBox(); return b && /Sell now for/i.test(txt(b)) ? b : null; }, 5000);
+          const sb = cb && $$('button', cb).find((x) => /^Sell now$/i.test(txt(x)) && usable(x));
+          if (!sb) { S.sellNowArm = null; sboItemFailNote(cand.item, 'confirm box missing'); await closeMktDialogs(); continue; }
+          await pause(450, 1000);
+          if (!(await hpress(sb, () => S.sellNowArm && confirmBox() === cb))) { S.sellNowArm = null; await closeMktDialogs(); continue; }
+          const answered = await waitFor(() => (S.sellNowSeq || 0) > seq || S.sellNowBlocked, 20e3);
+          S.sellNowArm = null;
+          if (S.sellNowBlocked) { S.sellNowBlocked = false; cfg.sellToBuyOrder = false; save(); warn('sell-to-buy-order switched OFF by safety interlock'); break; }
+          const res = S.lastSellNow;
+          if (answered && res && res.ok) {
+            const amt = Number(res.amount) || expectNet;
+            d.sold++; d.orbs += amt; d.netPts += Math.round(amt * cand.rate - cand.loss); d.lastAt = Date.now(); sboDaySave();
+            soldNow++; S.sboFails = 0; sboItemFailClear(cand.item);
+            stats.sold++; stats.soldOrbs += amt; stats.soldPts += cand.loss;
+            sboNote('sold ' + cand.name + ' (' + cand.verLabel + ' ' + cand.rarity + ', kept ' + (cand.nHave - 1) + ') for +' + amt + 'o net (+' + Math.round(amt * cand.rate - cand.loss) + ' net pts)');
+            markCollectionStale('sell-to-buy-order');
+          } else {
+            S.sboFails = (S.sboFails || 0) + 1;
+            sboItemFailNote(cand.item, answered ? 'HTTP ' + (res && res.status) : 'no answer');
+            if (S.sboFails >= SBO_CB_MAX_FAILS) { S.sboPausedUntil = Date.now() + SBO_CB_PAUSE_MS; warn('sell-to-buy-order circuit breaker tripped — pausing 45 min'); break; }
+          }
+        } finally { S.sellNowArm = null; }
+        await closeMktDialogs();
+        await sleep(rnd(800, 1500));
+      }
+      if (soldNow > 0) { paint(); return rnd(1500, 3000); }
+      return 0;
+    } finally {
+      if (!((S.sboNextAt || 0) > Date.now() + 60e3)) S.sboNextAt = Date.now() + rnd(SBO_GAP_MS[0], SBO_GAP_MS[1]);
+      try { await closeMktDialogs(); } catch (_) {}
+      if (wentMarket) { await sleep(rnd(800, 1600)); await goHome(); }
+    }
+  }
+
+  // ───── v14.3.0: Passive Collector Trophy Alert (Read-Only, Non-Zorin Special / Signed / Supreme) ─────
+  // Strictly read-only: NEVER auto-lists, NEVER clicks sell/auction, Zorin hard-banned, 0 extra API calls.
+  function trophyAlerts() {
+    try {
+      if (!S.colKnown || !Array.isArray(S.ownedCards)) return [];
+      const out = [];
+      for (const c of S.ownedCards) {
+        if (!c || !c.uid) continue;
+        if (String(c.key) === AUC_NEVER_KEY || String(c.uid) === AUC_NEVER_UID) continue;   // Zorin hard-banned
+        const isSpec = (c.modifiers || []).includes('special');
+        const isSig = !!c.signature;
+        const isSup = c.rarity === 'impossible';
+        if (!isSpec && !isSig && !isSup) continue;
+        const pts = copyScore(c);
+        if (!(pts > 0)) continue;
+        const estGross = Math.round(pts / 0.25);   // conservative collector market baseline (~0.25 pts/orb -> ~5.3x after 5% fee @ 1.40/O)
+        const estNet = Math.floor(estGross * 0.95);
+        const redeployPts = Math.round(estNet * 1.40);
+        const mult = redeployPts / pts;
+        const tag = isSup ? 'Supreme' : isSpec ? 'Special' : 'Signed';
+        out.push({ uid: c.uid, key: String(c.key), name: c.name || ('#' + c.key), rarity: c.rarity, tag, pts: Math.round(pts), estNet, redeployPts, mult });
+      }
+      out.sort((a, b) => b.redeployPts - a.redeployPts);
+      return out.slice(0, 6);
+    } catch (_) { return []; }
+  }
+  function trophyDiagLine() {
+    const a = trophyAlerts();
+    if (!a.length) return 'Trophy Alert: none (non-Zorin Special/Signed/Supreme; read-only)';
+    return 'Trophy Alert (read-only, manual approval): ' + a.map((x) => x.name + ' [' + x.tag + '] ~' + x.estNet.toLocaleString() + 'o net -> +' + Math.round(x.redeployPts - x.pts).toLocaleString() + ' net pts (' + x.mult.toFixed(1) + 'x)').join(' ; ');
+  }
+  function sboDiagLine(now = Date.now()) {
+    const d = sboDay(now), chk = sboCanRun(now);
+    return 'Sell-to-Buy-Order: ' + (cfg.sellToBuyOrder !== false ? 'ON' : 'OFF') + ' | Today: ' + d.sold + '/' + SBO_DAY_MAX + ' sold, +' + d.orbs.toLocaleString() + 'o, +' + d.netPts.toLocaleString() + ' net pts | ' + chk.why;
+  }
+
   function aucSnipeEval(e, bid, now = Date.now()) {
     const no = (why) => ({ ok: false, why, ppo: 0, marg: 0, unowned: false });
     if (!e || !(bid > 0)) return no('invalid auction');
@@ -7779,14 +8084,15 @@
   // the price that wins sellers: max(quick-sell line, best competing bid + 1), humanised up to +2% and rounded like a person (never above the gate)
   // learned fill line per spec: +6% after an order sat 3-5 h unfilled, -3% after one filled within 90 min (never under the quick-sell line)
   function ordLine(sp) { const v = ordSeen(); const l = v.line && v.line[sp.id]; return l > 0 ? l : ORD_FILL_DEFAULT[sp.id] || 0; }
-  function ordLineAdj(sp, f) { const v = ordSeen(); v.line = v.line || {}; const sc = ordScore(sp), ceil = sc > 0 ? Math.min(MKT_PER_BUY_MAX, Math.floor(sc / DYN_FLOOR_LO)) : MKT_PER_BUY_MAX; v.line[sp.id] = Math.max(ordQuickFloor(sp), Math.min(ceil, Math.round(ordLine(sp) * f))); ordSeenSave(); }   // v14.1.0: clamped to >= 1.20/O
+  function ordLineAdj(sp, f) { const v = ordSeen(); v.line = v.line || {}; const sc = ordScore(sp), c0 = sc > 0 ? Math.min(MKT_PER_BUY_MAX, Math.floor(sc / DYN_FLOOR_LO)) : MKT_PER_BUY_MAX, ceil = sp && sp.id === 'em-leg-std' ? Math.min(c0, ordEmStdCap()) : c0; v.line[sp.id] = Math.max(ordQuickFloor(sp), Math.min(ceil, Math.round(ordLine(sp) * f))); ordSeenSave(); }   // v14.3.0: em-leg-std cap
   function ordFillPrice(sp, now = Date.now()) {
     const top = ordBookTop(sp, now);
     const base = Math.max(ordQuickFloor(sp), ordLine(sp), top != null ? top + 1 : 0);
     if (!S.ordJit || now > S.ordJit.until) S.ordJit = { f: 1 + rnd(0, 0.02), until: now + rnd(2, 5) * 3600e3 };
     const jit = base >= 2000 ? 1 + (S.ordJit.f - 1) * 0.25 : S.ordJit.f;   // v14.0.10: >= 2,000o -> 0-0.5% upward jitter
     const p = Math.ceil(base * jit), step = base >= 2000 ? 5 : p >= 2000 ? 25 : p >= 500 ? 5 : 1;   // v14.0.10: >= 2,000o rounds up to 5o
-    return Math.ceil(p / step) * step;
+    const out = Math.ceil(p / step) * step;
+    return sp && sp.id === 'em-leg-std' ? Math.min(out, ordEmStdCap(now)) : out;
   }
   // order book probe: the same item read the page makes when a card is opened, for up to 3 listed items of the spec (≤ once per 3 h per spec)
   function ordBookAt(sp) { const b = ordBookMem()[sp.id]; return (b && b.at) || 0; }
@@ -9071,6 +9377,12 @@
   // orbs a verified overflow-regen buy may spend: balance - ordReserveOverflow(); null = unknown (spend nothing)
   function ovfSpendBal() { const b = balance(), r = ordReserveOverflow(); if (b == null || r == null) return null; return b - r; }
   function ordSpendFree() { const b = balance(), r = ordReserveStrict(); if (b == null || r == null) return null; return b - r; }
+  // v14.3.0: GachaGD does not escrow buy-order orbs. For placing the FIRST leg-icon buy order, keep headroom for the largest
+  // single other open order (ordReserveOverflow) instead of subtracting 100% of all open orders — breaks the 4-way deadlock.
+  function ordOrderFreeBal(sp) {
+    if (sp && sp.id === 'leg-icon' && !ordLegIconOpen()) return ovfSpendBal();
+    return ordFreeBal();
+  }
   function ordPendAdd(cost) { if (cost > 0) S.ordPendCost = (Number(S.ordPendCost) || 0) + cost; }
   function fishPendAdd(cost, isLi) { if (isLi) S.liPend = true; else (S.fishPend || (S.fishPend = [])).push(cost > 0 ? cost : 0); }   // v13.2.3
 
@@ -9121,7 +9433,7 @@
       if (ordFillsStalled(li, now)) return 0;   // stalled by fill history: fishing orders may use the orbs (within their caps)
       const fp = ordFillPrice(li, now), g = ordGatePrice(li);
       if (!(fp > 0) || g == null || fp > g) return 0;   // over the points gate: not placeable
-      const free = ordFreeBal();
+      const free = ordOrderFreeBal(li);   // v14.3.0: non-escrow headroom for first leg-icon slot
       if (free != null) {
         const need = fp + ordKeep();
         if (free < need) {
@@ -9371,7 +9683,7 @@
     const held = ordCommitted(); if (held == null) return no('orbs held in orders unknown');
     if (ordOpenFor(sp)) return no(sp.multi ? ordMultiCap(sp) + ' ' + sp.id + ' order' + (ordMultiCap(sp) > 1 ? 's are' : ' is') + ' already open' : 'an order for ' + sp.rarity + ' ' + (sp.combo || 'standard') + ' is already open');
     if (ordSpecSet(sp) !== 'any' && cfg.setCascade === false) return no('set-filtered cascade disabled');
-    if (legIconOnlyOn() && sp.id !== 'leg-icon' && !ordSpecGraduated(sp)) return no('Legendary Icon only: new buy orders are limited to Legendary Icon');   // v14.2.0
+    if (legIconOnlyOn() && sp.id !== 'leg-icon' && !ordSpecGraduated(sp) && !(sp.id === 'em-leg-std' && (ordLegIconOpen() || orbPressure(now) >= 0.35))) return no('Legendary Icon only: new buy orders are limited to Legendary Icon');   // v14.3.0: allow em-leg-std alongside open leg-icon or pressure
     if (sp.id !== 'leg-icon') { const fw = fishBlockWhy(qty * price, now); if (fw) return no(fw); }   // v14.2.0: leg-icon first dibs + fishing caps for all non-leg-icon specs
     if (ordEmStdBlocked(sp)) return no('protecting unowned Easy & Medium Legendary levels for foil/full-art/golden');
     if (ordSpecLeft(sp) === 0) return no('no unowned ' + sp.rarity + ' levels left');
@@ -9393,7 +9705,7 @@
     const d = ordDay();
     if (d.n >= ORD_DAY_N) return { ...r, ok: false, why: 'daily order count reached' };
     if (d.orbs + qty * price > ORD_DAY_ORBS) return { ...r, ok: false, why: 'daily order orbs ' + ORD_DAY_ORBS + ' would be exceeded' };
-    const bal = ordFreeBal(); if (bal == null) return { ...r, ok: false, why: 'balance unknown' };   // v12.5.5: open orders have not left the wallet yet
+    const bal = ordOrderFreeBal(sp); if (bal == null) return { ...r, ok: false, why: 'balance unknown' };   // v14.3.0: non-escrow headroom for first leg-icon slot
     const keep = ordKeep();
     if (ordFallbackBlocked(sp)) return { ...r, ok: false, why: 'a leg-icon order is open and the wallet is not near the cap - keeping these orbs for leg-icon orders' };
     if (bal - qty * price < keep) return { ...r, ok: false, why: 'would leave less than the ' + keep + '-orb reserve after the ' + held.toLocaleString() + ' orbs open orders will take' };
@@ -9402,7 +9714,7 @@
   }
   // biggest qty that fits the hold cap and the reserve
   function ordQty(sp, price) {
-    const held = ordCommitted(), bal = ordFreeBal();   // v12.5.5
+    const held = ordCommitted(), bal = ordOrderFreeBal(sp);   // v14.3.0
     if (held == null || bal == null || !(price > 0)) return 0;
     return Math.max(0, Math.min(sp.id === 'leg-icon' ? ordLiQmax(sp) : sp.qmax, Math.floor((ORD_HOLD_MAX - held) / price), Math.floor((bal - ordKeep()) / price)));   // v13.5.1
   }
@@ -9416,7 +9728,8 @@
       const g = fp;   // v12.1: bid the fill line, not the gate
       let liQ = sp.id === 'leg-icon' ? ordLiQmax(sp) : sp.qmax;
       if (sp.id === 'leg-icon' && bal != null && ordOpenN(sp, S.mine) > 0) liQ = ordLiExtraQty(sp, g, liQ, bal);   // v13.5.1
-      const sz = held == null || bal == null ? null : ordSizing(g, liQ, bal, ordKeep());   // v13.5.1
+      const spBal = sp.id === 'leg-icon' ? ordOrderFreeBal(sp) : bal;   // v14.3.0: non-escrow headroom for first leg-icon slot
+      const sz = held == null || spBal == null ? null : ordSizing(g, liQ, spBal, ordKeep());   // v13.5.1
       const p = sz ? sz.price : g, q = sz ? sz.qty : 0;
       const prim = ordPrimarySpec(), sec = prim && ordSpecStalled(prim) ? ordSecondarySpec() : null;
       const isStallSec = !!(sec && sp.id === sec.id && !ordNearCapFallback());
@@ -10287,6 +10600,7 @@
       const X = async () => { if (cfg.market) { S.phase = { what: 'the Exchange', at: Date.now() }; return await maybeMarket(); } return 0; };
       const mktSeq = sporadicOrder('mktTasks', ['A', 'X']);   // v13.0.0: never repeat the exact same secondary tab order twice in a row
       for (const k of mktSeq) { const r = await (k === 'A' ? A() : X()); if (r) return r; } }
+    if (cfg.sellToBuyOrder !== false && cfg.sell !== false) { S.phase = { what: 'sell-to-buy-order arbitrage', at: Date.now() }; const r = await maybeSellToBuyOrder(); if (r) return r; }
     if (aucLiveInit() && S.aucLive.endsAt - aucNow() > -5 * 60e3) {   // v10.6: never open paid packs while an auction bid is live
       setStatus('Auction bid live on ' + S.aucLive.name + ' (' + S.aucLive.amount.toLocaleString() + ') — paid opens paused', 'work');
       return rnd(8000, 15000);
@@ -10534,7 +10848,7 @@
     else if (d.act === 'go-home') { goHome().catch(() => {}); retryNow(); }
     else if (d.act === 'retry') { retryNow(); }
     else if (d.act === 'restart-loop') {
-      S.inFlight = 0; S.claiming = false; S.selling = false; S.sellArm = null; S.ordArm = null; S.cancelArm = null; S.aucBidArm = null; S.aucBuyArm = null; S.aucListArm = null; S.aucBusy = false; S.colFetching = false;
+      S.inFlight = 0; S.claiming = false; S.selling = false; S.sellArm = null; S.sellNowArm = null; S.ordArm = null; S.cancelArm = null; S.aucBidArm = null; S.aucBuyArm = null; S.aucListArm = null; S.aucBusy = false; S.colFetching = false;
       w.inStep = false; loopGen++; S.wd.gen = loopGen; S.wd.tok = loopGen;   // v11.6: retire the stuck pass first (its next sleep / click / request aborts)
       closeMktDialogs().catch(() => {}); retryNow(); const ng = loopGen; setTimeout(() => loop(ng), 500);
     } else if (d.act === 'reload') {
@@ -10610,7 +10924,7 @@
       const reg = b == null ? null : regenBal(b), nonReg = b == null ? 0 : Math.max(0, b - (reg == null ? b : reg));
       const ceilMax = cfg.aucSnipeAll !== false ? Math.max(AUC_CEIL_MAX, Math.min(AUC_CEIL_NONREG_MAX, nonReg)) : AUC_CEIL_MAX;
       const nx = S.aucNextAt ? fmtLocalTime(S.aucNextAt) : '-';
-      return `Auction Sniper: ${cfg.aucSnipeAll !== false ? 'ON' : 'OFF'} · floor ${dynNormalFloor().toFixed(2)} pts/orb · today ${d.wins || 0}/${AUC_SNIPE_DAY_WINS} wins, ${(d.orbs || 0).toLocaleString()}/${AUC_SNIPE_DAY_ORBS.toLocaleString()} orbs · bid window 30 s-12 min · single-bid ceiling cap ${ceilMax.toLocaleString()} (non-regen ${Math.round(nonReg).toLocaleString()}) · strict order reserve ${held == null ? '?' : Math.round(held).toLocaleString()} · leg-icon keep ${Math.round(aucOrderKeep(AUC_SNIPE_MIN_PPO)).toLocaleString()} · next auction check ${nx}`;
+      return `Auction Sniper: ${cfg.aucSnipeAll !== false ? 'ON' : 'OFF'} · floor ${dynNormalFloor().toFixed(2)} pts/orb · today ${d.wins || 0}/${AUC_SNIPE_DAY_WINS} wins, ${(d.orbs || 0).toLocaleString()}/${AUC_SNIPE_DAY_ORBS.toLocaleString()} orbs · close window 90-120 s · single-bid ceiling cap ${ceilMax.toLocaleString()} (non-regen ${Math.round(nonReg).toLocaleString()}) · strict order reserve ${held == null ? '?' : Math.round(held).toLocaleString()} · leg-icon keep ${Math.round(aucOrderKeep(AUC_SNIPE_MIN_PPO)).toLocaleString()} · next auction check ${nx}`;
     } catch (_) { return 'Auction Sniper: ?'; }
   }
   function coordDiagLine(now = Date.now()) {
@@ -10660,6 +10974,8 @@
         ...tlDiagLines(),
         ...tboDiagLines(),
         aucSnipeDiagLine(),
+        sboDiagLine(),
+        trophyDiagLine(),
         `Day Rest: ${dayRestSummary()}`,
         ovfDiagLine(),
         ovfHoursDiagLine(),
@@ -10830,6 +11146,10 @@
       <div class="rest" data-rest></div>
       <div class="ptsd" data-ptsd></div>
     </div>
+    <div class="card" data-trophycard style="display:none">
+      <div class="ch"><h4>Collector Trophy Alert</h4><span class="chip good">Read-Only</span></div>
+      <div class="auc-line" data-trophyintel></div>
+    </div>
     <div class="card">
       <div class="ch"><h4>Dynamic Buy-Order Intelligence</h4><span class="chip good" data-ordbadge>Auto</span></div>
       <div data-ordintel></div>
@@ -10878,6 +11198,8 @@
       <label class="tg-row"><span>Claim Free &amp; Daily Packs</span><input type="checkbox" data-c="freePacks"></label>
       <label class="tg-row"><span data-paidlab>Paid packs: OFF (market-only)</span><input type="checkbox" data-c="paidPacks"></label>
       <label class="tg-row"><span>Sell to Buy Orders (Sell-Now)</span><input type="checkbox" data-c="sellNow"></label>
+      <label class="tg-row"><span>Instant Dupe Buy-Order Arb (Sell tab)</span><input type="checkbox" data-c="sellToBuyOrder"></label>
+      <label class="tg-row"><span>Snipe Vintage Auctions</span><input type="checkbox" data-c="aucSnipeVintage"></label>
     </div>
     <div class="tg-grp">
       <h4>Schedule &amp; Safety</h4>
@@ -10989,6 +11311,8 @@
     { const as = q('aucSnipeAll'); if (as) { as.checked = cfg.aucSnipeAll !== false; as.addEventListener('change', () => { cfg.aucSnipeAll = as.checked; save(); log('snipe all unowned auctions ≥1.40 →', cfg.aucSnipeAll ? 'ON' : 'OFF'); paintSoon(); wake?.(); }); } }
     { const dr = q('dayRest'); if (dr) { dr.checked = cfg.dayRest === true; dr.addEventListener('change', () => { cfg.dayRest = dr.checked; save(); log('daytime rest windows →', cfg.dayRest ? 'ON' : 'OFF'); paintSoon(); wake?.(); }); } }
     { const snc = q('sellNow'); if (snc) { snc.checked = cfg.sellNow !== false; snc.addEventListener('change', () => { cfg.sellNow = snc.checked; if (snc.checked) { S.sellNowOffUntil = 0; S.sellNowFails = 0; } save(); log('sell to buy orders →', cfg.sellNow ? 'ON' : 'OFF'); }); } }
+    { const sboc = q('sellToBuyOrder'); if (sboc) { sboc.checked = cfg.sellToBuyOrder !== false; sboc.addEventListener('change', () => { cfg.sellToBuyOrder = sboc.checked; if (sboc.checked) { S.sboFails = 0; S.sboPausedUntil = 0; S.sboNextAt = 0; } save(); log('instant dupe buy-order arb →', cfg.sellToBuyOrder ? 'ON' : 'OFF'); paintSoon(); wake?.(); }); } }
+    { const vtc = q('aucSnipeVintage'); if (vtc) { vtc.checked = cfg.aucSnipeVintage !== false; vtc.addEventListener('change', () => { cfg.aucSnipeVintage = vtc.checked; save(); log('vintage auction sniping →', cfg.aucSnipeVintage ? 'ON' : 'OFF'); paintSoon(); wake?.(); }); } }
     // v13.0.1: clicks change the panel instantly and never run the heavy data refresh inside the click handler;
     // the refresh runs right after the click has been painted (setTimeout 0), coalesced if several clicks arrive together.
     let paintSoonT = null;
@@ -11210,6 +11534,7 @@
     set('auccnt', `${aucOpen}/4 open`);
     const aucTodayN = aucListedToday(now);
     set('aucsub', `${aucTodayN}/${AUC_HARD_DAY_LISTS} listed today${aucTodayN >= AUC_HARD_DAY_LISTS ? ' · cap' : ''}`);
+    { const tc = h.querySelector('[data-trophycard]'); if (tc) { const tr = trophyAlerts(); tc.style.display = tr.length ? '' : 'none'; if (tr.length) html('[data-trophyintel]', tr.map((x) => '<b>' + esc(x.name) + '</b> [' + esc(x.tag) + '] ~' + x.estNet.toLocaleString() + 'o net &rarr; <b>+' + Math.round(x.redeployPts - x.pts).toLocaleString() + ' net pts</b> (' + x.mult.toFixed(1) + 'x, manual review)').join('<br>')); } }
     const aucCands = uiAucTop(now);   // v13.0.1: cached; the 66k-card scan runs off the paint path
     const topA = aucCands[0];
     { const dqsD = dqsDay(now), dqsChk = dqsShouldRun(now), db = h.querySelector('[data-dqsbadge]');
@@ -11274,7 +11599,7 @@
     window.__gdao = { ordFreeBal, ordNearCapFallback, ordLegIconOpen, ordFallbackBlocked, ordFallbackStatus, ordPlan, ordMultiCap, ordOpenIn, ordOpenN, aucOrderRate, aucSafeRate, aucDemand, aucDemTier, aucRankDemand, aucDemNoteAuc, aucDemNoteSales, aucDem, aucMinStart, aucGainOk, aucPickTile, aucTileKind, exLegIconSkip, claimPhase, claimOrbs, aucKeyCanon, aucKeySame, aucEffKey, aucSiteItems, aucNoteSiteItems, aucSkipToday, vinKeepForQuote, aucSellOne, aucSellPool, aucSellCandsQ, ordOpenN, ordOpenFor, sellOrbValDry, capLeftMs, hDelay, humanSlack, visitOk, visitNote, ordLegIconLeft, maybeSell, ordFillsFast, sellLossOk, ordFillTimed, ordFillStats, ordSink, sellDest, aucSafeRate, ordWakeOnFunds, mfOrdersHold, ordBestSpec, aucOverflowNeed, aucCeil, aucMineRef, aucOrderKeep, ordFillPrice, ordGatePrice, ordLine, ordLineAdj, ordSeen, ORD_FILL_DEFAULT, ordNeedPpo, mktDay, mfHighBal, ordDayOff, sellNowPick, sellNowOne, onSellNowResponse, isVintageCopy, vinTradeIn, vinKeepPts, vinFlags, vinLines, vinMult, aucSellPool, protectReason, readViewer, mfOrdersUnread, mfCapImminent, mfPassNeeded, mfPassBeforePacks, mfShortenBackoff, maybeOrders, maybeMarket, maybeAuction, ledObserve, ledArmSnap, PT_FORMULA, ledForget, ledEvent, ledHold, ledFee, ledSale, ledSold, ledUnsold, ledDay, ledTick, ledBreakdown, ledHtml, ledHeld, ledOrdersSeen, ledResetPts, pointsToday, onLoaderUpdated, confirmUnknownUpdate, maybeClearUpdateGuard, applyRemoteVersion, onMine, signedRunFactor, soleOk, readViewer, aucCeil, aucCandidates, aucBnEntry, aucPending, aucListFee, aucNet, aucGainOk, aucMinStart, aucSellProtect, aucSellCands, aucDay, aucSellMem, aucLiveInit, aucLines, onAucList, onAucDetail, onAucMine, maybeAuction, aucNow, AUC_DAY_BIDS, AUC_DAY_WINS, AUC_DAY_ORBS, AUC_CEIL_MAX, tgtAwakeMs, tgtRestMark, step, tgtCheck, tgtArmEval, tgtArm, tgtDisarm, tgtLoad, tgtSave, tgtSane, tgtInit, tgtNeed, tgtLine, tgtFunded, tgtMaxPrice, restWithin, mktKeep, mktBigAt, mktBigSave, ordReleasePlan, maybeRelease, isTradeInControl, MKT_DAY_BUYS, MKT_DAY_ORBS, MKT_BIG, TGT_LS, ORD_DAY_N, ORD_DAY_ORBS, pointsToday, ptsNow, ptDayStart, ptNyToUtc, ptNyParts, PT_LS, restGate, restSizing, restPlanNext, restFinish, restLoad, restSave, restSane, restPct, restActive, restLine, restUrgentClaim, claimPhase, REST_LS, REST_CENTER_H, REST_JITTER_H, maybeOrders, ordEval, ordPlan, ordPrice, ordQty, ordScore, ordCommitted, ordDay, onMine, onSpecQuote, ordReadForm, ordFormOk, ordQuoteOk, ORD_SPECS, ORD_HOLD_MAX, maybeMarket, mktEval, mktParseItem, mktTopTargets, mktTileMods, mktBestPts, mktNeedPpo, marketCandidates, mktCeiling, mktValue, mktDay, onMarketList, apiGet, startAwayBreak, breakGate, breakHeadroomMs, nearCap, capGuardLine, oddsBoosted, hpress, hmove, MOUSE, sellDay, wantsToSell, retryNow, openPaceDelay, balance, SCRIPT_VERSION, VIA_LOADER, cfg, S, stats, verCmp, parseMetaVersion, checkForUpdate, tryReloadNow, isIdle, loadUpd, saveUpd, maybeClearUpdateGuard, updateNotice, UPDATE_URL, UPD_LS, RELOAD_MAX, RELOAD_RETRY_MS, UPDATE_EVERY_MS, SIGNED_POLL_MS, CHANCE_MAX_AGE, inDailyDropWindow, nextSignedDelay, signedPollMinGap, trackReleases, releaseRate, releaseActive, chanceMaxAge, rollChanceEvery, logNormalBetween, openPaceDelay, isSignedPickUrgent, upcomingFromPolls, scheduleFromPolls, maybeRefreshSigned, utcMidnight, nextUtcMidnight, fmtCheckTime, lastCheckTitle, applyRemoteVersion, saveForDecision, orphanReadyText, orphanReadyEntries, maxOrbsInWindow, readyCardOfPick, SAVE_DEFAULT_MS, parseChaseCards, normName, nameMatchesChase, findActiveChase, pickBestPackForTarget, CHASE_ODDS_BAND, pickPaidPackFrom, versionTable, packPointsEV, buildOwnership, ownAdd, marginalGain, printTotalSorted, pointsTable, choosePointsPack, chooseBestPointsPack, chooseAffordablePack, historyEV, fmtEvTable, blendWeights, completionStats, blendWhy, bonusOf, onProgress, pickWhyText, signedOwnedCount, signedPullCard, signedMarginalForEntry, unsignedMarginalForEntry, splitReadySigned, readySignedPerOrb, ownedSignedPerOrb, applyReadySignedValue, applyOwnedSignedValue, DUPE_WEIGHT, NEW_CARD_BONUS, currentPoints, onCollection, isFullCollectionUrl, onPulledForEV, encodeTabs, decodeTabs, contentsStale, crawlContents, maybeSyncCollection, ensureFreshForOpen, PAID_COL_MAX_AGE, PAID_SIGNED_MAX_AGE, SWITCH_MARGIN, EV_FLOOR, copyScore, printKey, reveal, closeDialog, packDialog, selectPack, openBtn, agreeGate, AGREE_ERR_RE, orbCap, capGuardLine, nearCap, ORB_CAP_DEFAULT, inMaintenance, isTradePack, rescaleTabs, tradeInPlan, newShareOf, exchangeCeilings, tradeAdvice, markCollectionStale, onTradeInRead, freePacks, paidPacks, lastPullRows, PACK_PTS, CT_LS };
     Object.assign(window.__gdao, { claimPressure, dealHold, dealBuf, dealExcess, ordPendingNeed, sellDest, sellRate, mktReqMatches, onMarketOrder, tgtBlocksOpen, sleep, passGuard, passResume, PASS_ABORT, hpress, apiGet, tgtOnChange, tgtSaneWhy, tgtLoad, tgtSave, tgtArm, tgtDisarm, tgtCheck, tgtNeed, tgtFunded, tgtInit, markGone, goneFromRequest, batchEnd, sellGainOk, protectReason, batchGate, claimMayProceed, ordSizing, ordGatePrice, pullsMissingFrom, onOpenedCards, forgetCopy, wdDecide, wdTick, WD_STUCK_RE, MKT_MIN_PPO, MKT_EDGE, MKT_RESERVE, MKT_PER_BUY_MAX, versionKey, ordKeep, packInfo, dupMarginal, SELL_MIN_GAIN, SELL_MIN_EDGE, loop });
   }
-  if (typeof window !== 'undefined' && window.__GDAO_TEST__) Object.assign(window.__gdao, { orbPressure, dynNormalFloor, ordAdaptiveStaleMs, aucSnipeImminent, aucSnipeReturnPending, coordDiagLine, consistencyDiagLine, ordSpecGraduated, dayRestActive, dayRestSummary, tboLearnMaxBid, ORD_BOOK_TTL, DAY_REST_CAP_WAKE, DAY_REST_CAP_SLEEP, DAY_REST_WIN_MIN, DAY_REST_WIN_MAX, MKT_VIEWS, DYN_FLOOR_LO, DYN_FLOOR_HI, ORD_CANCEL_DAY_MAX, AUC_NEVER_UID, OVF_NONREG_ALLOW, legIconReserve, tboMaxOpen, tboCorePendingWhy, exLegIconSkip, aucBuyLegIconSkip, ordTouch, ordStalePick, marketOnlyStep, TBO_LEARN_LS, tboLearnMem, tboLearnBucket, tboLearnOnStale, tboLearnOnFill, tboLearnDiagLine, TBO_STALE_MS, EX_NORMAL_FLOOR_PPO, OVF_FLOOR_PPO, OVF_WAKE, OVF_SLEEP, OVF_HARD_MIN_PPO, OVF_STAGES, overflowRelaxActive, overflowRelaxBudget, overflowRelaxOk, ovfDynamicFloor, ovfDiagLine, TBO_MIN_PPO, tboCandPpo, tboPilotOpenOrders, tboOtherPlainOpen, tboIsSweeperOrder, tlAdoptProbe, ORD_RETIRED_IDS, TBO_SIDE_MAX_OPEN, TBO_MAX_OPEN, TBO_PROOF_LS, TBO_TARGET_BIDS, tboPrintKey, tboOwnershipSets, tboPlanCandidates, tboMixPick, tboCoreActive, tboMaxOpen, tboCorePendingWhy, tboCoreReserve, tboSurplusBal, tboCanPlace, tboOpenOrders, tboOpenPrintSet, tboProofMem, tboProofOnPlaced, tboSyncMine, tboProofStats, tboDiagLines, tboStatusShort, maybeTargetedOrders, ordSpecOf, ordSpecNormSet, ordOrderSet, ordNormCombo, tlAskMem, tlAskNoteMarket, tlExchangeAsk, tlAnchorPrice, tlSpecBusy, TL_WHITELIST, ordOpenSpecNames, ordSpecOpenAnywhere, ordMineLists, TL_ASK_LS, AUC_HARD_DAY_LISTS, aucListedToday, aucDayListFull, aucNoteCreated, aucMyOpenCount, aucLiveRows, aucLiveHtml, aucDay, aucDaySave, aucSellMem, onAucMine, aucListDue, copyDiagText, tierLearnOn, TIER_LEARN_LS, TL_START_PPO, TL_FLOOR_PPO, TL_GRAD_MIN_FILLS, TL_GRAD_MAX_MED_MS, TL_GRAD_MIN_MED_PPO, TL_FAST_MS, TL_STEADY_MAX_MS, TL_STEP_UP, TL_STEP_DN, TL_DEAD_COOLDOWN_MS, TL_FLOOR_MISS_MAX, TL_PROBE_STALE_MIN_MS, TL_PROBE_STALE_MAX_MS, TL_DEFAULT_PRICE_CAP, tlMem, tlSave, tlTier, ordEvPts, tlRoundPrice, tlCeilPrice, tlStartPrice, tlProbePrice, tlMaxOpenProbes, tlOpenProbes, ordLiScaleBase, ordLiQmax, ordLiExtraQty, ordLiWantsMore, ordMoreWaiting, ordCancelLookalikes, ordStalePick, tlIsProbeOrder, tlFreeAfterLegIcon, tlEvalProbe, tlPickProbe, tlOnProbePlaced, tlRecordFill, tlOnProbeCancelled, tlSyncMine, tlDiagLines, tlPickProbe, tlEvalProbe, ORD_SPECS, overflowRelaxActive, overflowRelaxBudget, overflowRelaxOk, OVF_FLOOR_PPO, OVF_WAKE, OVF_SLEEP, OVF_HARD_MIN_PPO, OVF_STAGES, OVF_DEPTH_LS, ovfDepthMem, ovfDepthNote, ovfDepthScanExchange, ovfDepthScanAuction, ovfDepthNoteBuy, ovfLearnedLine, ovfStuckMs, ovfStage, ovfDynamicFloor, ovfDiagLine, ovfEtHour, ovfHourLine, ovfHourStats, ovfHoursDiagLine, ovfHourNoteSample, ovfHourNoteFill, OVF_HOUR_WIN, OVF_HOUR_MIN, onMarketList, onAucList, marketCandidates, aucBnScan, ordCancelOne, tboCancelOne, legIconOnlyOn, ordCommitOf, ordReserveStrict, fishStats, fishOrbCap, legIconReserve, fishBlockWhy, ordOpenIsLegIcon, FISH_MAX_OPEN, ordReserveOverflow, ovfSpendBal, ordSpendFree, tboOrderIsLegIcon, ORD_SET_LABELS, ORD_SET_DIFFS, ORD_HIGH_EV_PPO, ordSpecSet, ordSpecMatch, ordSetLabel, ordSetDiffs, ordSetSpecLeft, ordEmStdBlocked, ordMixProfile, ordMixPick, ordReadForm, ordFormOk, ordQuoteOk, TBO_MAX_OPEN, TBO_DAY_MAX, TBO_GAP_MS, TBO_STALE_MS, tboDay, tboPrintKey, tboItemKey, tboOpenOrders, tboOwnershipSets, tboPlanCandidates, tboMixPick, tboStalePick, tboReadForm, tboFormOk, tboCanPlace, tboPlaceOne, maybeTargetedOrders, tboStatusShort, AUC_SNIPE_MIN_PPO, AUC_SNIPE_HIGH_PPO, AUC_SNIPE_DAY_WINS, AUC_SNIPE_DAY_ORBS, aucSnipeEval, aucPlain, DAY_REST_CAP_WAKE, DAY_REST_CAP_SLEEP, dayRestEtParts, dayRestGenerate, dayRestSchedule, dayRestActive, dayRestSummary, DQS_DAILY_MAX_COPIES, DQS_SESSION_COOLDOWN_MS, sellOne, qsLogLoad, qsLogAdd, qsDiagLines, QS_LOG_MAX, dqsTargetOrbs, dqsRate, dqsQuickSellOrbs, dqsCardMarketVal, dqsProtectReason, dqsShouldRun, dqsPlanBatch, dqsMatchDomRow, dqsClearCollectionFilters, dqsExecuteBatch, maybeDeepQuickSell, ptsNow, dqsDay, dqsStatusShort, DQS_EV_MARGIN, DQS_AUC_VAL_FLOOR, DQS_DAILY_MAX_SESSIONS, DQS_SESSION_MAX_COPIES, onLoaderUpdated, tryReloadNow, copyDiagText, isIdle, aucInBand, aucBandNow, aucMineMatch, onAucMine, aucSellMem, aucRungLine, aucCandVal, aucCandLabel, aucCandPts, uiAucTop, buildHud, paint, sporadicPick, nonRepeatGap, sporadicOrder, aucEffScore, realRate, ordSpecLeft, ordRankSpecs, ordPrimarySpec, ordSecondarySpec, ordSpecStalled, aucListGapMs, updateTick, directUpdateCheck, applyRemoteVersion, tryReloadNow, ordLegIconStalled, ordLegIconOpenAge, ordPlan, BUY_FLOOR_PPO, buyWaitForCap, mktEval, aucCeil, mfCapImminent, ordNearCapFallback, ordCommitted, ordEval, ORD_SPECS, ordIdleSkip, aucBuyLegIconSkip, aucListDue, ordFillsStalled, ordFillsFast, exLegIconSkip, isPaidPack, paidPacksOff, capSweep, capSweepMode, capSweepNeed, capSweepMissed, mktSpendBal, packBal, marketOnlyStep, windfallWake, ordBookAt, ordBookProbe, open, maybeSell, aucPending, ordBeatsTarget, dealHoldTarget, aucOverflowNeed, aucHasOverflow, aucOrderKeep, aucSnipeKeep, ledEscrowReconcile, aucSnipeWatch, aucBnScan, aucReleasePick, aucBuyBackoff, aucScan, aucExpNet, aucPSell, AUC_PEER_K, aucDay, aucDaySave, mktOrderReserve, ordLastFill, attMarginal, attOptions, attOrderRate, attSupply, attSupplyNote, aucPx, aucPxFill, aucSellCandsQ, aucSellOne, aucWindowNext, AUC_NEVER_KEY, itemKeyOf, aucDecide, aucSellPool, aucSellCands, aucLadder, aucLadderOutcome, aucHoursFor, aucEndOk, aucQuoteMem, aucQuoteFrom, realRate, ordFillPrice, ordQuickFloor, ordStalePick, ordTouch, ordSeen, ordBookMem, ordNeedPpo, ordGatePrice, ordPlan, ordEval, ordSizing, windfall, windfallHeld, mktPerBuyMax, packCal, packCalAdd, packCalMem, ledWallet, ledRefund, ledCredit, mktBestPts, mktEval, regenBal, mktNeedPpo, nearCap });   // v12.1 tests
+  if (typeof window !== 'undefined' && window.__GDAO_TEST__) Object.assign(window.__gdao, { ordOrderFreeBal, ordEmStdBlocked, ordEmStdCap, mktParseVintage, aucPlain, sboEvalItem, sboCanRun, sboReadSellOpt, sboFindTile, sboItemFailActive, sboItemFailNote, sboItemFailClear, sboNetFromGross, trophyAlerts, trophyDiagLine, sboDiagLine, aucSnipeDiagLine, orbPressure, dynNormalFloor, ordAdaptiveStaleMs, aucSnipeImminent, aucSnipeReturnPending, coordDiagLine, consistencyDiagLine, ordSpecGraduated, dayRestActive, dayRestSummary, tboLearnMaxBid, ORD_BOOK_TTL, DAY_REST_CAP_WAKE, DAY_REST_CAP_SLEEP, DAY_REST_WIN_MIN, DAY_REST_WIN_MAX, MKT_VIEWS, DYN_FLOOR_LO, DYN_FLOOR_HI, ORD_CANCEL_DAY_MAX, AUC_NEVER_UID, OVF_NONREG_ALLOW, legIconReserve, tboMaxOpen, tboCorePendingWhy, exLegIconSkip, aucBuyLegIconSkip, ordTouch, ordStalePick, marketOnlyStep, TBO_LEARN_LS, tboLearnMem, tboLearnBucket, tboLearnOnStale, tboLearnOnFill, tboLearnDiagLine, TBO_STALE_MS, EX_NORMAL_FLOOR_PPO, OVF_FLOOR_PPO, OVF_WAKE, OVF_SLEEP, OVF_HARD_MIN_PPO, OVF_STAGES, overflowRelaxActive, overflowRelaxBudget, overflowRelaxOk, ovfDynamicFloor, ovfDiagLine, TBO_MIN_PPO, tboCandPpo, tboPilotOpenOrders, tboOtherPlainOpen, tboIsSweeperOrder, tlAdoptProbe, ORD_RETIRED_IDS, TBO_SIDE_MAX_OPEN, TBO_MAX_OPEN, TBO_PROOF_LS, TBO_TARGET_BIDS, tboPrintKey, tboOwnershipSets, tboPlanCandidates, tboMixPick, tboCoreActive, tboMaxOpen, tboCorePendingWhy, tboCoreReserve, tboSurplusBal, tboCanPlace, tboOpenOrders, tboOpenPrintSet, tboProofMem, tboProofOnPlaced, tboSyncMine, tboProofStats, tboDiagLines, tboStatusShort, maybeTargetedOrders, ordSpecOf, ordSpecNormSet, ordOrderSet, ordNormCombo, tlAskMem, tlAskNoteMarket, tlExchangeAsk, tlAnchorPrice, tlSpecBusy, TL_WHITELIST, ordOpenSpecNames, ordSpecOpenAnywhere, ordMineLists, TL_ASK_LS, AUC_HARD_DAY_LISTS, aucListedToday, aucDayListFull, aucNoteCreated, aucMyOpenCount, aucLiveRows, aucLiveHtml, aucDay, aucDaySave, aucSellMem, onAucMine, aucListDue, copyDiagText, tierLearnOn, TIER_LEARN_LS, TL_START_PPO, TL_FLOOR_PPO, TL_GRAD_MIN_FILLS, TL_GRAD_MAX_MED_MS, TL_GRAD_MIN_MED_PPO, TL_FAST_MS, TL_STEADY_MAX_MS, TL_STEP_UP, TL_STEP_DN, TL_DEAD_COOLDOWN_MS, TL_FLOOR_MISS_MAX, TL_PROBE_STALE_MIN_MS, TL_PROBE_STALE_MAX_MS, TL_DEFAULT_PRICE_CAP, tlMem, tlSave, tlTier, ordEvPts, tlRoundPrice, tlCeilPrice, tlStartPrice, tlProbePrice, tlMaxOpenProbes, tlOpenProbes, ordLiScaleBase, ordLiQmax, ordLiExtraQty, ordLiWantsMore, ordMoreWaiting, ordCancelLookalikes, ordStalePick, tlIsProbeOrder, tlFreeAfterLegIcon, tlEvalProbe, tlPickProbe, tlOnProbePlaced, tlRecordFill, tlOnProbeCancelled, tlSyncMine, tlDiagLines, tlPickProbe, tlEvalProbe, ORD_SPECS, overflowRelaxActive, overflowRelaxBudget, overflowRelaxOk, OVF_FLOOR_PPO, OVF_WAKE, OVF_SLEEP, OVF_HARD_MIN_PPO, OVF_STAGES, OVF_DEPTH_LS, ovfDepthMem, ovfDepthNote, ovfDepthScanExchange, ovfDepthScanAuction, ovfDepthNoteBuy, ovfLearnedLine, ovfStuckMs, ovfStage, ovfDynamicFloor, ovfDiagLine, ovfEtHour, ovfHourLine, ovfHourStats, ovfHoursDiagLine, ovfHourNoteSample, ovfHourNoteFill, OVF_HOUR_WIN, OVF_HOUR_MIN, onMarketList, onAucList, marketCandidates, aucBnScan, ordCancelOne, tboCancelOne, legIconOnlyOn, ordCommitOf, ordReserveStrict, fishStats, fishOrbCap, legIconReserve, fishBlockWhy, ordOpenIsLegIcon, FISH_MAX_OPEN, ordReserveOverflow, ovfSpendBal, ordSpendFree, tboOrderIsLegIcon, ORD_SET_LABELS, ORD_SET_DIFFS, ORD_HIGH_EV_PPO, ordSpecSet, ordSpecMatch, ordSetLabel, ordSetDiffs, ordSetSpecLeft, ordEmStdBlocked, ordMixProfile, ordMixPick, ordReadForm, ordFormOk, ordQuoteOk, TBO_MAX_OPEN, TBO_DAY_MAX, TBO_GAP_MS, TBO_STALE_MS, tboDay, tboPrintKey, tboItemKey, tboOpenOrders, tboOwnershipSets, tboPlanCandidates, tboMixPick, tboStalePick, tboReadForm, tboFormOk, tboCanPlace, tboPlaceOne, maybeTargetedOrders, tboStatusShort, AUC_SNIPE_MIN_PPO, AUC_SNIPE_HIGH_PPO, AUC_SNIPE_DAY_WINS, AUC_SNIPE_DAY_ORBS, aucSnipeEval, aucPlain, DAY_REST_CAP_WAKE, DAY_REST_CAP_SLEEP, dayRestEtParts, dayRestGenerate, dayRestSchedule, dayRestActive, dayRestSummary, DQS_DAILY_MAX_COPIES, DQS_SESSION_COOLDOWN_MS, sellOne, qsLogLoad, qsLogAdd, qsDiagLines, QS_LOG_MAX, dqsTargetOrbs, dqsRate, dqsQuickSellOrbs, dqsCardMarketVal, dqsProtectReason, dqsShouldRun, dqsPlanBatch, dqsMatchDomRow, dqsClearCollectionFilters, dqsExecuteBatch, maybeDeepQuickSell, ptsNow, dqsDay, dqsStatusShort, DQS_EV_MARGIN, DQS_AUC_VAL_FLOOR, DQS_DAILY_MAX_SESSIONS, DQS_SESSION_MAX_COPIES, onLoaderUpdated, tryReloadNow, copyDiagText, isIdle, aucInBand, aucBandNow, aucMineMatch, onAucMine, aucSellMem, aucRungLine, aucCandVal, aucCandLabel, aucCandPts, uiAucTop, buildHud, paint, sporadicPick, nonRepeatGap, sporadicOrder, aucEffScore, realRate, ordSpecLeft, ordRankSpecs, ordPrimarySpec, ordSecondarySpec, ordSpecStalled, aucListGapMs, updateTick, directUpdateCheck, applyRemoteVersion, tryReloadNow, ordLegIconStalled, ordLegIconOpenAge, ordPlan, BUY_FLOOR_PPO, buyWaitForCap, mktEval, aucCeil, mfCapImminent, ordNearCapFallback, ordCommitted, ordEval, ORD_SPECS, ordIdleSkip, aucBuyLegIconSkip, aucListDue, ordFillsStalled, ordFillsFast, exLegIconSkip, isPaidPack, paidPacksOff, capSweep, capSweepMode, capSweepNeed, capSweepMissed, mktSpendBal, packBal, marketOnlyStep, windfallWake, ordBookAt, ordBookProbe, open, maybeSell, aucPending, ordBeatsTarget, dealHoldTarget, aucOverflowNeed, aucHasOverflow, aucOrderKeep, aucSnipeKeep, ledEscrowReconcile, aucSnipeWatch, aucBnScan, aucReleasePick, aucBuyBackoff, aucScan, aucExpNet, aucPSell, AUC_PEER_K, aucDay, aucDaySave, mktOrderReserve, ordLastFill, attMarginal, attOptions, attOrderRate, attSupply, attSupplyNote, aucPx, aucPxFill, aucSellCandsQ, aucSellOne, aucWindowNext, AUC_NEVER_KEY, itemKeyOf, aucDecide, aucSellPool, aucSellCands, aucLadder, aucLadderOutcome, aucHoursFor, aucEndOk, aucQuoteMem, aucQuoteFrom, realRate, ordFillPrice, ordQuickFloor, ordStalePick, ordTouch, ordSeen, ordBookMem, ordNeedPpo, ordGatePrice, ordPlan, ordEval, ordSizing, windfall, windfallHeld, mktPerBuyMax, packCal, packCalAdd, packCalMem, ledWallet, ledRefund, ledCredit, mktBestPts, mktEval, regenBal, mktNeedPpo, nearCap });   // v12.1 tests
   if (typeof window !== 'undefined' && window.__GDAO_TEST__) Object.assign(window.__gdao, { nlEt, nlIsNight, nlNightId, nlMem, nlNight, nlMode, nlProfile, nlAdjust, nlIsolate, nlSampleRegen, nlNoteProbeFill, nlNoteOrderFill, nlNoteStaleCancel, nlNoteSupply, nlDiagLine, nlOvfWake, nlOvfSleep, nlOvfFloor, nlOvfHardMin, tlProbePriceDay, copyDiagText, TBO_MIN_PPO, TBO_TIER_A_MIN_PPO, TBO_TIER_B_MIN_PPO, AUC_SNIPE_MIN_PPO, tboMixPick, aucCeil, aucCandidates, aucSnipeWatch, aucSnipeCloseMs, aucSnipeReturnPending, aucBuyBackoff, AUC_SNIPE_CLOSE_MIN, AUC_SNIPE_CLOSE_MAX, AUC_END_WIN, AUC_BID_MIN_LEFT, ovfTodWake, ovfTodSleep, ovfTodNight, OVF_DAY_WAKE, OVF_DAY_SLEEP, OVF_NIGHT_WAKE, OVF_NIGHT_SLEEP, capPinnedActive, capPinnedFloor, capPinnedBudget, capPinnedDiag, ordReserveOverflow, ovfSpendBal, restActive, balance, regenBal });
   document.addEventListener('gd-loader-updated', (e) => { if (S.booted) onLoaderUpdated(e); else S.pendingLoaderUpdate = e; });
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', boot); else boot();
