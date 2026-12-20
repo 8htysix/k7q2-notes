@@ -1,7 +1,8 @@
 // ==UserScript==
 // @name         GD Gacha - Auto Opener (Points + Signed)
 // @namespace    http://tampermonkey.net/
-// @version      14.2.1
+// @version      14.2.2
+// v14.2.2: targeted stale-cancel loop hotfix (David 2026-12-19 21:19 ET: "cycling the buy order page over and over") - (1) maybeTargetedOrders skipped S.tboNextAt / S.tboPausedUntil whenever a stale targeted order existed (only checked inside tboCanPlace), so a failed stale cancel re-ran every tick (~20 s); now both are checked before the stale pick, and every path after a targeted visit (including exceptions and "Market page did not open") leaves a >= 4 min gap; (2) tboCancelOne, ordCancelOne and the release cancel matched rows on tr.textContent, which glues table cells together ("...Legendary2,7000 of 1OpenCancel"), so the price (?!\d), "0 of 1" (^|\D) and \bOpen\b checks could never match a real row (0 rows); rows are now matched cell by cell (each td read separately): card name, exact price cell, exact "filled of qty" cell, Open / Not enough orbs status, Cancel button present; ambiguous matches refused; failures log a short safe row summary; (3) per-order cancel-failure backoff (10-18m, 30-45m, then 2 h after 3 fails) so a DOM mismatch can never spin.
 // v14.2.1: 5-clean-scan bug hunt (David 2026-12-19) - fixes (1) unescaped '(?!\d)' in tboCancelOne priceRe (was matching 155 inside 1550); (2) unescaped '(^|\D)', '(?!\d)', and '\b' (compiled as ASCII backspace!) in ordCancelOne probe fallback row matcher; (3) HUD dayRest checkbox rendering checked when cfg.dayRest !== true; (4) tboStalePick & tboCancelOne falling back to plain|<key>|<mods>|<series> item parsing + tboProofMem/tboRarityOfKey when o.card is absent.
 // v14.2.0: Consistency overhaul & 5-pass bug hunt (David 2026-12-19) - (1) fixes ordBookProbe S.mkt.list bug (was reading undefined e.card, returning empty!) + tie-preserving mineCnt; active open-order probing (ORD_BOOK_TTL 45m, 1 open spec/visit); strict p < top outbid detection (self-outbid immune, FIFO tie priority, 2/2h anti-ping-pong) + probe outbid + legacy >135m x.stale clamp; (2) fast outbid re-place (2-4m cooldown vs 20-45m trap, ORD_CANCEL_DAY_MAX 18, syncs ordLine to top+1); (3) gentle book-anchored fast-fill step-down (-1.5%/-0.75%, max -25o/-15o on >=2,000o, never below top+1); (4) fixes graduated Tier Learning abandonment (ordSpecGraduated keeps em-leg-holo/em-leg-fa active under legIconOnly with leg-icon first-dibs) + book-anchored tlProbePriceDay; (5) fixes Sweeper book-anchoring, live rule.maxBid (1.20/O ceiling via dynNormalFloor), Tier B cancel bug, and strict p < refTop outbid rotation; (6) Daytime Rest OFF by default (one-time migration; Nightly Rest 80-85% stays ON + wakes Orders/Exchange/Auctions) and tighter ordMixProfile jitter (0.85-1.15); (7) adds ['mythic','Any'] to MKT_VIEWS, preserves S.aucSellOnly in maybeAuction, seeds empty S.mkt.list, updates SCRIPT_VERSION fallback to 14.2.0; (8) adds Consistency telemetry line to Copy Diag. Zero extra API calls; all safety bans unchanged.
 // v14.1.2: Nightly Rest wake fix (David 2026-12-19 8:29 PM) - rest now ends at a jittered 80-85% of the cap (~4,000-4,250 of 5,000, hard ceiling 88% / 4,400) instead of 90-95% / 97%, so waking leaves ~40-50 min of regen before 5,000; a rest already running or planned from an older version is migrated to the new band on its next tick; when rest ends, the Exchange / auction Buy-Now visit timers are cleared so one immediate overflow pass runs instead of waiting out the 4-12 min gap. Start-time logic, jitter and delays unchanged.
@@ -233,7 +234,7 @@
       if (typeof window !== 'undefined' && window.__gdOpenerVersion) return String(window.__gdOpenerVersion);
       if (typeof GM_info !== 'undefined' && GM_info.script && GM_info.script.version) return String(GM_info.script.version);
     } catch (e) {}
-    return '14.2.1';
+    return '14.2.2';
   })();
   function fmtCheckTime(ts) {
     try { return new Date(ts).toLocaleTimeString('en-US', { timeZone: 'America/New_York', hour: 'numeric', minute: '2-digit' }); } catch (e) { return ''; }
@@ -7211,12 +7212,37 @@
     return topK[Math.floor(rng() * topK.length)] || topK[0];
   }
 
+  // v14.2.2: per-order stale-cancel failure backoff (session state). 1st fail 10-18m, 2nd 30-45m, 3rd+ 2 h.
+  function tboCancelFailActive(o, now = Date.now()) {
+    const m = S.tboCancelFail; if (!m || !o || o.id == null) return false;
+    const f = m[String(o.id)];
+    return !!(f && f.until > now);
+  }
+  function tboCancelFailNote(o, er, now = Date.now()) {
+    if (!o || o.id == null) return 0;
+    const m = S.tboCancelFail || (S.tboCancelFail = {});
+    const f = m[String(o.id)] || (m[String(o.id)] = { n: 0, until: 0 });
+    f.n++;
+    const ms = f.n <= 1 ? rnd(10, 18) * 60e3 : f.n === 2 ? rnd(30, 45) * 60e3 : 2 * 3600e3;
+    f.until = now + ms;
+    warn('targeted stale cancel failed ' + f.n + 'x (' + String(er || '').slice(0, 220) + ') - backing off ' + Math.round(ms / 60e3) + 'm for this order');
+    return ms;
+  }
+  function tboCancelFailClear(o) { try { if (o && o.id != null && S.tboCancelFail) delete S.tboCancelFail[String(o.id)]; } catch (_) {} }
+  function tboCancelFailPrune(open) {
+    const m = S.tboCancelFail; if (!m) return;
+    const ids = new Set((open || []).filter((o) => o && o.id != null).map((o) => String(o.id)));
+    for (const k of Object.keys(m)) if (!ids.has(k)) delete m[k];
+  }
+
   function tboStalePick(now = Date.now()) {
     const open = tboOpenOrders();
+    if (open.length || (S.mine && !S.mine.bad && Array.isArray(S.mine.open))) { try { tboCancelFailPrune(open); } catch (_) {} }   // v14.2.2: never prune on an unknown/bad Orders read
     if (!open.length) return null;
     const { ownedPrints } = tboOwnershipSets();
     const ids = ordSeen().ids || {};
     for (const o of open) {
+      if (tboCancelFailActive(o, now)) continue;   // v14.2.2: backed off after repeated cancel failures
       if (legIconOnlyOn() && !tboOrderIsLegIcon(o) && !(tierLearnOn() && tboIsSweeperOrder(o))) continue;   // v14.2.0: allow cancelling Sweeper's own Tier B orders when tierLearnOn
       const parts = typeof o.item === 'string' && o.item.startsWith('plain|') ? o.item.split('|') : [];
       const trRec = o.id != null ? (tboProofMem().orders || {})[String(o.id)] : null;
@@ -7467,6 +7493,45 @@
     return { ok: true, cand };
   }
 
+  // v14.2.2: read an Orders-table row CELL BY CELL. tr.textContent glues adjacent <td>s together
+  // ("The YangireIcon · Legendary2,7000 of 1OpenCancel"), which broke price (?!\d), "(^|\D)0 of 1" and "\bOpen\b" row matching.
+  function ordRowCells(tr) {
+    try { return $$('td', tr).map((td) => txt(td).replace(/\s+/g, ' ').trim()); } catch (_) { return []; }
+  }
+  function ordRowSummary(rows) {
+    try { return rows.slice(0, 4).map((tr) => ordRowCells(tr).filter(Boolean).join(' | ').slice(0, 90)).join(' ; ') || 'none'; } catch (_) { return '?'; }
+  }
+  function ordPriceCellRe(price, upTo) {
+    const p = String(Number(price)).replace(/\B(?=(\d{3})+(?!\d))/g, ',?');
+    return upTo ? new RegExp('^up to\\s*' + p + '$') : new RegExp('^(?:up to\\s*)?' + p + '$');
+  }
+  function ordQtyCellOk(cell, filled, qty) { return new RegExp('^' + (Number(filled) || 0) + '\\s*of\\s*' + (Number(qty) || 1) + '$').test(String(cell || '')); }
+  function ordStatusCellOk(cell) { return /^(Open|Not enough orbs)$/i.test(String(cell || '').trim()); }
+  function ordRowHasCancel(tr) { try { return $$('button', tr).some((x) => /^Cancel$/.test(txt(x))); } catch (_) { return false; } }
+  // single-card (targeted / Sweeper) buy order row: [name + version · rarity] [price] [filled of qty] [status] [Cancel]
+  function tboRowIsOrder(tr, o, nm) {
+    const c = ordRowCells(tr);
+    if (c.length < 4) return false;
+    if (tr.querySelector('[data-rarity]') && /^up to\b/.test(c[1] || '')) return false;   // a rarity (spec) order row, never a single-card order
+    if (nm && !c[0].toLowerCase().includes(nm)) return false;
+    if (!ordPriceCellRe(o.price, false).test(c[1] || '')) return false;
+    if (!ordQtyCellOk(c[2], Number(o.filled) || 0, Number(o.qty) || 1)) return false;
+    if (!ordStatusCellOk(c[3])) return false;
+    return ordRowHasCancel(tr);
+  }
+  // rarity (spec) buy order row: [rarity + version cards + set] [up to price] [filled of qty] [status] [Cancel]
+  function ordRowIsSpec(tr, sp, price, filled, qty, vlab, looseVer) {
+    const c = ordRowCells(tr);
+    if (c.length < 4) return false;
+    const r = tr.querySelector('[data-rarity]');
+    if (!r || r.getAttribute('data-rarity') !== sp.rarity) return false;
+    if (!ordPriceCellRe(price, true).test(c[1] || '')) return false;
+    if (!ordQtyCellOk(c[2], filled, qty)) return false;
+    if (vlab && !(looseVer ? new RegExp('\\b' + vlab + '\\b', 'i').test(c[0]) : c[0].includes(vlab + ' cards'))) return false;
+    if (!ordStatusCellOk(c[3])) return false;
+    return ordRowHasCancel(tr);
+  }
+
   async function tboCancelOne(stale) {
     const o = stale && stale.o;
     if (legIconOnlyOn() && !tboOrderIsLegIcon(o) && !(tierLearnOn() && tboIsSweeperOrder(o))) return 'Legendary Icon only is ON - existing non-Legendary-Icon orders are never auto-cancelled';   // v14.2.0
@@ -7474,14 +7539,11 @@
     const bo = $$('main button').find((x) => /^Buy orders/.test(txt(x)));
     if (!bo) return 'no "Buy orders" list';
     await pause(350, 800); await hpress(bo); await sleep(rnd(900, 1600));
-    const nm = String((o.card && o.card.name) || '').trim().toLowerCase();
-    const priceRe = new RegExp('(^|\\D)' + String(Number(o.price)).replace(/\B(?=(\d{3})+(?!\d))/g, ',?') + '(?!\\d)');
-    const qty = Number(o.qty) || 1, filled = Number(o.filled) || 0;
-    const rows = $$('main table tbody tr').filter((tr) => {
-      const tx = txt(tr).replace(/\s+/g, ' ');
-      return (!nm || tx.toLowerCase().includes(nm)) && priceRe.test(tx) && new RegExp('(^|\\D)' + filled + ' of ' + qty + '(?!\\d)').test(tx) && /\bOpen\b/.test(tx);
-    });
-    if (rows.length !== 1) return 'could not isolate targeted order row (' + rows.length + ' rows)';
+    const trRec0 = o.id != null ? (tboProofMem().orders || {})[String(o.id)] : null;
+    const nm = String((o.card && o.card.name) || (trRec0 && trRec0.name) || '').trim().toLowerCase();   // v14.2.2: proof-record name when o.card is absent
+    const allRows = $$('main table tbody tr');
+    const rows = allRows.filter((tr) => tboRowIsOrder(tr, o, nm));
+    if (rows.length !== 1) return 'could not isolate targeted order row (' + rows.length + ' rows; table rows ' + allRows.length + '; seen: ' + ordRowSummary(allRows) + ')';
     const btn = $$('button', rows[0]).find((x) => /^Cancel$/.test(txt(x)) && usable(x));
     if (!btn) return 'no Cancel button on targeted order row';
     const seq = S.cancelSeq || 0;
@@ -7523,6 +7585,7 @@
   async function maybeTargetedOrders(now = Date.now()) {
     if (cfg.targetedOrders === false || cfg.orders === false || !cfg.running) return 0;
     if (S.breakUntil > now || agreeGate() || restGate(now) || dayRestActive(now).active) return 0;
+    if ((S.tboPausedUntil || 0) > now || (S.tboNextAt || 0) > now) return 0;   // v14.2.2: spacing / breaker apply to stale rotations too (was bypassed whenever stale0 was set -> ~20 s loop)
     const stale0 = tboStalePick(now);
     const chk = tboCanPlace(now);
     if (!stale0 && !chk.ok) return 0;
@@ -7560,7 +7623,7 @@
       const stale = tboStalePick(Date.now());
       if (stale) {
         const er = await tboCancelOne(stale);
-        if (er) warn('targeted stale cancel skipped: ' + er);
+        if (er) tboCancelFailNote(stale.o, er); else tboCancelFailClear(stale.o);   // v14.2.2: per-order backoff on failure
         S.tboNextAt = Date.now() + rnd(TBO_GAP_MS[0], TBO_GAP_MS[1]);
         paint();
         return rnd(1500, 3000);
@@ -7588,6 +7651,8 @@
       paint();
       return rnd(1500, 3000);
     } finally {
+      // v14.2.2: every path that started a targeted visit (early return, exception, "Market page did not open") leaves at least the 4 min minimum gap
+      if (!((S.tboNextAt || 0) > Date.now() + 60e3)) S.tboNextAt = Date.now() + rnd(TBO_GAP_MS[0], TBO_GAP_MS[1]);
       try { await closeMktDialogs(); } catch (_) {}
       if (wentMarket) {
         await sleep(rnd(800, 1600));
@@ -7880,21 +7945,16 @@
     await pause(400, 900); await hpress(bo); await sleep(rnd(1000, 2000));
     const vlab = { icon: 'Icon', foil: 'Holo', 'full-art': 'Full art', golden: 'Gold' }[pk.sp.combo] || '';
     const priceRe = new RegExp('up to\\s*' + String(pk.price).replace(/\B(?=(\d{3})+(?!\d))/g, ',?') + '(?!\\d)');
-    let rows = $$('main table tbody tr').filter((tr) => {
-      const r = tr.querySelector('[data-rarity]'), tx = txt(tr).replace(/\s+/g, ' ');
-      return r && r.getAttribute('data-rarity') === pk.sp.rarity && priceRe.test(tx) && new RegExp('(^|\\D)' + pk.filled + ' of ' + pk.qty + '(?!\\d)').test(tx) && (!vlab || tx.includes(vlab + ' cards')) && /\bOpen\b/.test(tx);
-    });
+    const allRowsO = $$('main table tbody tr');
+    let rows = allRowsO.filter((tr) => ordRowIsSpec(tr, pk.sp, pk.price, pk.filled, pk.qty, vlab, false));   // v14.2.2: cell-by-cell match
     if (pk.probe && rows.length === 0) {   // v14.0.3: looser probe row match (version label without " cards"), only if exactly one row and one matching open order
-      const loose = $$('main table tbody tr').filter((tr) => {
-        const r = tr.querySelector('[data-rarity]'), tx = txt(tr).replace(/\s+/g, ' ');
-        return r && r.getAttribute('data-rarity') === pk.sp.rarity && priceRe.test(tx) && new RegExp('(^|\\D)' + pk.filled + ' of ' + pk.qty + '(?!\\d)').test(tx) && (!vlab || new RegExp('\\b' + vlab + '\\b', 'i').test(tx)) && /\bOpen\b/.test(tx);
-      });
+      const loose = allRowsO.filter((tr) => ordRowIsSpec(tr, pk.sp, pk.price, pk.filled, pk.qty, vlab, true));
       if (loose.length === 1) rows = loose;
     }
     const same = S.mine.open.filter((o) => o && o.side === 'buy' && ordSpecMatch(ordSpecOf(o), pk.sp) && Number(o.price) === pk.price && Number(o.qty) === pk.qty);
     const pendPlaced = Number(S.ordPendCost) > 0;   // v13.5.1: an order placed since the last good read may be a hidden look-alike row
     const look = !pendPlaced && (rows.length !== 1 || same.length !== 1) ? ordCancelLookalikes(pk, rows) : null;   // v13.5.1
-    if ((rows.length !== 1 || same.length !== 1) && !look) return 'could not tell the ' + pk.sp.id + ' order row apart (' + rows.length + ' rows)';
+    if ((rows.length !== 1 || same.length !== 1) && !look) return 'could not tell the ' + pk.sp.id + ' order row apart (' + rows.length + ' rows; table rows ' + allRowsO.length + '; seen: ' + ordRowSummary(allRowsO) + ')';
     // look-alikes: the oldest stale one is the pick; any look-alike row cancels an equally stale order, and the reply id must be one of them
     const row = look ? rows.slice().sort((a, b) => rows.indexOf(a) - rows.indexOf(b))[0] : rows[0];
     const btn = $$('button', row).find((x) => /^Cancel$/.test(txt(x)) && usable(x)); if (!btn) return 'no Cancel button on the ' + pk.sp.id + ' row';
@@ -9477,10 +9537,7 @@
       if (!pk) return stop('kept buy orders: ' + (!plan ? 'not needed any more' : plan.unknown ? 'open orders unknown' : 'none can fund the save without giving up a better rate'));
       const vlab = { icon: 'Icon', foil: 'Holo', 'full-art': 'Full art', golden: 'Gold' }[pk.sp.combo] || '';
       const priceRe = new RegExp('up to\\s*' + String(pk.price).replace(/\B(?=(\d{3})+(?!\d))/g, ',?') + '(?!\\d)');
-      const rows = $$('main table tbody tr').filter((tr) => {
-        const r = tr.querySelector('[data-rarity]'), tx = txt(tr).replace(/\s+/g, ' ');
-        return r && r.getAttribute('data-rarity') === pk.sp.rarity && priceRe.test(tx) && new RegExp('(^|\\D)' + pk.filled + ' of ' + pk.qty + '(?!\\d)').test(tx) && (!vlab || tx.includes(vlab + ' cards')) && /\bOpen\b/.test(tx);
-      });
+      const rows = $$('main table tbody tr').filter((tr) => ordRowIsSpec(tr, pk.sp, pk.price, pk.filled, pk.qty, vlab, false));   // v14.2.2: cell-by-cell match
       const same = S.mine.open.filter((o) => o && o.side === 'buy' && ordSpecMatch(ordSpecOf(o), pk.sp) && Number(o.price) === pk.price && Number(o.qty) === pk.qty);
       if (rows.length !== 1 || same.length !== 1) return stop('release skipped: could not tell the ' + pk.sp.id + ' order row apart (' + rows.length + ' rows)');
       const btn = $$('button', rows[0]).find((x) => /^Cancel$/.test(txt(x)) && usable(x)); if (!btn) return stop('release skipped: no Cancel button on the ' + pk.sp.id + ' row');
