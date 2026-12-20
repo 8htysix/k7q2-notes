@@ -1,7 +1,8 @@
 // ==UserScript==
 // @name         GD Gacha - Auto Opener (Points + Signed)
 // @namespace    http://tampermonkey.net/
-// @version      14.1.1
+// @version      14.1.2
+// v14.1.2: Nightly Rest wake fix (David 2026-12-19 8:29 PM) - rest now ends at a jittered 80-85% of the cap (~4,000-4,250 of 5,000, hard ceiling 88% / 4,400) instead of 90-95% / 97%, so waking leaves ~40-50 min of regen before 5,000; a rest already running or planned from an older version is migrated to the new band on its next tick; when rest ends, the Exchange / auction Buy-Now visit timers are cleared so one immediate overflow pass runs instead of waiting out the 4-12 min gap. Start-time logic, jitter and delays unchanged.
 // v14.1.1: Deep Quick-Sell row-match fix (David 2026-12-19 5:05 PM) - Sell custom list rows are recognised in both layouts (market "selling" layout with "Standard · Common" in <small>, and the plain picking layout where <small> is the level code and Version/Rarity are separate columns); version label may carry "Series N" / "Vintage" / signed text; a row locked by the site (Favorite, On hold, Listed ...) shows a text label instead of the stepper and is skipped as locked; search commits with Enter and waits for results to settle; stale search text is cleared first; the batch stops early after 5 consecutive unmatched rows with nothing selected and cools down 12 min; 1-orb Common spares are deprioritised while higher-orb spares are available.
 // v14.1.0: full mechanics coordination overhaul (David 2026-12-19) - unified orbPressure & dynNormalFloor (1.40 -> 1.20/O as free orbs rise toward overflow, hard floor >= 1.20/O outside overflow) wired into Exchange, Buy-Now, Sweeper, and Auction Sniper; non-blocking Legendary Icon coordination (reserve only when affordable or <= 30 min regen away, never freeze surplus orbs); Sweeper dynamic 1->2 slot scaling & learning integration; adaptive generic buy-order stale recycling (medFill x 2 clamped 75-135 min, 60-85 min under pressure, 12 cancels/day with >= 10 min spacing); full downward+upward fill learning across all active non-retired tiers including closed qty-1 fills; DQS cap-safety guard (never fires at freeBal >= 3,300 or pressure >= 0.30) + small non-regen overflow fix (<= 600 non-regen no longer disables overflow at cap); Auction Sniper return-visit priority + 5-10 s imminent sleep; Zorin uid+key defense-in-depth; unified Coordinator diag line.
 // v14.0.11: Targeted Print Sweeper price learning (David 2026-12-19 12:00 PM) - persistent per-bucket learning (gdao:tbolearn:v1): a stale / unfilled Sweeper bid steps that bucket up +5% (min +5o), never above the 1.40/O maxBid; 2 misses at the 1.40/O ceiling cool that bucket for 4 h; a fast fill (<= 20 min) steps it down 3% (never under qsFloor); a slower fill holds the working price. Learned bids are not dragged down by exchange/sold estimates. Stale Sweeper timeout 6 h -> 65 min. Diag line "Sweeper Learning:".
@@ -938,7 +939,7 @@
     if (r.state === 'resting') return Number.isFinite(r.endAt) && r.endAt > r.startAt && r.endAt - r.startAt <= (REST_MAX_H + 0.5) * 3600e3 && r.endAt - now <= (REST_MAX_H + 0.5) * 3600e3 ? r : null;
     return null;
   }
-  const REST_END_LO = 0.90, REST_END_HI = 0.95, REST_HARD_FRAC = 0.97;   // v11.2: the rest ends at a jittered 90-95% of the cap, never past 97%
+  const REST_END_LO = 0.80, REST_END_HI = 0.85, REST_HARD_FRAC = 0.88;   // v14.1.2: the rest ends at a jittered 80-85% of the cap, never past 88% (was 90-95% / 97%)
   // v11.2: length of a rest that starts with bal0 orbs = time until refill reaches the night's jittered 90-95% of the cap (+ a random 5-20 min delay,
   // capped so the wallet stays under 97%). No time at the cap. The 10/15/20% setting only acts as a maximum length (old sizing incl. its at-cap hours).
   function restSizing(bal0, factor, pct = restPct(), tgtFrac, delayMs) {
@@ -980,6 +981,8 @@
     if (r && r.state === 'resting') hist.push({ s: r.startedAt || r.startAt, e: Math.min(now, r.endAt), len: +((Math.min(now, r.endAt) - (r.startedAt || r.startAt)) / 3600e3).toFixed(2), cut: Math.round(r.cutOrbs || 0) });
     S.rest = restPlanNext(now, now, hist); restSave();
     S.nextAt = 0; S.breakUntil = 0;
+    // v14.1.2: one immediate Exchange / auction Buy-Now pass after rest instead of waiting out the 4-12 min visit gap.
+    if (r && r.state === 'resting') { S.mktNextAt = 0; S.aucNextAt = 0; S.restWakePassAt = now; log('rest wake: scheduling an immediate Exchange / Buy-Now pass'); }
     log('rest ended (' + why + ') — resuming; next rest around ' + fmtLocalTime(S.rest.startAt));
     setStatus('Back from rest', 'work');
   }
@@ -998,6 +1001,15 @@
     let r = restSane(S.rest, now);
     if (!r) { S.rest = r = restPlanNext(now, S.rest && Number(S.rest.lastEnd) || 0, S.rest && S.rest.hist); restSave(); log('rest planned for ' + new Date(r.startAt).toString().slice(0, 21)); }
     if (r.state === 'resting') {
+      // v14.1.2: a rest started by an older version carries a 90-95% target; move it into the 80-85% band once.
+      if (!(r.tgtFrac > 0) || r.tgtFrac > REST_END_HI + 1e-9 || r.tgtFrac < REST_END_LO - 1e-9) {
+        const oldF = r.tgtFrac; r.tgtFrac = rnd(REST_END_LO, REST_END_HI); r.capSeenAt = 0;
+        const b0 = Number(r.bal0) >= 0 ? Number(r.bal0) : (bal != null ? bal : 150);
+        const zz = restSizing(b0, r.factor, restPct(), r.tgtFrac, r.delayMs >= 0 ? r.delayMs : undefined);
+        const newEnd = (r.startedAt || r.startAt) + zz.ms;
+        if (newEnd < r.endAt) r.endAt = newEnd;
+        restSave(); log('rest target updated to ' + Math.round(r.tgtFrac * 100) + '% of the cap' + (oldF > 0 ? ' (was ' + Math.round(oldF * 100) + '%)' : '') + '; ends around ' + fmtLocalTime(r.endAt));
+      }
       if (bal != null && bal >= REST_HARD_FRAC * orbCap()) { restFinish(now, 'wallet near the cap — ending before the cap'); return null; }
       if (now >= r.endAt) { restFinish(now, 'time is up, before the cap'); return null; }
       if (bal != null && !(r.v112)) {
