@@ -12072,6 +12072,7 @@
   }
   function copyDiagText() {
     try {
+      const now = Date.now();
       const bal = balance(), reg = typeof regenBal === 'function' ? regenBal() : bal;
       const openOrd = S.mine && Array.isArray(S.mine.open) ? S.mine.open.filter((o) => o && o.side === 'buy' && (o.status === undefined || o.status === 'open')).length : '?';
       const aucOpenN = aucMyOpenCount(), aucOpen = aucOpenN == null ? '?' : aucOpenN;
