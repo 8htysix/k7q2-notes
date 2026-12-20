@@ -1,7 +1,8 @@
 // ==UserScript==
 // @name         GD Gacha - Auto Opener (Points + Signed)
 // @namespace    http://tampermonkey.net/
-// @version      14.4.1
+// @version      14.4.2
+// v14.4.2: pre-cap leg-icon fill fix (Dec 20 2026 12:53 PM ET) - (1) leg-icon order-book top expires after 15m (was 45m) while regen >= 4,100, and the open-order probe may re-read leg-icon after 15m then, so outbids are caught sooner; (2) pre-cap step-up: regen >= 4,250 and a leg-icon order unfilled >= 25m (or outbid >= 5m) -> cancel-and-reprice at max(+3.5%, top+5) rounded up to 5o, hard-capped at 1.38 pts/orb, >= 15m between pre-cap reprices, pre-cap reprices not blocked by the daily cancel cap, leg-icon cooldown 0-60s after a pre-cap cancel; bump clears on a leg-icon fill or regen < 3,800. No loop at the 1.38 ceiling. Zero extra API calls; all v14.4.1 logic unchanged.
 // v14.4.1: leg-icon headroom deadlock fix (Dec 20 2026 12:19 PM ET) - (1) the FIRST leg-icon buy order no longer subtracts non-escrow open buy orders (ordReserveOverflow) from the wallet: GachaGD buy orders are not escrowed, so its headroom is balance - live auction bid only; (2) Deep Quick-Sell dqsSpecHeadroom uses the same live-auction-only headroom for the first leg-icon slot; (3) all non-leg-icon ORD_SPECS capped at qmax 1 so one fishing order cannot open qty 2 and bloat the reserve. leg-icon qmax/ordLiQmax untouched. Zero extra API calls.
 // v14.4.0: Aggressive Non-Overflow Pricing + Randomized Day/Night Rest (David 2026-12-20) - (1) Normal floor outside overflow raised to 1.45 pts/orb (Exchange, Buy-Now, Sniper, Sweeper), relaxing gently toward 1.40 only when regen >= 4,000 (day) or >= 3,800 (night); 1.20 strictly overflow-only; Night Learning unconditional 1.20 pin removed; (2) Targeted Print Sweeper 1.45 floor outside overflow (icon <= 2,795, std <= 172) and counts at most 1 Sweeper pilot against FISH_MAX_OPEN so core em-leg-holo / em-leg-fa always have a slot; (3) One-time v14.4.0 migration resets drifted holo/FA lines to proven 570/655 and clamps drifted Sweeper bids; unfilled core orders cancel after ~90 min when regen < 3,800; em-leg-std capped at <= 175 day & night; (4) Auction Sniper 1.45 floor outside overflow, with >= 1.55 snipes able to use surplus above the single largest open order (ordReserveOverflow); (5) Night Learning overflow floor hard-clamped >= 0.65 (OVF_HARD_MIN_PPO) unless regen >= 4,850, and Diag displays true effective hard min; (6) Night Learning telemetry records per-spec order fills and counts all stale cancels (probes, core, Sweeper); (7) Randomized ET-date-seeded Night Rest (11 PM-7 AM ET, 1-3 windows weighted to 2, 3.0-6.5h total, 60-180m each, >=45m awake gap, ends by jittered 6:35-6:55 AM ET) + Daytime Rest (2-3 windows 20-40m, 9:00 AM-8:30 PM ET, >=110m gap), both zero-loss order-backed, waking on regen cap target (4,000-4,250 / 4,400 hard stop night; 4,300 day), balance drop (fill), or live/imminent auction bid, never dumping orbs to force sleep. Zero extra API calls; all safety invariants unchanged.
 // v14.3.3: Deep Quick-Sell stall/funding guard + Collection row matching + Copy Diag freshness (Dec 20 2026 00:55-00:56 ET) - (1) DQS only tops up toward a buy order that could actually be placed once the wallet reaches the target: a leg-icon target that is stalled by fill history, cooling, over the points gate, or still short of price + keep + its placement headroom AT the target (00:52:40 decline: 767o open orders) is replaced by the best eligible spec that needs funding, or DQS stays idle; it resumes automatically once leg-icon is fundable again; (2) vintage spares (level rarity changed, shown as "Vintage · Rare") are no longer planned as "Standard" and no longer count as row mismatches, and two same-name same-version rows of different levels (Firewall x3 / x10) are told apart by the thumbnail level id, then by the exact owned count, never by guessing; (3) Copy Diag stamps "Generated" time, reads the live log, and falls back to a synchronous copy when the async clipboard write is refused. Zero extra API calls; all safety invariants unchanged.
@@ -243,7 +244,7 @@
       if (typeof window !== 'undefined' && window.__gdOpenerVersion) return String(window.__gdOpenerVersion);
       if (typeof GM_info !== 'undefined' && GM_info.script && GM_info.script.version) return String(GM_info.script.version);
     } catch (e) {}
-    return '14.4.1';
+    return '14.4.2';
   })();
   function fmtCheckTime(ts) {
     try { return new Date(ts).toLocaleTimeString('en-US', { timeZone: 'America/New_York', hour: 'numeric', minute: '2-digit' }); } catch (e) { return ''; }
@@ -8446,7 +8447,36 @@
     let p = q + 1; while (p - ordFee(p) <= q) p++; return p;
   }
   function ordBookMem() { if (!S.ordBook) { let v = null; try { v = JSON.parse(localStorage.getItem(ORD_BOOK_LS) || 'null'); } catch (_) {} S.ordBook = v && typeof v === 'object' ? v : {}; } return S.ordBook; }
-  function ordBookTop(sp, now = Date.now()) { const b = ordBookMem()[sp.id]; return b && now - b.at < ORD_BOOK_TTL && b.top > 0 ? b.top : null; }
+  // v14.4.2: leg-icon book top expires after 15m while regen >= 4,100 (45m otherwise / other specs)
+  function ordBookTtl(sp) { try { if (sp && sp.id === 'leg-icon') { const r = regenBal(balance()); if (r != null && r >= LI_PRE_TTL_REGEN) return LI_PRE_BOOK_TTL; } } catch (_) {} return ORD_BOOK_TTL; }
+  function ordBookTop(sp, now = Date.now()) { const b = ordBookMem()[sp.id]; return b && now - b.at < ordBookTtl(sp) && b.top > 0 ? b.top : null; }
+  // ───── v14.4.2 pre-cap leg-icon step-up (fill leg-icon before the 4,700 daytime overflow-on line) ─────
+  const LI_PRE_TTL_REGEN = 4100, LI_PRE_BOOK_TTL = 15 * 60e3, LI_PRE_REGEN = 4250, LI_PRE_KEEP_REGEN = 3800;
+  const LI_PRE_IDLE_MS = 25 * 60e3, LI_PRE_OUTBID_MS = 5 * 60e3, LI_PRE_GAP_MS = 15 * 60e3, LI_PRE_STEP = 1.035, LI_PRE_MIN_PPO = 1.38;
+  function liPreCapPrice(sp) { const sc = ordScore(sp); return sc > 0 ? Math.floor(sc / LI_PRE_MIN_PPO + 1e-9) : 0; }   // highest price still >= 1.38 pts/orb
+  function liPreTarget(sp, p, top) {
+    const cap = liPreCapPrice(sp); if (!(cap > 0) || !(p > 0)) return 0;
+    let t = Math.ceil(p * LI_PRE_STEP / 5 - 1e-9) * 5;
+    if (top != null && top > 0) t = Math.max(t, Math.ceil((top + 5) / 5 - 1e-9) * 5);
+    return Math.min(t, cap);
+  }
+  // open (unfilled-remaining) non-probe leg-icon orders from a fresh Orders read
+  function liPreOpen(now) {
+    const m = S.mine; if (!m || m.bad || !Array.isArray(m.open) || now - m.at > ORD_MINE_MAX_AGE) return [];
+    const sp = ORD_SPECS.find((q) => q.id === 'leg-icon'); if (!sp) return [];
+    return m.open.filter((o) => { if (!o || o.side !== 'buy' || o.id == null || !(o.status === undefined || o.status === 'open')) return false; const s = ordSpecOf(o); if (!s || s.skipOwned !== true) return false; return ordSpecMatch(s, sp) && Number(o.qty) > (Number(o.filled) || 0) && Number(o.price) > 0 && !tlIsProbeOrder(o.id); });
+  }
+  // temporary bump still valid? cleared when regen < 3,800
+  function liPreBump(sp, now = Date.now()) {
+    try {
+      const v = ordSeen(), b = v.liPre; if (!b || !(b.p > 0)) return 0;
+      const reg = regenBal(balance());
+      if (reg != null && reg < LI_PRE_KEEP_REGEN) { delete v.liPre; ordSeenSave(); return 0; }
+      const cap = liPreCapPrice(sp); let bp = cap > 0 ? Math.min(b.p, cap) : 0;
+      const gt = ordGatePrice(sp); if (gt != null && bp > gt) bp = gt;   // never above today's points gate (ordPlan skips fp > gate)
+      return bp;
+    } catch (_) { return 0; }
+  }
   // the price that wins sellers: max(quick-sell line, best competing bid + 1), humanised up to +2% and rounded like a person (never above the gate)
   // learned fill line per spec: +6% after an order sat 3-5 h unfilled, -3% after one filled within 90 min (never under the quick-sell line)
   function ordLine(sp) { const v = ordSeen(); const l = v.line && v.line[sp.id]; return l > 0 ? l : ORD_FILL_DEFAULT[sp.id] || 0; }
@@ -8457,7 +8487,8 @@
     if (!S.ordJit || now > S.ordJit.until) S.ordJit = { f: 1 + rnd(0, 0.02), until: now + rnd(2, 5) * 3600e3 };
     const jit = base >= 2000 ? 1 + (S.ordJit.f - 1) * 0.25 : S.ordJit.f;   // v14.0.10: >= 2,000o -> 0-0.5% upward jitter
     const p = Math.ceil(base * jit), step = base >= 2000 ? 5 : p >= 2000 ? 25 : p >= 500 ? 5 : 1;   // v14.0.10: >= 2,000o rounds up to 5o
-    const out = Math.ceil(p / step) * step;
+    let out = Math.ceil(p / step) * step;
+    if (sp && sp.id === 'leg-icon') { const b = liPreBump(sp, now); if (b > out) out = b; }   // v14.4.2: temporary pre-cap step-up (already capped at 1.38 pts/orb)
     return sp && sp.id === 'em-leg-std' ? Math.min(out, ordEmStdCap(now)) : out;
   }
   // order book probe: the same item read the page makes when a card is opened, for up to 3 listed items of the spec (≤ once per 3 h per spec)
@@ -8517,6 +8548,7 @@
         v.ids[id] = { t: t0 > 0 ? t0 : now, f, last: t0 > 0 ? t0 : now, price: Number(o.price) || 0, stale: ordAdaptiveStaleMs(sp0, now) };
       } else if (f > x.f) {
         v.lastFill = now;
+        try { if (v.liPre) { const sf = ordSpecOf(o), spf = sf && ORD_SPECS.find((y) => ordSpecMatch(sf, y)); if (spf && spf.id === 'leg-icon') { delete v.liPre; ordSeenSave(); } } } catch (_) {}   // v14.4.2: leg-icon fill clears the pre-cap bump
         const s2 = ordSpecOf(o), sp = s2 && ORD_SPECS.find((y) => ordSpecMatch(s2, y));
         if (sp) (v.fills || (v.fills = [])).push([now, sp.id, f - x.f]);
         const lat = now - x.t;
@@ -8555,7 +8587,8 @@
   function ordStalePick(now = Date.now()) {
     const m = S.mine; if (!m || m.bad || !Array.isArray(m.open) || now - m.at > ORD_MINE_MAX_AGE) return null;
     const v = ordSeen(), dk = new Date(now).toLocaleDateString('en-CA', { timeZone: 'America/New_York' });
-    if ((v.cancels[dk] || 0) >= ORD_CANCEL_DAY_MAX || now < (v.cancelNext || 0)) return null;
+    const capHit = (v.cancels[dk] || 0) >= ORD_CANCEL_DAY_MAX, spacing = now < (v.cancelNext || 0);
+    if (capHit || spacing) { const pc0 = (!spacing && capHit) ? liPreStale(now, v) : null; return pc0; }   // v14.4.2: a pre-cap leg-icon reprice is not starved by the daily cancel cap
     const out = [], nc = ordNearCapFallback(now);   // v12.6: near the cap a stuck order is recovered sooner (idle 45-90 min, under the line 10 min) - still max 6 cancels/day
     for (const o of m.open) {
       const s = ordSpecOf(o); if (!o || o.side !== 'buy' || !s || !(o.status === undefined || o.status === 'open') || o.id == null) continue;
@@ -8601,7 +8634,33 @@
     }
     out.sort((a, b) => b.held - a.held);
     if (out[0]) out[0].all = out;   // v13.5.1: every stale candidate this read (for look-alike leg-icon orders)
+    { const pc = liPreStale(now, v); if (pc) { if (out[0] && out[0].all) pc.all = out[0].all; return pc; } }   // v14.4.2: pre-cap leg-icon step-up takes priority over ordinary stale picks
     return out[0] || null;
+  }
+  // v14.4.2: pick an open leg-icon order for a pre-cap cancel-and-reprice (records the temporary bump)
+  function liPreStale(now, v) {
+    try {
+      const reg = regenBal(balance()); if (reg == null || reg < LI_PRE_REGEN) return null;
+      if (v.liPreAt > 0 && now - v.liPreAt < LI_PRE_GAP_MS) return null;   // >= 15 min between pre-cap reprices
+      const sp = ORD_SPECS.find((q) => q.id === 'leg-icon'); if (!sp) return null;
+      const top = ordBookTop(sp, now), cap = liPreCapPrice(sp); if (!(cap > 0)) return null;
+      for (const o of liPreOpen(now)) {
+        const p = Number(o.price), q = Number(o.qty), f = Number(o.filled) || 0;
+        const x = v.ids[String(o.id)] || { t: now, last: now }, idle = now - (x.last || x.t || now);
+        const isOb = top != null && top > 0 && p < top;
+        if (isOb) { if (!(x.liObAt > 0)) { x.liObAt = now; v.ids[String(o.id)] = x; ordSeenSave(); } } else if (x.liObAt) { delete x.liObAt; }
+        const obFor = isOb && now - x.liObAt >= LI_PRE_OUTBID_MS;
+        if (!(idle >= LI_PRE_IDLE_MS || obFor)) continue;
+        if (isOb && !(top + 1 <= cap)) continue;   // outbid above the 1.38 ceiling: cannot win without dropping under 1.38
+        let tgt = liPreTarget(sp, p, top);
+        const gt = ordGatePrice(sp); if (gt != null && tgt > gt) tgt = gt;   // replacement must pass the points gate
+        if (!(tgt > p)) continue;   // already at the ceiling (or step would not raise): never loop-cancel
+        if (p >= cap - 5 && !(isOb && top + 1 <= cap)) continue;
+        v.liPre = { p: tgt, at: now, from: p }; v.liPreAt = now; ordSeenSave();
+        return { o, sp, held: (q - f) * p, price: p, qty: q, filled: f, why: 'pre-cap leg-icon step-up ' + p + ' -> ' + tgt + ' (regen ' + Math.round(reg) + ', unfilled ' + fmtDur(idle) + (isOb ? ', outbid by ' + top : '') + ')', idle: false, outbid: false, top, precap: true };
+      }
+      return null;
+    } catch (_) { return null; }
   }
   // v13.5.1: ids of open look-alike orders (same spec, price, qty, filled) that may be cancelled in place of pk when the rows cannot be told apart:
   // only when EVERY look-alike is itself a stale candidate (same spec), and never mixing probes with normal orders.
@@ -8648,7 +8707,7 @@
     const nowC = Date.now(); v.cancels[dk] = (v.cancels[dk] || 0) + 1; const nc = ordNearCapFallback(nowC) || orbPressure(nowC) >= 0.40;
     v.cancelNext = nowC + (pk.outbid || nc ? rnd(8, 12) : rnd(10, 18)) * 60e3;
     // v14.2.0: outbid/under-line cancel cools 2-4m so the 3-6m follow-up visit re-places at the winning bid (was 20-45m trap)
-    (v.cool || (v.cool = {}))[pk.sp.id] = nowC + (pk.outbid ? rnd(2, 4) : (nc ? rnd(6, 10) : rnd(8, 15))) * 60e3;
+    (v.cool || (v.cool = {}))[pk.sp.id] = pk.precap ? nowC + Math.round(rnd(0, 60) * 1e3) : nowC + (pk.outbid ? rnd(2, 4) : (nc ? rnd(6, 10) : rnd(8, 15))) * 60e3;   // v14.4.2: pre-cap leg-icon re-place within <= 60s
     delete v.ids[String(pk.o.id)]; ordSeenSave();
     stats.ordCancelled = (stats.ordCancelled || 0) + 1;
     if (pk.outbid) {
@@ -10416,7 +10475,8 @@
         for (const sp of ORD_SPECS) {
           if (ORD_RETIRED_IDS.includes(sp.id) || !(ordOpenN(sp, S.mine) > 0)) continue;
           const at = ordBookAt(sp);
-          if (nowP - at >= gapP && at < oldest) { oldest = at; pickSp = sp; }
+          const gapS = Math.min(gapP, ordBookTtl(sp));   // v14.4.2: leg-icon re-read after 15m while regen >= 4,100 (same probe, no extra call sites)
+          if (nowP - at >= gapS && at < oldest) { oldest = at; pickSp = sp; }
         }
         if (pickSp) { S.ordOpenProbeGap = 0; try { await ordBookProbe(pickSp, nowP, { force: true }); } catch (_) {} }
       }
