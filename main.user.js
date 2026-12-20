@@ -1,7 +1,8 @@
 // ==UserScript==
 // @name         GD Gacha - Auto Opener (Points + Signed)
 // @namespace    http://tampermonkey.net/
-// @version      14.3.3
+// @version      14.4.0
+// v14.4.0: Aggressive Non-Overflow Pricing + Randomized Day/Night Rest (David 2026-12-20) - (1) Normal floor outside overflow raised to 1.45 pts/orb (Exchange, Buy-Now, Sniper, Sweeper), relaxing gently toward 1.40 only when regen >= 4,000 (day) or >= 3,800 (night); 1.20 strictly overflow-only; Night Learning unconditional 1.20 pin removed; (2) Targeted Print Sweeper 1.45 floor outside overflow (icon <= 2,795, std <= 172) and counts at most 1 Sweeper pilot against FISH_MAX_OPEN so core em-leg-holo / em-leg-fa always have a slot; (3) One-time v14.4.0 migration resets drifted holo/FA lines to proven 570/655 and clamps drifted Sweeper bids; unfilled core orders cancel after ~90 min when regen < 3,800; em-leg-std capped at <= 175 day & night; (4) Auction Sniper 1.45 floor outside overflow, with >= 1.55 snipes able to use surplus above the single largest open order (ordReserveOverflow); (5) Night Learning overflow floor hard-clamped >= 0.65 (OVF_HARD_MIN_PPO) unless regen >= 4,850, and Diag displays true effective hard min; (6) Night Learning telemetry records per-spec order fills and counts all stale cancels (probes, core, Sweeper); (7) Randomized ET-date-seeded Night Rest (11 PM-7 AM ET, 1-3 windows weighted to 2, 3.0-6.5h total, 60-180m each, >=45m awake gap, ends by jittered 6:35-6:55 AM ET) + Daytime Rest (2-3 windows 20-40m, 9:00 AM-8:30 PM ET, >=110m gap), both zero-loss order-backed, waking on regen cap target (4,000-4,250 / 4,400 hard stop night; 4,300 day), balance drop (fill), or live/imminent auction bid, never dumping orbs to force sleep. Zero extra API calls; all safety invariants unchanged.
 // v14.3.3: Deep Quick-Sell stall/funding guard + Collection row matching + Copy Diag freshness (Dec 20 2026 00:55-00:56 ET) - (1) DQS only tops up toward a buy order that could actually be placed once the wallet reaches the target: a leg-icon target that is stalled by fill history, cooling, over the points gate, or still short of price + keep + its placement headroom AT the target (00:52:40 decline: 767o open orders) is replaced by the best eligible spec that needs funding, or DQS stays idle; it resumes automatically once leg-icon is fundable again; (2) vintage spares (level rarity changed, shown as "Vintage · Rare") are no longer planned as "Standard" and no longer count as row mismatches, and two same-name same-version rows of different levels (Firewall x3 / x10) are told apart by the thumbnail level id, then by the exact owned count, never by guessing; (3) Copy Diag stamps "Generated" time, reads the live log, and falls back to a synchronous copy when the async clipboard write is refused. Zero extra API calls; all safety invariants unchanged.
 // v14.3.2: overnight buy-order fill fix (Dec 20 2026 00:29-00:34 ET: 1 x leg-icon 2,690 placed, filled ~4 min later, wallet 3,992 -> 1,330) - (1) placing a buy order no longer records a ledger 'held' credit (buy orders do not escrow out of the wallet at placement; only live auction bids do), so the later fill drop is no longer swallowed as a hold; (2) a wallet drop that matches a buy order placed since the last Orders read (within the regen allowance) is attributed to that buy-order fill, clears the matched S.ordPendCost, and marks Orders dirty so the next Orders read happens promptly; ledOrdersSeen then does not count that fill twice; (3) Deep Quick-Sell waits ('waiting on fresh orders read') while S.ordPendCost > 0 or Orders is dirty after a placement / sudden balance drop, and resumes once a fresh /api/market/mine read arrives. Zero extra API calls; all safety invariants unchanged.
 // v14.3.1: zero-loss Order-Backed Daytime Rest (David 2026-12-19 22:09 ET) - Daytime Rest ON by default via one-time cfg.dayRestV1431Migrated (Controls toggle still turns it off); 2-3 jittered 20-40 min windows between 09:00 and 20:30 ET; enters a window only when NO live auction bid / held bid / imminent or watched snipe within 10 min, leg-icon + >= 1 other open buy order are already open (or >= 2 open orders covering a meaningful chunk, or all eligible slots filled when < 2 specs remain), regenBal <= 3,800 and non-regen windfall <= 600; wakes early at regenBal >= 4,300, windfall > 600, open buy orders dropping to 0, a balance drop (fill), or any live bid appearing; otherwise keeps working normally. HUD + Copy Diag show ON (zero-loss order-backed) and waiting / early-wake reasons. Zero extra API calls; all safety invariants unchanged.
@@ -241,7 +242,7 @@
       if (typeof window !== 'undefined' && window.__gdOpenerVersion) return String(window.__gdOpenerVersion);
       if (typeof GM_info !== 'undefined' && GM_info.script && GM_info.script.version) return String(GM_info.script.version);
     } catch (e) {}
-    return '14.3.3';
+    return '14.4.0';
   })();
   function fmtCheckTime(ts) {
     try { return new Date(ts).toLocaleTimeString('en-US', { timeZone: 'America/New_York', hour: 'numeric', minute: '2-digit' }); } catch (e) { return ''; }
@@ -951,9 +952,103 @@
     if (r.state === 'resting') return Number.isFinite(r.endAt) && r.endAt > r.startAt && r.endAt - r.startAt <= (REST_MAX_H + 0.5) * 3600e3 && r.endAt - now <= (REST_MAX_H + 0.5) * 3600e3 ? r : null;
     return null;
   }
-  const REST_END_LO = 0.80, REST_END_HI = 0.85, REST_HARD_FRAC = 0.88;   // v14.1.2: the rest ends at a jittered 80-85% of the cap, never past 88% (was 90-95% / 97%)
-  // v11.2: length of a rest that starts with bal0 orbs = time until refill reaches the night's jittered 90-95% of the cap (+ a random 5-20 min delay,
-  // capped so the wallet stays under 97%). No time at the cap. The 10/15/20% setting only acts as a maximum length (old sizing incl. its at-cap hours).
+  const REST_END_LO = 0.80, REST_END_HI = 0.85, REST_HARD_FRAC = 0.88;   // v14.4.0: jittered 80-85% wake (4,000-4,250), hard stop 88% (4,400)
+  const NIGHT_REST_SCHED_V = 1440;
+  const NIGHT_REST_START_H = 23, NIGHT_REST_END_H = 7;                   // 23:00 - 07:00 ET night block (480 min)
+  const NIGHT_REST_WIN_MIN = 60, NIGHT_REST_WIN_MAX = 180;               // 60-180 min per window
+  const NIGHT_REST_TOTAL_MIN = 180, NIGHT_REST_TOTAL_MAX = 390;          // 3.0-6.5h total planned rest per night
+  const NIGHT_REST_GAP_MIN = 45;                                         // >= 45 min awake between windows
+  const NIGHT_REST_LAST_START = 390;                                     // 05:30 AM ET (390 min after 23:00 ET)
+  const NIGHT_REST_ENDCAP_LO = 455, NIGHT_REST_ENDCAP_HI = 475;          // 06:35-06:55 AM ET
+  const NIGHT_REST_MIN_RUNWAY_MS = 15 * 60e3;                            // skip starting a window if < 15 min before wake line
+  function restSeededRng(seedStr) {
+    let h = 2166136261 >>> 0;
+    const str = String(seedStr || '');
+    for (let i = 0; i < str.length; i++) { h ^= str.charCodeAt(i); h = Math.imul(h, 16777619) >>> 0; }
+    let a = h >>> 0;
+    return function () {
+      a = (a + 0x6D2B79F5) >>> 0;
+      let t = Math.imul(a ^ (a >>> 15), 1 | a);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+  }
+  function nightRestEtInfo(now = Date.now()) {
+    const p = ptNyParts(now);
+    const pad2 = (x) => String(x).padStart(2, '0');
+    let y = p.year, m = p.month, d = p.day;
+    let inNight = false, minOfNight = -1;
+    if (p.hour >= NIGHT_REST_START_H) {
+      inNight = true;
+      minOfNight = (p.hour - NIGHT_REST_START_H) * 60 + p.minute;
+    } else if (p.hour < NIGHT_REST_END_H) {
+      inNight = true;
+      const prev = new Date(Date.UTC(y, m - 1, d) - 864e5);
+      y = prev.getUTCFullYear(); m = prev.getUTCMonth() + 1; d = prev.getUTCDate();
+      minOfNight = (p.hour + 1) * 60 + p.minute;
+    }
+    const nightKey = y + '-' + pad2(m) + '-' + pad2(d);
+    const baseUtc = ptNyToUtc(y, m, d, NIGHT_REST_START_H, 0);
+    return { nightKey, inNight, minOfNight, baseUtc };
+  }
+  function nightRestFmtMin(m) {
+    const tot = ((23 * 60) + Math.floor(m)) % (24 * 60);
+    return String(Math.floor(tot / 60)).padStart(2, '0') + ':' + String(tot % 60).padStart(2, '0');
+  }
+  function nightRestGenerate(nightKey, rng = null) {
+    const R = typeof rng === 'function' ? rng : restSeededRng('night:' + nightKey + ':v' + NIGHT_REST_SCHED_V);
+    const endCap = Math.round(NIGHT_REST_ENDCAP_LO + R() * (NIGHT_REST_ENDCAP_HI - NIGHT_REST_ENDCAP_LO));
+    const rc = R();
+    const count = rc < 0.20 ? 1 : rc < 0.80 ? 2 : 3;   // weighted toward 2 windows
+    const maxFeasibleTotal = Math.min(NIGHT_REST_TOTAL_MAX, count * NIGHT_REST_WIN_MAX, endCap - (count - 1) * NIGHT_REST_GAP_MIN);
+    const minFeasibleTotal = Math.max(NIGHT_REST_TOTAL_MIN, count * NIGHT_REST_WIN_MIN);
+    const targetTotal = Math.round(minFeasibleTotal + R() * Math.max(0, maxFeasibleTotal - minFeasibleTotal));
+    for (let attempt = 0; attempt < 80; attempt++) {
+      const durs = [];
+      let rem = targetTotal;
+      let ok = true;
+      for (let i = 0; i < count; i++) {
+        const left = count - 1 - i;
+        const lo = Math.max(NIGHT_REST_WIN_MIN, rem - left * NIGHT_REST_WIN_MAX);
+        const hi = Math.min(NIGHT_REST_WIN_MAX, rem - left * NIGHT_REST_WIN_MIN);
+        if (hi < lo) { ok = false; break; }
+        const dur = i === count - 1 ? rem : Math.round(lo + R() * (hi - lo));
+        durs.push(dur);
+        rem -= dur;
+      }
+      if (!ok || durs.length !== count) continue;
+      const slack = endCap - targetTotal - (count - 1) * NIGHT_REST_GAP_MIN;
+      if (slack < 0) continue;
+      const weights = []; let wSum = 0;
+      for (let i = 0; i <= count; i++) { const w = R() + 0.05; weights.push(w); wSum += w; }
+      const extras = weights.map((w) => Math.floor((w / wSum) * slack));
+      let cur = extras[0];
+      const wins = [];
+      for (let i = 0; i < count; i++) {
+        const st = cur;
+        const en = st + durs[i];
+        if (st < 0 || st > NIGHT_REST_LAST_START || en > endCap) { ok = false; break; }
+        wins.push({ start: st, end: en });
+        cur = en + NIGHT_REST_GAP_MIN + (extras[i + 1] || 0);
+      }
+      if (ok && wins.length === count) return { k: nightKey, v: NIGHT_REST_SCHED_V, endCap, windows: wins };
+    }
+    return { k: nightKey, v: NIGHT_REST_SCHED_V, endCap, windows: [{ start: 35, end: 155 }, { start: 250, end: 370 }] };
+  }
+  function nightRestSchedule(now = Date.now()) {
+    const info = nightRestEtInfo(now);
+    const cur = S.rest && S.rest.nightSched;
+    if (cur && cur.k === info.nightKey && cur.v === NIGHT_REST_SCHED_V && Array.isArray(cur.windows) && cur.windows.length >= 1) return { sched: cur, info };
+    const sched = nightRestGenerate(info.nightKey);
+    if (!S.rest || typeof S.rest !== 'object') S.rest = { state: 'planned', startAt: info.baseUtc + sched.windows[0].start * 60e3, factor: 1, flushed: false, lastEnd: 0, hist: [] };
+    S.rest.nightSched = sched;
+    restSave();
+    return { sched, info };
+  }
+  function nightRestWindowsUtc(now = Date.now()) {
+    const { sched, info } = nightRestSchedule(now);
+    return { sched, info, list: sched.windows.map((w, idx) => ({ idx, start: w.start, end: w.end, startAt: info.baseUtc + w.start * 60e3, endAt: info.baseUtc + w.end * 60e3, key: info.nightKey + ':' + w.start })) };
+  }
   function restSizing(bal0, factor, pct = restPct(), tgtFrac, delayMs) {
     const rate = refillPerHour() || REST_RATE_DEFAULT, cap = orbCap();
     const sp = S.wallet && Number(S.wallet.slowPerHour);
@@ -961,41 +1056,37 @@
     const income = rate * 24 + REST_DAILY_ORBS;
     const b0 = Math.max(0, bal0);
     const fillH = Math.max(0, (cap - b0) / rate);
-    const cutOrbs = (pct / 100) * income * factor;
-    const wasteH = cutOrbs / (rate - slow);
-    const maxMs = clamp((fillH + wasteH) * 3600e3, REST_MIN_H * 3600e3, REST_MAX_H * 3600e3);   // the setting as a maximum length
+    const maxMs = clamp(NIGHT_REST_WIN_MAX * 60e3, REST_MIN_H * 3600e3, REST_MAX_H * 3600e3);
     const f = tgtFrac > 0 ? tgtFrac : rnd(REST_END_LO, REST_END_HI);
-    const d = delayMs >= 0 ? delayMs : rnd(5, 20) * 60e3;
+    const d = delayMs >= 0 ? delayMs : rnd(3, 10) * 60e3;
     const target = f * cap, hard = REST_HARD_FRAC * cap;
-    const nearCap = b0 >= REST_END_LO * cap;
-    let ms = Math.max(0, (target - b0) / rate) * 3600e3 + d;
+    const nearCap = b0 >= target;
+    let ms = Math.max(0, (target - b0) / rate) * 3600e3;
     ms = Math.min(ms, Math.max(0, (hard - b0) / rate) * 3600e3, maxMs, REST_MAX_H * 3600e3);
     if (nearCap) ms = 0;
     return { ms, lenH: ms / 3600e3, fillH, wasteH: 0, cutOrbs: 0, rate, cap, slow, income, tgtFrac: f, delayMs: d, target, nearCap, maxMs };
   }
-  // next window: first evening whose jittered start is at least 20 min away and 8 h after the last one ended
   function restPlanNext(now, lastEnd, hist) {
-    const b = new Date(now), notBefore = Math.max(now + 20 * 60e3, (lastEnd || 0) + 8 * 3600e3);
-    let startAt = 0;
-    for (let k = -1; k <= 4 && !startAt; k++) {
-      let j = randn() * 1.1; for (let i = 0; i < 20 && Math.abs(j) > REST_JITTER_H; i++) j = randn() * 1.1;   // re-draw instead of clamping: no pile-up at 23:00 / 03:00
-      const h = REST_CENTER_H + clamp(j, -REST_JITTER_H, REST_JITTER_H);
-      const t = new Date(b.getFullYear(), b.getMonth(), b.getDate() + k + Math.floor(h / 24), Math.floor(h % 24), Math.floor((h % 1) * 60), Math.floor(rnd(0, 60))).getTime();
-      if (t >= notBefore) startAt = t;
-    }
-    if (!startAt) startAt = notBefore + rnd(1, 3) * 3600e3;
+    const { sched, info, list } = nightRestWindowsUtc(now);
+    const nextW = list.find((w) => w.endAt > now + NIGHT_REST_MIN_RUNWAY_MS) || list[0];
+    const startAt = nextW ? Math.max(now + 60e3, nextW.startAt) : info.baseUtc + 864e5;
     const factor = rnd(REST_FACTOR_LO, REST_FACTOR_HI);
-    return { state: 'planned', startAt, factor, flushed: false, lastEnd: lastEnd || 0, hist: Array.isArray(hist) ? hist.slice(-7) : [] };
+    return { state: 'planned', startAt, factor, flushed: false, lastEnd: lastEnd || 0, nightSched: sched, doneWins: {}, hist: Array.isArray(hist) ? hist.slice(-7) : [] };
   }
   function restActive(now = Date.now()) { const r = S.rest; return restPct() > 0 && !!r && r.state === 'resting' && now < r.endAt; }
   function restFinish(now, why) {
     const r = S.rest, hist = ((r && r.hist) || []).slice();
-    if (r && r.state === 'resting') hist.push({ s: r.startedAt || r.startAt, e: Math.min(now, r.endAt), len: +((Math.min(now, r.endAt) - (r.startedAt || r.startAt)) / 3600e3).toFixed(2), cut: Math.round(r.cutOrbs || 0) });
-    S.rest = restPlanNext(now, now, hist); restSave();
+    const doneWins = (r && r.doneWins && typeof r.doneWins === 'object') ? { ...r.doneWins } : {};
+    if (r && r.winKey) doneWins[r.winKey] = now;
+    if (r && r.state === 'resting') hist.push({ s: r.startedAt || r.startAt, e: Math.min(now, r.endAt), len: +((Math.min(now, r.endAt) - (r.startedAt || r.startAt)) / 3600e3).toFixed(2), cut: 0, why: String(why || '') });
+    const { sched, info, list } = nightRestWindowsUtc(now);
+    const nextW = list.find((w) => !doneWins[w.key] && w.endAt > now + NIGHT_REST_MIN_RUNWAY_MS);
+    const nextStart = nextW ? nextW.startAt : (info.baseUtc + 864e5);
+    S.rest = { state: 'planned', startAt: nextStart, factor: rnd(REST_FACTOR_LO, REST_FACTOR_HI), flushed: false, lastEnd: now, nightSched: sched, doneWins, hist: hist.slice(-14) };
+    restSave();
     S.nextAt = 0; S.breakUntil = 0;
-    // v14.1.2: one immediate Exchange / auction Buy-Now pass after rest instead of waiting out the 4-12 min visit gap.
     if (r && r.state === 'resting') { S.ordNextAt = 0; S.mktNextAt = 0; S.aucNextAt = 0; S.restWakePassAt = now; log('rest wake: scheduling an immediate Orders + Exchange / Buy-Now pass'); }
-    log('rest ended (' + why + ') — resuming; next rest around ' + fmtLocalTime(S.rest.startAt));
+    log('rest ended (' + why + ') — resuming; next night rest around ' + fmtLocalTime(S.rest.startAt));
     setStatus('Back from rest', 'work');
   }
   function restUrgentClaim(now, r) {   // a free pack that expires before the window ends must be claimed now
@@ -1003,64 +1094,86 @@
     try { return freePacks().some((p) => p.until && Date.parse(p.until) - now < (r.endAt - now) + 10 * 60e3 && packBtn(p.name) && (S.freeBackoff[p.id] || 0) <= now); } catch (_) { return false; }
   }
   function fmtLocalTime(ts) { try { return new Date(ts).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }); } catch (_) { return ''; } }
-  // null = no rest right now (carry on exactly like v10.3). Otherwise { ms } to wait, plus claim:true when the free packs / daily orbs should be claimed first.
+  function nightRestBidBlock(now = Date.now(), winEndAt = null) {
+    try {
+      const bb = dayRestBidBlock(now, null, null);
+      if (bb) return bb;
+      if (winEndAt && S.aucSnipeWatchEnd > now && S.aucSnipeWatchEnd <= winEndAt) return 'waiting: imminent snipe';
+      return '';
+    } catch (_) { return ''; }
+  }
+  // null = no rest right now. Otherwise { ms } to wait, plus claim:true when free packs / daily orbs should be claimed first.
   function restGate(now = Date.now(), bal = regenBal(balance())) {
     if (!(restPct() > 0)) {
       if (S.rest && S.rest.state === 'resting') { log('nightly rest switched off — resuming'); restFinish(now, 'switched off'); }
       return null;
     }
     if (S.rest === undefined) S.rest = restLoad();
+    const { sched, info, list } = nightRestWindowsUtc(now);
     let r = restSane(S.rest, now);
-    if (!r) { S.rest = r = restPlanNext(now, S.rest && Number(S.rest.lastEnd) || 0, S.rest && S.rest.hist); restSave(); log('rest planned for ' + new Date(r.startAt).toString().slice(0, 21)); }
+    if (!r) {
+      S.rest = r = restPlanNext(now, S.rest && Number(S.rest.lastEnd) || 0, S.rest && S.rest.hist);
+      restSave();
+    }
+    if (!r.doneWins || typeof r.doneWins !== 'object') r.doneWins = {};
+    if (!r.nightSched || r.nightSched.k !== sched.k || r.nightSched.v !== NIGHT_REST_SCHED_V) { r.nightSched = sched; r.doneWins = {}; restSave(); }
+    const rawBal = balance();
     if (r.state === 'resting') {
-      // v14.1.2: a rest started by an older version carries a 90-95% target; move it into the 80-85% band once.
       if (!(r.tgtFrac > 0) || r.tgtFrac > REST_END_HI + 1e-9 || r.tgtFrac < REST_END_LO - 1e-9) {
-        const oldF = r.tgtFrac; r.tgtFrac = rnd(REST_END_LO, REST_END_HI); r.capSeenAt = 0;
+        r.tgtFrac = rnd(REST_END_LO, REST_END_HI); r.capSeenAt = 0;
         const b0 = Number(r.bal0) >= 0 ? Number(r.bal0) : (bal != null ? bal : 150);
-        const zz = restSizing(b0, r.factor, restPct(), r.tgtFrac, r.delayMs >= 0 ? r.delayMs : undefined);
+        const zz = restSizing(b0, r.factor, restPct(), r.tgtFrac, 0);
         const newEnd = (r.startedAt || r.startAt) + zz.ms;
         if (newEnd < r.endAt) r.endAt = newEnd;
-        restSave(); log('rest target updated to ' + Math.round(r.tgtFrac * 100) + '% of the cap' + (oldF > 0 ? ' (was ' + Math.round(oldF * 100) + '%)' : '') + '; ends around ' + fmtLocalTime(r.endAt));
-      }
-      if (bal != null && bal >= REST_HARD_FRAC * orbCap()) { restFinish(now, 'wallet near the cap — ending before the cap'); return null; }
-      if (now >= r.endAt) { restFinish(now, 'time is up, before the cap'); return null; }
-      if (bal != null && !(r.v112)) {
-        const zz = restSizing(bal, r.factor, restPct(), r.tgtFrac > 0 ? r.tgtFrac : undefined, 0);
-        r.v112 = true; if (zz.ms < r.endAt - now) { r.endAt = now + zz.ms; log('rest shortened: it now ends before the cap, around ' + fmtLocalTime(r.endAt)); }
         restSave();
-        if (now >= r.endAt) { restFinish(now, 'wallet near the cap — ending before the cap'); return null; }
       }
-      if (bal != null && bal >= (r.tgtFrac > 0 ? r.tgtFrac : REST_END_LO) * orbCap() && !r.capSeenAt) {
-        r.capSeenAt = now; const d = r.delayMs >= 0 ? r.delayMs : rnd(5, 20) * 60e3;
-        const rate = refillPerHour() || REST_RATE_DEFAULT, leftMs = Math.max(0, (REST_HARD_FRAC * orbCap() - bal) / rate) * 3600e3;
-        r.endAt = Math.min(r.endAt, now + Math.min(d, leftMs)); restSave();
-      }
+      if (bal != null && bal >= REST_HARD_FRAC * orbCap()) { restFinish(now, 'wallet near the cap (hard 88%) — ending before the cap'); return null; }
+      if (bal != null && bal >= (r.tgtFrac > 0 ? r.tgtFrac : REST_END_LO) * orbCap()) { restFinish(now, 'regen reached wake target (' + Math.round(bal) + ' >= ' + Math.round((r.tgtFrac || REST_END_LO) * orbCap()) + ')'); return null; }
+      // v14.4.0: zero-loss order-backed & live-bid safe night rest
+      const bb = nightRestBidBlock(now, r.endAt);
+      if (bb) { restFinish(now, bb.replace(/^waiting: /, '')); return null; }
+      if (rawBal != null && r.sessBal != null && rawBal < r.sessBal - 1) { restFinish(now, 'balance dropped (buy order filled) — replenishing'); return null; }
+      if (rawBal != null) r.sessBal = Math.max(r.sessBal == null ? rawBal : r.sessBal, rawBal);
+      if (now >= r.endAt) { restFinish(now, 'window complete, before the cap'); return null; }
       S.nextAt = r.endAt;
       return { ms: Math.min(r.endAt - now, rnd(15e3, 30e3)), claim: restUrgentClaim(now, r), resting: true };
     }
-    if (now < r.startAt) return null;
-    if (!r.armedAt) { r.armedAt = now; restSave(); }   // first moment we saw the start time: on time (script was running) or late (script opened mid-night)
-    const z = restSizing(bal == null ? 150 : bal, r.factor);
-    if (z.nearCap) { log('rest skipped: the wallet is already near the cap (' + Math.round(bal) + ' orbs)'); S.rest = restPlanNext(now, now, r.hist); restSave(); return null; }
-    const onTime = r.armedAt - r.startAt < 20 * 60e3, endAt = onTime ? now + z.ms : r.startAt + z.ms;   // on time: a full-length window from now (even after a short claim pass / lucky-hour wait)
-    // v12.3 F (David 12:56 AM): the rest ends before ~7 AM ET (jittered 6:35-6:55) so 6 h listings can start from ~7 AM
-    { const e = new Date(endAt), hET = Number(e.toLocaleString('en-US', { timeZone: 'America/New_York', hour: 'numeric', hourCycle: 'h23' }));
-      if (hET >= 7 && hET < 13) { const lim = new Date(endAt); const cur = hET * 60 + Number(e.toLocaleString('en-US', { timeZone: 'America/New_York', minute: 'numeric' })); lim.setTime(endAt - (cur - Math.round(rnd(6 * 60 + 35, 6 * 60 + 55))) * 60e3); if (lim.getTime() > now + 30 * 60e3) endAt = lim.getTime(); else endAt = now + 30 * 60e3; } }
-    if (endAt - now < 30 * 60e3) { log('rest skipped: the window already passed'); S.rest = restPlanNext(now, endAt, r.hist); restSave(); return null; }
-    if (now - r.startAt < 90 * 60e3 && oddsBoosted()) return null;   // boosted odds (lucky hour): start up to 90 min late
-    if (!r.flushed && now - r.armedAt < 20 * 60e3) return { ms: 0, claim: true, preStart: true };   // claim anything claimable (and expiring) before going quiet (gives up after 20 min)
-    Object.assign(r, { state: 'resting', startedAt: now, endAt, v112: true, tgtFrac: z.tgtFrac, delayMs: z.delayMs, bal0: bal == null ? 150 : bal, lenH: +z.lenH.toFixed(2), fillH: +z.fillH.toFixed(2), wasteH: +z.wasteH.toFixed(2), cutOrbs: Math.round(z.cutOrbs) });
+    if (!info.inNight) return null;
+    const win = list.find((w) => now >= w.startAt && now < w.endAt && !r.doneWins[w.key]);
+    if (!win) return null;
+    const bb = nightRestBidBlock(now, win.endAt);
+    if (bb) { r.lastWhy = bb; return null; }
+    const tgtFrac = rnd(REST_END_LO, REST_END_HI);
+    const z = restSizing(bal == null ? 150 : bal, r.factor || 1, restPct(), tgtFrac, 0);
+    if (z.nearCap || z.ms < NIGHT_REST_MIN_RUNWAY_MS) { r.lastWhy = 'waiting: regen near wake target (' + (bal == null ? '?' : Math.round(bal)) + ')'; return null; }
+    const endAt = Math.min(win.endAt, now + z.ms);
+    if (endAt - now < NIGHT_REST_MIN_RUNWAY_MS) { r.doneWins[win.key] = now; restSave(); return null; }
+    if (now - win.startAt < 90 * 60e3 && oddsBoosted()) return null;
+    if (!r.flushed && (!r.armedAt || now - r.armedAt < 20 * 60e3)) { if (!r.armedAt) { r.armedAt = now; restSave(); } return { ms: 0, claim: true, preStart: true }; }
+    Object.assign(r, { state: 'resting', winKey: win.key, startAt: win.startAt, startedAt: now, endAt, v112: true, tgtFrac, delayMs: 0, bal0: bal == null ? 150 : bal, sessBal: rawBal, lenH: +((endAt - now) / 3600e3).toFixed(2), cutOrbs: 0, lastWhy: '' });
     S.breakUntil = 0; S.nextAt = endAt; restSave();
-    log('REST starts — ' + z.lenH.toFixed(1) + ' h; ends before the cap (at about ' + Math.round(z.tgtFrac * 100) + '% of it, no orbs wasted); back around ' + fmtLocalTime(endAt) + '; the cap guard is paused only until then');
+    log('REST starts — ' + r.lenH.toFixed(1) + ' h (night window ' + nightRestFmtMin(win.start) + '–' + nightRestFmtMin(win.end) + ' ET); wakes before cap (~' + Math.round(tgtFrac * 100) + '%), back around ' + fmtLocalTime(endAt));
     return { ms: rnd(15e3, 30e3), resting: true };
+  }
+  function nightRestSummary(now = Date.now()) {
+    if (!(restPct() > 0)) return 'OFF';
+    const { sched, info, list } = nightRestWindowsUtc(now);
+    const fmt = sched.windows.map((w) => nightRestFmtMin(w.start) + '–' + nightRestFmtMin(w.end)).join(', ');
+    const totH = (sched.windows.reduce((a, w) => a + (w.end - w.start), 0) / 60).toFixed(1);
+    const r = S.rest;
+    if (r && r.state === 'resting' && now < r.endAt) return 'ON (zero-loss order-backed) · ACTIVE until ' + fmtLocalTime(r.endAt) + ' [' + fmt + ' ET, ' + totH + 'h]';
+    const nx = list.find((w) => w.endAt > now && !(r && r.doneWins && r.doneWins[w.key]));
+    const why = r && r.lastWhy ? ' · ' + r.lastWhy : '';
+    return 'ON (zero-loss order-backed) · ' + sched.windows.length + ' windows [' + fmt + ' ET, ' + totH + 'h]' + (nx ? ' · next ' + nightRestFmtMin(nx.start) + ' ET' : '') + why;
   }
   function restLine(now = Date.now()) {
     if (!(restPct() > 0)) return '';
     const r = S.rest === undefined ? restLoad() : S.rest;
-    if (!r || !Number.isFinite(r.startAt)) return 'Rest: planning…';
-    if (r.state === 'resting' && now < r.endAt) return 'Resting — back around ' + fmtLocalTime(r.endAt) + ' (' + fmtDur(r.endAt - now) + ') · resumes by itself';
-    if (r.state === 'planned') { const z = restSizing(150, r.factor); return 'Next rest ≈ ' + fmtLocalTime(r.startAt) + ' · ~' + z.lenH.toFixed(1) + ' h'; }
-    return '';
+    if (r && r.state === 'resting' && now < r.endAt) return 'Resting — back around ' + fmtLocalTime(r.endAt) + ' (' + fmtDur(r.endAt - now) + ') · resumes by itself';
+    const { list } = nightRestWindowsUtc(now);
+    const nx = list.find((w) => w.endAt > now && !(r && r.doneWins && r.doneWins[w.key]));
+    if (nx) return 'Next night rest ' + nightRestFmtMin(nx.start) + '–' + nightRestFmtMin(nx.end) + ' ET';
+    return 'Night rest: planning…';
   }
 
   // ───── v10.4: "Points today" (David, Dec 14 2026: "have it display a 24hr … point amount … that resets daily") ─────
@@ -4500,7 +4613,7 @@
     const mine = e.myBid && e.myBid.status === 'top' ? Number(e.myBid.held) || 0 : 0;
     const minBid = Math.max(1, e.min || 1);
     const ppo = marg / minBid;
-    const heldR = ordReserveStrict(); if (heldR == null) return no(ORD_RESERVE_UNKNOWN);   // v13.2.1: strict reserve, fail safe when unknown
+    const heldR = aucSnipeReserve(ppo); if (heldR == null) return no(ORD_RESERVE_UNKNOWN);   // v14.4.0: >= 1.55 uses single-largest-order reserve, else strict
     const held = heldR;
     if (cfg.aucSnipeAll !== false) {
       const se = aucSnipeEval(e, minBid, now);
@@ -5288,8 +5401,9 @@
         // v13.3.5: qualifying = would pass the snipe gate once inside the final 12 min, and affordable with surplus above the strict open-order reserve
         const se = aucSnipeEval({ ...e, endsAt: sn + AUC_END_WIN / 2 }, e.min);
         if (!se.ok) continue;
-        if (held == null) continue;
-        if (e.min > b - held - aucSnipeKeep() - aucOrderKeep(se.ppo)) continue;
+        const useHeld = aucSnipeReserve(se.ppo);
+        if (useHeld == null) continue;
+        if (e.min > b - useHeld - aucSnipeKeep() - aucOrderKeep(se.ppo)) continue;
       } else if (e.min > b - aucSnipeKeep()) continue;
       const w = Math.max(0, left - aucSnipeCloseMs() - rnd(AUC_SNIPE_RETURN_LEAD[0], AUC_SNIPE_RETURN_LEAD[1]));   // v14.0.6: start the return visit 45-75 s before the close window
       if (!out || w < out) { out = w; S.aucSnipeWatchEnd = e.endsAt; }
@@ -5744,7 +5858,13 @@
   function restWithin(ms, now = Date.now()) {
     if (!(restPct() > 0)) return false;
     if (restActive(now)) return true;
-    const r = S.rest; return !!r && r.state === 'planned' && r.startAt > 0 && r.startAt - now < ms;
+    try {
+      const { list } = nightRestWindowsUtc(now);
+      const done = (S.rest && S.rest.doneWins) || {};
+      return list.some((w) => !done[w.key] && w.endAt > now && w.startAt - now < ms);
+    } catch (_) {
+      const r = S.rest; return !!r && r.state === 'planned' && r.startAt > 0 && r.startAt - now < ms;
+    }
   }
   // called on every rest tick (and when visits are held back because the rest is about to start): remember when the rest began
   function tgtRestMark(now = Date.now()) { const t = tgtInit(); if (t && !(t.restFrom > 0)) { t.restFrom = now; t.fundedAt = 0; tgtSave(); mktNote('nightly rest: keeping the save for ' + t.name + ' — no visits until it ends'); } }
@@ -5848,9 +5968,10 @@
   // the single decision function: {ok, why, marg, ppo, need, best}
   // v12.6.7 (David, Dec 17 6:13 PM): auction + Exchange buying wait for buy orders unless regen orbs are minutes from the 5,000 cap,
   // and never buy below BUY_FLOOR_PPO pts/orb (the cap sweep used to take anything above the ~0.40 pack floor; near the cap the gate fell to ~0.45).
-  const EX_NORMAL_FLOOR_PPO = 1.40;   // v14.0.7: 1.30 -> 1.40 (zero-pressure baseline)
-  // ───── v14.1.0: Unified Orb Pressure & Dynamic Profitable Floor (1.40 -> 1.20, never < 1.20 outside overflow) ─────
-  const DYN_FLOOR_HI = 1.40, DYN_FLOOR_LO = 1.20, ORB_PRESSURE_LO = 2600, ORB_PRESSURE_MARGIN = 300;
+  const EX_NORMAL_FLOOR_PPO = 1.45;   // v14.4.0: 1.45 baseline outside overflow
+  // ───── v14.4.0: Unified Orb Pressure & Dynamic Profitable Floor (1.45 baseline, relaxing to 1.40 only at regen >= 4,000 day / >= 3,800 night; 1.20 overflow-only) ─────
+  const DYN_FLOOR_HI = 1.45, DYN_FLOOR_RELAX = 1.40, DYN_FLOOR_LO = 1.20, ORB_PRESSURE_LO = 2600, ORB_PRESSURE_MARGIN = 300;
+  const DYN_RELAX_DAY_REGEN = 4000, DYN_RELAX_NIGHT_REGEN = 3800;
   const OVF_NONREG_ALLOW = 600;   // v14.1.0: small non-regen dust (<= 600o) does not disable overflow when pure regen is at cap
   function orbPressure(now = Date.now()) {
     try {
@@ -5867,11 +5988,18 @@
   }
   function dynNormalFloor(now = Date.now()) {
     try {
-      const p = orbPressure(now);
-      let f = DYN_FLOOR_HI - p * (DYN_FLOOR_HI - DYN_FLOOR_LO);
-      f = Math.round(f * 100) / 100;
-      f = nlExFloor(f, false, now);
-      return Math.max(DYN_FLOOR_LO, Math.min(DYN_FLOOR_HI, f));
+      if (overflowRelaxActive(now) || capSweepMode(now)) {
+        const p = orbPressure(now);
+        const f = Math.round((DYN_FLOOR_RELAX - p * (DYN_FLOOR_RELAX - DYN_FLOOR_LO)) * 100) / 100;
+        return Math.max(DYN_FLOOR_LO, Math.min(DYN_FLOOR_RELAX, f));
+      }
+      const bal = balance(), reg = bal != null ? regenBal(bal) : null;
+      const relaxStart = ovfTodNight(now) ? DYN_RELAX_NIGHT_REGEN : DYN_RELAX_DAY_REGEN;
+      if (reg == null || !isFinite(reg) || reg < relaxStart) return DYN_FLOOR_HI;
+      const wake = Math.max(relaxStart + 100, nlOvfWake(now));
+      const t = Math.max(0, Math.min(1, (reg - relaxStart) / (wake - relaxStart)));
+      const f = Math.round((DYN_FLOOR_HI - t * (DYN_FLOOR_HI - DYN_FLOOR_RELAX)) * 100) / 100;
+      return Math.max(DYN_FLOOR_RELAX, Math.min(DYN_FLOOR_HI, f));
     } catch (_) { return DYN_FLOOR_HI; }
   }   // v14.0.0 (David): normal Exchange & Auction Buy-Now floor (protects normal & non-regen orbs for 1.30+ buy orders & 1.35+ snipes)
   const BUY_FLOOR_PPO = 0.70;
@@ -6122,7 +6250,7 @@
       const pct = (x) => Math.round(x * 100) + '%';
       const r = L.rates;
       const buys = ovfDepthMem().buys.length;
-      return `Ex/BN Floors: normal ${dynNormalFloor(now).toFixed(2)} pts/o (1.40->1.20) | overflow ${ovfDynamicFloor(now).toFixed(2)} pts/o (base ${OVF_FLOOR_PPO.toFixed(2)}, stage ${st}, hard min 0.65) | overflow ${on ? 'ACTIVE' : 'off'} (on >= ${nlOvfWake(now)}, off <= ${nlOvfSleep(now)}; ${ovfTodNight(now) ? 'night' : 'day'} ET) | regen ${rb != null ? Math.round(rb).toLocaleString() : '?'} | stuck ${Math.round(ovfStuckMs(now) / 60e3)}m | learned depth ${L.line != null ? L.line.toFixed(2) : '-'} (${L.n} scans/60m)`
+      return `Ex/BN Floors: normal ${dynNormalFloor(now).toFixed(2)} pts/o (1.45->1.40) | overflow ${ovfDynamicFloor(now).toFixed(2)} pts/o (base ${OVF_FLOOR_PPO.toFixed(2)}, stage ${st}, hard min ${nlOvfHardMin(now).toFixed(2)}) | overflow ${on ? 'ACTIVE' : 'off'} (on >= ${nlOvfWake(now)}, off <= ${nlOvfSleep(now)}; ${ovfTodNight(now) ? 'night' : 'day'} ET) | regen ${rb != null ? Math.round(rb).toLocaleString() : '?'} | stuck ${Math.round(ovfStuckMs(now) / 60e3)}m | learned depth ${L.line != null ? L.line.toFixed(2) : '-'} (${L.n} scans/60m)`
         + (r ? ` | scans >=0.80 ${pct(r.b80)}, >=0.70 ${pct(r.b70)}, >=0.60 ${pct(r.b60)}, >=0.50 ${pct(r.b50)}` : '') + ` | overflow buys recorded ${buys} | overflow budget ${Math.round(overflowRelaxBudget()).toLocaleString()}o` + capPinnedDiag(now);
     } catch (e) { return 'Overflow Floor: ?'; }
   }
@@ -6159,7 +6287,7 @@
     const dynFl = dynNormalFloor(now);
     let need = relaxed
       ? capPinnedFloor(now)       // v14.0.5: = max(nlOvfHardMin, ovfDynamicFloor) unless cap-pinned
-      : (orbPressure(now) > 0 ? dynFl : Math.max(DYN_FLOOR_LO, nlExFloor(Math.max(dynFl, mktNeedPpo(best) * (holdT ? 0.92 : 1)), false, now)));   // v14.1.0: dynamic normal floor 1.40 -> 1.20
+      : Math.max(dynFl, mktNeedPpo(best) * (holdT ? 0.92 : 1));   // v14.4.0: 1.45 baseline (1.45->1.40 only near overflow); no 1.20 night pin
     const r = { marg, ppo, need, best };
     if (!(ppo >= need)) return { ...r, ok: false, why: ppo.toFixed(2) + ' pts/orb < ' + need.toFixed(2) + ' needed' + (relaxed ? ' (cap-scare)' : ' (normal ' + need.toFixed(2) + ' floor)') };
     r.relaxed = relaxed;
@@ -6493,11 +6621,12 @@
   const TBO_STALE_MS = 65 * 60e3;         // v14.0.11: rotate stale unfilled targeted order after 65 min (was 6 h)
   const TBO_CB_MAX_FAILS = 3;
   const TBO_CB_PAUSE_MS = 45 * 60e3;
-  const TBO_TIER_A_MIN_PPO = 1.40;   // v14.0.7: 1.35 -> 1.40        // Priority A: owned Extreme Legendary levels missing icon (max ~3,000 orbs)
-  const TBO_TIER_B_MIN_PPO = 1.40;   // v14.0.7: 1.25 -> 1.40        // Priority B: owned Easy & Medium Legendary levels missing full-art, foil, or std
-  const TBO_TIER_C_MIN_PPO = 1.18;
-  const TBO_MIN_PPO = 1.40;                  // v14.0.7: 1.25 -> 1.40                  // v14.0.2 (David): hard per-order floor — the Sweeper only ever plans/places orders at >= 1.25 pts/orb (a filter, NOT a shutdown)
-  const AUC_SNIPE_MIN_PPO = 1.40;         // v14.0.7: 1.35 -> 1.40         // Expanded unowned auction sniper floor (v13.3.5: 1.30 -> 1.35)
+  const TBO_TIER_A_MIN_PPO = 1.45;   // v14.4.0: 1.45 baseline outside overflow
+  const TBO_TIER_B_MIN_PPO = 1.45;   // v14.4.0: 1.45 baseline outside overflow
+  const TBO_TIER_C_MIN_PPO = 1.45;   // v14.4.0: 1.45 baseline outside overflow
+  const TBO_MIN_PPO = 1.45;          // v14.4.0: 1.45 baseline outside overflow
+  const AUC_SNIPE_MIN_PPO = 1.45;    // v14.4.0: 1.45 baseline outside overflow
+  const AUC_SNIPE_RELAX_RESERVE_PPO = 1.55;   // v14.4.0: >= 1.55 snipes may use surplus above single largest open order
   const AUC_BID_MIN_LEFT = 30e3;          // v13.3.5: bid / re-bid only while > 30 s remain (was 90 s for candidates)
   const AUC_WATCH_HORIZON = 60 * 60e3;    // v13.3.5: watch qualifying snipes ending within the next 60 min
   const AUC_WATCH_WAKE = [3, 6];          // v13.3.5: wake inside the final 3-6 min before close (unused since v14.0.6 close window)
@@ -6526,7 +6655,7 @@
   const DAY_REST_CHUNK_MIN = 600;     // v14.3.1: 'meaningful chunk' = open orders commit >= max(600, 25% of balance)
   const DAY_REST_AUC_MAX_AGE = 45 * 60e3;   // v14.3.1: your bids read older than this = unknown -> do not rest
   const DAY_REST_SNIPE_NEAR_MS = 10 * 60e3; // v14.3.1: watched / scheduled snipe within 10 min -> do not rest
-  const DAY_REST_SCHED_V = 1431;
+  const DAY_REST_SCHED_V = 1440;
   const DAY_REST_MIN_GAP_MIN = 110;       // v14.2.0: >= 110 min active time between daytime rest windows
   const DAY_REST_WIN_MIN = 20;            // v14.3.1: 20m minimum window (was 45m)
   const DAY_REST_WIN_MAX = 40;            // v14.3.1: 40m maximum window (was 95m)
@@ -6558,7 +6687,8 @@
     const hh = Math.floor(m / 60) % 24, mm = Math.floor(m % 60);
     return String(hh).padStart(2, '0') + ':' + String(mm).padStart(2, '0');
   }
-  function dayRestGenerate(dayKey, rng = Math.random) {
+  function dayRestGenerate(dayKey, rng = null) {
+    if (typeof rng !== 'function') rng = restSeededRng('day:' + dayKey + ':v' + DAY_REST_SCHED_V);
     const count = rng() < 0.5 ? 2 : 3;
     const startMin = 9 * 60, endMin = 20 * 60 + 30;   // v14.3.1
     for (let attempt = 0; attempt < 60; attempt++) {
@@ -6578,7 +6708,7 @@
     // Deterministic safe fallback (2 non-overlapping 2h windows)
     return { k: dayKey, v: DAY_REST_SCHED_V, windows: [{ start: 10 * 60 + 7, end: 10 * 60 + 37 }, { start: 16 * 60 + 13, end: 16 * 60 + 43 }] };
   }
-  function dayRestSchedule(now = Date.now(), rng = Math.random) {
+  function dayRestSchedule(now = Date.now(), rng = null) {
     const { dayKey } = dayRestEtParts(now);
     if (S.dayRestV && S.dayRestV.k === dayKey && S.dayRestV.v === DAY_REST_SCHED_V && Array.isArray(S.dayRestV.windows) && S.dayRestV.windows.length >= 2) return S.dayRestV;
     let v = null;
@@ -6765,7 +6895,7 @@
   // CRITICAL level-preservation guard: NEVER place generic Easy & Medium leg-std (Skip levels I have)
   // while unowned Easy & Medium Legendary levels can still be targeted by higher-point foil/full-art/golden orders!
   // v14.3.0: em-leg-std is unblocked (182 unowned prints, 225 fills/day @ 153o = 1.63/O); generic any-set leg-std stays protected
-  function ordEmStdCap(now = Date.now()) { return (orbPressure(now) >= 0.35 || nlIsNight(now)) ? 200 : 175; }
+  function ordEmStdCap(now = Date.now()) { return 175; }   // v14.4.0: <= 175 day & night (>= 1.43 pts/orb)
   function ordEmStdBlocked(sp) {
     if (!sp || !sp.protectSetLevels) return false;
     if (sp.id === 'em-leg-std') return false;   // v14.3.0: unblocked with 175o/200o cap & leg-icon first-dibs
@@ -6970,10 +7100,10 @@
 
   // v13.6.0: Priority A (>=1.35/O owned Extreme Leg missing icon) -> Priority B (>=1.25/O owned E&M Leg missing FA/foil/std); em-leg-golden retired (0 supply)
   const TBO_TARGET_BIDS = {
-    'extreme|legendary|icon': { target: 2700, maxBid: 3379, minPpo: TBO_TIER_A_MIN_PPO, tier: 'A', refSpecId: 'leg-icon' },   // v14.2.0: 1.20/O ceiling (dynNormalFloor governs 1.40->1.20)
-    'easy-medium|legendary|full-art': { target: 655, maxBid: 850, minPpo: TBO_TIER_B_MIN_PPO, tier: 'B', refSpecId: 'em-leg-fa' },
-    'easy-medium|legendary|foil': { target: 570, maxBid: 736, minPpo: TBO_TIER_B_MIN_PPO, tier: 'B', refSpecId: 'em-leg-holo' },
-    'easy-medium|legendary|': { target: 155, maxBid: 208, minPpo: TBO_TIER_B_MIN_PPO, tier: 'B', refSpecId: 'em-leg-std' },
+    'extreme|legendary|icon': { target: 2700, maxBid: 2795, minPpo: TBO_TIER_A_MIN_PPO, tier: 'A', refSpecId: 'leg-icon' },   // v14.4.0: <= 2,795 (>= 1.45/O)
+    'easy-medium|legendary|full-art': { target: 655, maxBid: 703, minPpo: TBO_TIER_B_MIN_PPO, tier: 'B', refSpecId: 'em-leg-fa' },
+    'easy-medium|legendary|foil': { target: 570, maxBid: 609, minPpo: TBO_TIER_B_MIN_PPO, tier: 'B', refSpecId: 'em-leg-holo' },
+    'easy-medium|legendary|': { target: 155, maxBid: 172, minPpo: TBO_TIER_B_MIN_PPO, tier: 'B', refSpecId: 'em-leg-std' },
     'easy-medium|mythic|foil': { target: 2250, maxBid: 2380, minPpo: TBO_TIER_C_MIN_PPO, tier: 'C', refSpecId: 'em-myth-holo' },
     'easy-medium|mythic|full-art': { target: 2675, maxBid: 2750, minPpo: TBO_TIER_C_MIN_PPO, tier: 'C', refSpecId: 'em-myth-fa' },
     'easy-medium|mythic|': { target: 801, maxBid: 845, minPpo: TBO_TIER_C_MIN_PPO, tier: 'C', refSpecId: 'em-myth-std' },
@@ -7842,6 +7972,7 @@
         }
         if (!(Number(rec.price) > 0)) rec.price = Number(o.price) || 0;
         tboLearnOnStale(rec, Date.now());
+        try { nlNoteStaleCancel(o.id, Date.now()); } catch (_) {}
       } catch (_) {}
     }
     return null;
@@ -8197,6 +8328,9 @@
     return 'Sell-to-Buy-Order: ' + (cfg.sellToBuyOrder !== false ? 'ON' : 'OFF') + ' | Today: ' + d.sold + '/' + SBO_DAY_MAX + ' sold, +' + d.orbs.toLocaleString() + 'o, +' + d.netPts.toLocaleString() + ' net pts | ' + chk.why;
   }
 
+  function aucSnipeReserve(ppo) {
+    return ppo >= AUC_SNIPE_RELAX_RESERVE_PPO ? ordReserveOverflow() : ordReserveStrict();
+  }
   function aucSnipeEval(e, bid, now = Date.now()) {
     const no = (why) => ({ ok: false, why, ppo: 0, marg: 0, unowned: false });
     if (!e || !(bid > 0)) return no('invalid auction');
@@ -8220,7 +8354,7 @@
       if (buyWaitForCap(now)) {
         const left = (e.endsAt || 0) - aucNow();
         const b = balance() || 0, reg = regenBal(b) || 0, nonReg = Math.max(0, b - reg);
-        const held = ordReserveStrict();
+        const held = aucSnipeReserve(ppo);
         const highEvOk = unowned && ppo >= AUC_SNIPE_HIGH_PPO && left > 0 && left <= AUC_SNIPE_HIGH_WIN_MS && held != null && (nonReg - held) >= bid + ordKeep();
         // v13.3.5: real surplus above the strict open-order reserve + reserve may snipe: non-regen payout orbs (ending < 2 h) or regen orbs (>= 1.35, ending within 12 min)
         const surplusOk = held != null && (b - held) >= bid + ordKeep();
@@ -8254,7 +8388,7 @@
       return [
         `Targeted Print Sweeper: ${cfg.targetedOrders !== false ? 'ON' : 'OFF'} | Mode: ${pilot ? 'SIDE PILOT (max 1 open while core active)' : 'FULL (max 3 open)'} | Open: ${open}/${maxOpen}${otherPlain ? ' (+' + otherPlain + ' other single-card order' + (otherPlain > 1 ? 's' : '') + ' not placed by the Sweeper)' : ''} | Core reserve: ${coreRes.toLocaleString()}o | Surplus: ${surp == null ? '?' : Math.round(surp).toLocaleString()}o${coreWhy ? ' | Gate: ' + coreWhy : ''}`,
         tboLearnDiagLine(now),
-        `  Proof telemetry: placed ${pf.placed} · fills ${pf.fills} · orbs spent ${pf.orbsSpent.toLocaleString()} · pts gained +${pf.ptsGained.toLocaleString()} · realized ${pf.realizedPpo != null ? pf.realizedPpo.toFixed(2) + ' pts/orb' : '-'} | Eligible owned prints: T-A ${nA}, T-B ${nB} | Min per order: ${dynNormalFloor(now).toFixed(2)} pts/orb (dynamic 1.40->1.20)`,
+        `  Proof telemetry: placed ${pf.placed} · fills ${pf.fills} · orbs spent ${pf.orbsSpent.toLocaleString()} · pts gained +${pf.ptsGained.toLocaleString()} · realized ${pf.realizedPpo != null ? pf.realizedPpo.toFixed(2) + ' pts/orb' : '-'} | Eligible owned prints: T-A ${nA}, T-B ${nB} | Min per order: ${dynNormalFloor(now).toFixed(2)} pts/orb (dynamic 1.45->1.40)`,
       ];
     } catch (_) { return []; }
   }
@@ -8406,6 +8540,8 @@
   // v14.1.0: adaptive per-tier stale timer (medFill x 2 clamped 75-135 min ±10%, default 90-120 min, 60-85 min when pressure >= 0.5)
   function ordAdaptiveStaleMs(sp, now = Date.now(), rng = Math.random) {
     try {
+      const reg = regenBal(balance());
+      if (reg != null && reg < 3800) return Math.round((85 + rng() * 10) * 60e3);   // v14.4.0: ~90 min when regen < 3,800
       if (orbPressure(now) >= 0.5) return Math.round((60 + rng() * 25) * 60e3);
       const st = sp ? ordFillStats(sp, now) : null;
       if (st && st.medLat > 0) {
@@ -8448,7 +8584,9 @@
       const fp = ordFillPrice(sp, now), g = ordGatePrice(sp), top = ordBookTop(sp, now);
       const stlBase = x.stale > 0 ? Math.min(x.stale, 135 * 60e3) : ordAdaptiveStaleMs(sp, now);   // v14.2.0: clamp legacy 3-5h stored stale timers
       const hiP = nc || orbPressure(now) >= 0.40;
-      const stl = (nc || orbPressure(now) >= 0.5) ? Math.min(stlBase, x.ncStale || (x.ncStale = Math.round(rnd(60, 85) * 60e3))) : stlBase;
+      const regNow = regenBal(balance());
+      let stl = (nc || orbPressure(now) >= 0.5) ? Math.min(stlBase, x.ncStale || (x.ncStale = Math.round(rnd(60, 85) * 60e3))) : stlBase;
+      if (f === 0 && regNow != null && regNow < 3800) stl = Math.min(stl, x.lowRegStale || (x.lowRegStale = Math.round(rnd(85, 95) * 60e3)));   // v14.4.0: unfilled core orders cancel after ~90 min when regen < 3,800
       const obHist = ((v.ob && v.ob[sp.id]) || []).filter((t) => now - t < 2 * 3600e3);
       let why = null, outbid = false;
       if (top != null && top > 0 && p < top && top + 1 <= (g != null ? g : MKT_PER_BUY_MAX) && age > (hiP ? 8 : 15) * 60e3 && obHist.length < 2) {
@@ -8525,7 +8663,7 @@
         tlSave();
       } else { try { nlNoteStaleCancel(pk.o && pk.o.id, nowC); } catch (_) {} tlOnProbeCancelled(pk.sp, pk.o && pk.o.id, pk.price, nowC); }
     }
-    else if (pk.idle && !nlIsolate(nowC)) ordLineAdj(pk.sp, 1.06);   // v14.0.4: later-night cancels don't raise the shared line
+    else if (pk.idle) { try { nlNoteStaleCancel(pk.o && pk.o.id, nowC); } catch (_) {} if (!nlIsolate(nowC)) ordLineAdj(pk.sp, 1.06); }   // v14.4.0: count core stale cancels in Night Learning
     ledRefund((pk.qty - pk.filled) * pk.price, 'the cancelled ' + pk.sp.id + ' order');
     return null;
   }
@@ -8799,9 +8937,9 @@
   }
   function nlNight(id, create = true) {
     const m = nlMem();
-    if (!m.nights[id] && create) m.nights[id] = { id, regenN: 0, maxRegen: 0, capHits: 0, nearCapSamples: 0, estOrbsCapped: 0, lastRegenAt: 0, lastRegen: null, fills: [], ordFills: 0, stale: 0, sup: [], probeIds: {} };
+    if (!m.nights[id] && create) m.nights[id] = { id, regenN: 0, maxRegen: 0, capHits: 0, nearCapSamples: 0, estOrbsCapped: 0, lastRegenAt: 0, lastRegen: null, fills: [], ordFills: 0, ordFillLog: [], ordFillsBySpec: {}, stale: 0, sup: [], probeIds: {} };
     const n = m.nights[id];
-    if (n) { if (!Array.isArray(n.fills)) n.fills = []; if (!Array.isArray(n.sup)) n.sup = []; if (!n.probeIds || typeof n.probeIds !== 'object') n.probeIds = {}; }
+    if (n) { if (!Array.isArray(n.fills)) n.fills = []; if (!Array.isArray(n.sup)) n.sup = []; if (!n.probeIds || typeof n.probeIds !== 'object') n.probeIds = {}; if (!Array.isArray(n.ordFillLog)) n.ordFillLog = []; if (!n.ordFillsBySpec || typeof n.ordFillsBySpec !== 'object') n.ordFillsBySpec = {}; }
     return n || null;
   }
   const nlHasData = (n) => !!n && ((n.regenN || 0) > 0 || (n.fills || []).length > 0 || (n.ordFills || 0) > 0 || (n.stale || 0) > 0 || (n.sup || []).length > 0);
@@ -8860,7 +8998,7 @@
         out.probeRelax = true;
         why.push('slow night fills (med ' + (P.medWaitMs != null ? Math.round(P.medWaitMs / 60e3) + 'm' : '-') + ', ' + P.fills + ' probe fills, ' + P.stale + ' stale cancels)');
       }
-      out.exRelax = lvl >= 1;   // Exchange / Buy-Now normal night floor may relax to 1.20/O under cap pressure
+      out.exRelax = false;   // v14.4.0: never pin non-overflow normal floor to 1.20 at night
       out.why = why.join('; ');
       return out;
     } catch (_) { return nlNeutral(); }
@@ -8908,20 +9046,40 @@
       if (!j || j.bad || !nlIsNight(now)) return;
       const v = ordSeen(), seen = S.nlFillSeen || (S.nlFillSeen = {});
       let add = 0;
+      const events = [];
       for (const o of [...(Array.isArray(j.open) ? j.open : []), ...(Array.isArray(j.closed) ? j.closed : [])]) {
         if (!o || o.side !== 'buy' || o.id == null) continue;
         const id = String(o.id), f = Number(o.filled) || 0;
         if (seen[id] == null) { const x = v.ids[id]; seen[id] = x ? (f > x.f ? x.f : f) : f; }
-        if (f > seen[id]) { add += f - seen[id]; seen[id] = f; }
+        if (f > seen[id]) {
+          const delta = f - seen[id];
+          add += delta; seen[id] = f;
+          const s2 = ordSpecOf(o), spObj = s2 && ORD_SPECS.find((y) => ordSpecMatch(s2, y));
+          const spId = spObj ? spObj.id : (s2 ? [s2.rarity, s2.combo || 'std'].filter(Boolean).join('-') : (tboIsSweeperOrder(o) ? 'sweeper:' + (tboOrderIsLegIcon(o) ? 'leg-icon' : 'card') : 'other'));
+          const price = Math.round(Number(o.price || o.maxPrice) || 0);
+          const ev = spObj ? ordEvPts(spObj) : 0;
+          const ppo = ev > 0 && price > 0 ? Math.round((ev / price) * 1000) / 1000 : 0;
+          events.push({ ts: now, id, sp: spId, qty: delta, price, ppo });
+        }
       }
       const ks = Object.keys(seen); if (ks.length > 120) for (const k of ks.slice(0, ks.length - 120)) delete seen[k];
-      if (add > 0) { const n = nlNight(nlNightId(now)); n.ordFills = (n.ordFills || 0) + add; nlSave(); }
+      if (add > 0) {
+        const n = nlNight(nlNightId(now));
+        n.ordFills = (n.ordFills || 0) + add;
+        for (const ev of events) {
+          n.ordFillsBySpec[ev.sp] = (n.ordFillsBySpec[ev.sp] || 0) + ev.qty;
+          n.ordFillLog.push(ev);
+        }
+        if (n.ordFillLog.length > 60) n.ordFillLog = n.ordFillLog.slice(-60);
+        nlSave();
+      }
     } catch (_) {}
   }
   function nlNoteStaleCancel(orderId, now = Date.now()) {
     try {
       if (!nlIsNight(now)) return;
       const n = nlNight(nlNightId(now));
+      if (orderId != null && n.probeIds[String(orderId)]) return;
       n.stale = (n.stale || 0) + 1;
       if (orderId != null) n.probeIds[String(orderId)] = now;
       nlSave();
@@ -8943,17 +9101,23 @@
   function nlOvfSleep(now = Date.now()) { const base = ovfTodSleep(now); if (!ovfTodNight(now)) return base; const a = nlAdjust(now); return a.active && a.sleep > 0 ? Math.min(base, a.sleep) : base; }
   function nlOvfFloor(f, now = Date.now()) {
     try {
-      const a = nlAdjust(now); if (!a.active || !(a.floor > 0)) return f;
-      let nf = Math.min(f, a.floor), hard = NL_FLOOR_MIN;
-      if (a.emergency) { const rb = regenBal(balance()); if (rb != null && rb >= NL_EMERG_REGEN) { nf = Math.min(nf, NL_EMERG_FLOOR); hard = NL_EMERG_FLOOR; } }
-      return Math.round(Math.max(hard, nf) * 100) / 100;
-    } catch (_) { return f; }
+      const a = nlAdjust(now); if (!a.active || !(a.floor > 0)) return Math.max(OVF_HARD_MIN_PPO, f);
+      const rb = regenBal(balance());
+      if (rb != null && rb >= NL_EMERG_REGEN) {
+        const hard = a.emergency ? NL_EMERG_FLOOR : Math.min(OVF_HARD_MIN_PPO, NL_FLOOR_MIN);
+        const nf = Math.min(f, a.emergency ? NL_EMERG_FLOOR : a.floor);
+        return Math.round(Math.max(hard, nf) * 100) / 100;
+      }
+      // v14.4.0: clamp Night Learning overflow floor >= OVF_HARD_MIN_PPO (0.65) unless regen >= 4,850
+      return Math.round(Math.max(OVF_HARD_MIN_PPO, Math.min(f, Math.max(OVF_HARD_MIN_PPO, a.floor))) * 100) / 100;
+    } catch (_) { return Math.max(OVF_HARD_MIN_PPO, f); }
   }
   function nlOvfHardMin(now = Date.now()) {
     try {
       const a = nlAdjust(now); if (!a.active || !(a.floor > 0)) return OVF_HARD_MIN_PPO;
-      if (a.emergency) { const rb = regenBal(balance()); if (rb != null && rb >= NL_EMERG_REGEN) return NL_EMERG_FLOOR; }
-      return Math.min(OVF_HARD_MIN_PPO, NL_FLOOR_MIN);
+      const rb = regenBal(balance());
+      if (rb != null && rb >= NL_EMERG_REGEN) return a.emergency ? NL_EMERG_FLOOR : Math.min(OVF_HARD_MIN_PPO, NL_FLOOR_MIN);
+      return OVF_HARD_MIN_PPO;
     } catch (_) { return OVF_HARD_MIN_PPO; }
   }
   function nlStaleMs(pStale, now = Date.now()) { try { const a = nlAdjust(now); return a.active && a.staleScale > 1 ? Math.round(pStale * a.staleScale) : pStale; } catch (_) { return pStale; } }
@@ -8972,7 +9136,7 @@
     } catch (_) { return p; }
   }
   function nlExFloor(floor, relaxed, now = Date.now()) {
-    try { if (relaxed) return floor; const a = nlAdjust(now); return a.active && a.exRelax ? Math.min(floor, NL_EX_NIGHT_FLOOR_PPO) : floor; } catch (_) { return floor; }
+    return floor;   // v14.4.0: non-overflow normal floor is governed solely by dynNormalFloor (1.45->1.40), never pinned to 1.20
   }
   function nlDiagLine(now = Date.now()) {
     try {
@@ -8993,9 +9157,9 @@
       if (mode === 'observe') adj = 'none (observe only)';
       else if (mode === 'day') {   // preview what the coming night would do
         const nxId = id > m.observeNightId && nlCompletedNights(id).length ? nlAdjust(ptNyToUtcSafe(id)) : null;
-        adj = !nxId ? 'none (coming night ' + id + ' is observe only)' : nxId.active ? 'next night ' + id + ': wake ' + nxId.wake + '/snapback ' + nxId.sleep + (nxId.floor ? ', overflow floor ' + nxId.floor.toFixed(2) : '') + (nxId.staleScale > 1 ? ', probe stale 65-80m' : '') + (nxId.probeRelax ? ', probe bid +3% (>= 1.15/O)' : '') + (nxId.exRelax ? ', Ex/BN night floor 1.20/O' : '') + ' — ' + nxId.why : 'none — ' + nxId.why;
+        adj = !nxId ? 'none (coming night ' + id + ' is observe only)' : nxId.active ? 'next night ' + id + ': wake ' + nxId.wake + '/snapback ' + nxId.sleep + (nxId.floor ? ', overflow floor >=0.65 (0.40/0.50 only if regen >= 4,850)' : '') + (nxId.staleScale > 1 ? ', probe stale 65-80m' : '') + (nxId.probeRelax ? ', probe bid +3% (>= 1.15/O)' : '') + ' — ' + nxId.why : 'none — ' + nxId.why;
       }
-      else if (a.active) adj = 'wake ' + a.wake + '/snapback ' + a.sleep + (a.floor ? ', overflow floor ' + a.floor.toFixed(2) + (a.emergency ? ' (0.40 only if regen >= 4,850)' : '') : '') + (a.staleScale > 1 ? ', probe stale 65-80m' : '') + (a.probeRelax ? ', probe bid +3% (>= 1.15/O)' : '') + (a.exRelax ? ', Ex/BN night floor 1.20/O' : '') + ' — ' + a.why;
+      else if (a.active) adj = 'wake ' + a.wake + '/snapback ' + a.sleep + (a.floor ? ', overflow floor >=0.65 (0.40/0.50 only if regen >= 4,850)' : '') + (a.staleScale > 1 ? ', probe stale 65-80m' : '') + (a.probeRelax ? ', probe bid +3% (>= 1.15/O)' : '') + ' — ' + a.why;
       else adj = a.why || 'none';
       return 'Night Learning: ' + modeTxt + ' | nights logged ' + done + ' | ' + showLbl + ': max regen ' + fm(show) + ', cap hits ' + (show ? show.capHits || 0 : 0) + ', near-cap ' + (show ? show.nearCapSamples || 0 : 0) + ', ~' + (show ? Math.round(show.estOrbsCapped || 0) : 0) + 'o capped, probe fills ' + fills.length + ' (med wait ' + medW + '), all order fills ' + (show ? show.ordFills || 0 : 0) + ', stale cancels ' + (show ? show.stale || 0 : 0) + ', best night supply ' + (show && (show.sup || []).length ? Math.max(...show.sup).toFixed(2) + '/O' : '-') + ' | adjustments: ' + adj;
     } catch (e) { return 'Night Learning: ?'; }
@@ -9639,7 +9803,7 @@
     let m = S.mine && !S.mine.bad && Array.isArray(S.mine.open) ? S.mine : null;
     if (!m) m = S.mineGood && !S.mineGood.bad && Array.isArray(S.mineGood.open) ? S.mineGood : null;
     if (!m) return null;
-    let n = 0, orbs = 0, liOpen = !!S.liPend;
+    let coreN = 0, sweeperN = 0, orbs = 0, liOpen = !!S.liPend;
     for (const o of m.open) {
       if (!o || o.side !== 'buy') continue;
       if (!(o.status === undefined || o.status === 'open')) continue;
@@ -9647,12 +9811,15 @@
       if (Number.isFinite(q) && !(q > f)) continue;
       if (ordOpenIsLegIcon(o)) { liOpen = true; continue; }
       let p = Number(o.price); if (!(p > 0)) p = Number(o.maxPrice);
-      n++;
+      if (tboIsSweeperOrder(o)) sweeperN++;
+      else coreN++;
       const left = Number.isFinite(q) ? Math.max(0, q - f) : 1;
       orbs += p > 0 ? left * p : 0;
     }
-    for (const c of (Array.isArray(S.fishPend) ? S.fishPend : [])) { n++; orbs += Number(c) || 0; }
-    return { n, orbs, liOpen };
+    let pendN = 0;
+    for (const c of (Array.isArray(S.fishPend) ? S.fishPend : [])) { pendN++; orbs += Number(c) || 0; }
+    const n = coreN + Math.min(1, sweeperN) + pendN;   // v14.4.0: at most 1 Sweeper pilot counts against FISH_MAX_OPEN so core holo/FA always have a slot
+    return { n, coreN, sweeperN, orbs, liOpen };
   }
   // leg-icon price to hold back for a leg-icon order that could be placed but is not open; 0 = no reservation
   const LEG_ICON_WAIT_MAX_MS = 30 * 60e3;   // v14.1.0: only reserve for leg-icon if affordable now or <= 30 min regen away
@@ -11157,7 +11324,7 @@
       const reg = b == null ? null : regenBal(b), nonReg = b == null ? 0 : Math.max(0, b - (reg == null ? b : reg));
       const ceilMax = cfg.aucSnipeAll !== false ? Math.max(AUC_CEIL_MAX, Math.min(AUC_CEIL_NONREG_MAX, nonReg)) : AUC_CEIL_MAX;
       const nx = S.aucNextAt ? fmtLocalTime(S.aucNextAt) : '-';
-      return `Auction Sniper: ${cfg.aucSnipeAll !== false ? 'ON' : 'OFF'} · floor ${dynNormalFloor().toFixed(2)} pts/orb · today ${d.wins || 0}/${AUC_SNIPE_DAY_WINS} wins, ${(d.orbs || 0).toLocaleString()}/${AUC_SNIPE_DAY_ORBS.toLocaleString()} orbs · close window 90-120 s · single-bid ceiling cap ${ceilMax.toLocaleString()} (non-regen ${Math.round(nonReg).toLocaleString()}) · strict order reserve ${held == null ? '?' : Math.round(held).toLocaleString()} · leg-icon keep ${Math.round(aucOrderKeep(AUC_SNIPE_MIN_PPO)).toLocaleString()} · next auction check ${nx}`;
+      return `Auction Sniper: ${cfg.aucSnipeAll !== false ? 'ON' : 'OFF'} · floor ${dynNormalFloor().toFixed(2)} pts/orb · today ${d.wins || 0}/${AUC_SNIPE_DAY_WINS} wins, ${(d.orbs || 0).toLocaleString()}/${AUC_SNIPE_DAY_ORBS.toLocaleString()} orbs · close window 90-120 s · single-bid ceiling cap ${ceilMax.toLocaleString()} (non-regen ${Math.round(nonReg).toLocaleString()}) · strict order reserve ${held == null ? '?' : Math.round(held).toLocaleString()} (>=1.55 largest-order) · leg-icon keep ${Math.round(aucOrderKeep(AUC_SNIPE_MIN_PPO)).toLocaleString()} · next auction check ${nx}`;
     } catch (_) { return 'Auction Sniper: ?'; }
   }
   function coordDiagLine(now = Date.now()) {
@@ -11218,6 +11385,7 @@
         aucSnipeDiagLine(),
         sboDiagLine(),
         trophyDiagLine(),
+        `Night Rest: ${nightRestSummary()}`,
         `Day Rest: ${dayRestSummary()}`,
         ovfDiagLine(),
         ovfHoursDiagLine(),
@@ -11825,7 +11993,25 @@
   }
 
 
+  function runV1440Migration() {
+    try {
+      if (cfg.migratedV1440 === true) return;
+      const v = ordSeen(); v.line = v.line || {};
+      if (!(v.line['em-leg-holo'] > 0) || v.line['em-leg-holo'] > 570) v.line['em-leg-holo'] = 570;
+      if (!(v.line['em-leg-fa'] > 0) || v.line['em-leg-fa'] > 655) v.line['em-leg-fa'] = 655;
+      ordSeenSave();
+      const tm = tboLearnMem();
+      const clamps = { 'extreme|legendary|icon': [2795, 2700], 'easy-medium|legendary|': [172, 163], 'easy-medium|legendary|foil': [609, 570], 'easy-medium|legendary|full-art': [703, 655] };
+      for (const [bk, [maxB, resetB]] of Object.entries(clamps)) {
+        const b = tm.buckets && tm.buckets[bk];
+        if (b && b.bid > maxB) b.bid = resetB;
+      }
+      tboLearnSave();
+      cfg.migratedV1440 = true; save0();
+    } catch (_) {}
+  }
   function boot() {
+    runV1440Migration();
     S.booted = true;
     if (S.pendingLoaderUpdate) { const ev = S.pendingLoaderUpdate; S.pendingLoaderUpdate = null; onLoaderUpdated(ev); }
     maybeClearUpdateGuard();
@@ -11847,7 +12033,7 @@
     Object.assign(window.__gdao, { claimPressure, dealHold, dealBuf, dealExcess, ordPendingNeed, sellDest, sellRate, mktReqMatches, onMarketOrder, tgtBlocksOpen, sleep, passGuard, passResume, PASS_ABORT, hpress, apiGet, tgtOnChange, tgtSaneWhy, tgtLoad, tgtSave, tgtArm, tgtDisarm, tgtCheck, tgtNeed, tgtFunded, tgtInit, markGone, goneFromRequest, batchEnd, sellGainOk, protectReason, batchGate, claimMayProceed, ordSizing, ordGatePrice, pullsMissingFrom, onOpenedCards, forgetCopy, wdDecide, wdTick, WD_STUCK_RE, MKT_MIN_PPO, MKT_EDGE, MKT_RESERVE, MKT_PER_BUY_MAX, versionKey, ordKeep, packInfo, dupMarginal, SELL_MIN_GAIN, SELL_MIN_EDGE, loop });
   }
   if (typeof window !== 'undefined' && window.__GDAO_TEST__) Object.assign(window.__gdao, { ledTick, ledHold, ledOrderPlaced, ledOrdersSeen, onMine, ordPendAdd, ledPendOrderFillMatch, dqsShouldRun, ordReserveStrict, dayRestActive, dayRestSummary, dayRestGate, dayRestBidBlock, dayRestOrdersGate, dayRestOpenBuys, dayRestSchedule, dayRestGenerate, ordOrderFreeBal, ordEmStdBlocked, ordEmStdCap, mktParseVintage, aucPlain, sboEvalItem, sboCanRun, sboReadSellOpt, sboFindTile, sboItemFailActive, sboItemFailNote, sboItemFailClear, sboNetFromGross, trophyAlerts, trophyDiagLine, sboDiagLine, aucSnipeDiagLine, orbPressure, dynNormalFloor, ordAdaptiveStaleMs, aucSnipeImminent, aucSnipeReturnPending, coordDiagLine, consistencyDiagLine, ordSpecGraduated, dayRestActive, dayRestSummary, tboLearnMaxBid, ORD_BOOK_TTL, DAY_REST_CAP_WAKE, DAY_REST_CAP_SLEEP, DAY_REST_WIN_MIN, DAY_REST_WIN_MAX, MKT_VIEWS, DYN_FLOOR_LO, DYN_FLOOR_HI, ORD_CANCEL_DAY_MAX, AUC_NEVER_UID, OVF_NONREG_ALLOW, legIconReserve, tboMaxOpen, tboCorePendingWhy, exLegIconSkip, aucBuyLegIconSkip, ordTouch, ordStalePick, marketOnlyStep, TBO_LEARN_LS, tboLearnMem, tboLearnBucket, tboLearnOnStale, tboLearnOnFill, tboLearnDiagLine, TBO_STALE_MS, EX_NORMAL_FLOOR_PPO, OVF_FLOOR_PPO, OVF_WAKE, OVF_SLEEP, OVF_HARD_MIN_PPO, OVF_STAGES, overflowRelaxActive, overflowRelaxBudget, overflowRelaxOk, ovfDynamicFloor, ovfDiagLine, TBO_MIN_PPO, tboCandPpo, tboPilotOpenOrders, tboOtherPlainOpen, tboIsSweeperOrder, tlAdoptProbe, ORD_RETIRED_IDS, TBO_SIDE_MAX_OPEN, TBO_MAX_OPEN, TBO_PROOF_LS, TBO_TARGET_BIDS, tboPrintKey, tboOwnershipSets, tboPlanCandidates, tboMixPick, tboCoreActive, tboMaxOpen, tboCorePendingWhy, tboCoreReserve, tboSurplusBal, tboCanPlace, tboOpenOrders, tboOpenPrintSet, tboProofMem, tboProofOnPlaced, tboSyncMine, tboProofStats, tboDiagLines, tboStatusShort, maybeTargetedOrders, ordSpecOf, ordSpecNormSet, ordOrderSet, ordNormCombo, tlAskMem, tlAskNoteMarket, tlExchangeAsk, tlAnchorPrice, tlSpecBusy, TL_WHITELIST, ordOpenSpecNames, ordSpecOpenAnywhere, ordMineLists, TL_ASK_LS, AUC_HARD_DAY_LISTS, aucListedToday, aucDayListFull, aucNoteCreated, aucMyOpenCount, aucLiveRows, aucLiveHtml, aucDay, aucDaySave, aucSellMem, onAucMine, aucListDue, copyDiagText, tierLearnOn, TIER_LEARN_LS, TL_START_PPO, TL_FLOOR_PPO, TL_GRAD_MIN_FILLS, TL_GRAD_MAX_MED_MS, TL_GRAD_MIN_MED_PPO, TL_FAST_MS, TL_STEADY_MAX_MS, TL_STEP_UP, TL_STEP_DN, TL_DEAD_COOLDOWN_MS, TL_FLOOR_MISS_MAX, TL_PROBE_STALE_MIN_MS, TL_PROBE_STALE_MAX_MS, TL_DEFAULT_PRICE_CAP, tlMem, tlSave, tlTier, ordEvPts, tlRoundPrice, tlCeilPrice, tlStartPrice, tlProbePrice, tlMaxOpenProbes, tlOpenProbes, ordLiScaleBase, ordLiQmax, ordLiExtraQty, ordLiWantsMore, ordMoreWaiting, ordCancelLookalikes, ordStalePick, tlIsProbeOrder, tlFreeAfterLegIcon, tlEvalProbe, tlPickProbe, tlOnProbePlaced, tlRecordFill, tlOnProbeCancelled, tlSyncMine, tlDiagLines, tlPickProbe, tlEvalProbe, ORD_SPECS, overflowRelaxActive, overflowRelaxBudget, overflowRelaxOk, OVF_FLOOR_PPO, OVF_WAKE, OVF_SLEEP, OVF_HARD_MIN_PPO, OVF_STAGES, OVF_DEPTH_LS, ovfDepthMem, ovfDepthNote, ovfDepthScanExchange, ovfDepthScanAuction, ovfDepthNoteBuy, ovfLearnedLine, ovfStuckMs, ovfStage, ovfDynamicFloor, ovfDiagLine, ovfEtHour, ovfHourLine, ovfHourStats, ovfHoursDiagLine, ovfHourNoteSample, ovfHourNoteFill, OVF_HOUR_WIN, OVF_HOUR_MIN, onMarketList, onAucList, marketCandidates, aucBnScan, ordCancelOne, tboCancelOne, legIconOnlyOn, ordCommitOf, ordReserveStrict, fishStats, fishOrbCap, legIconReserve, fishBlockWhy, ordOpenIsLegIcon, FISH_MAX_OPEN, ordReserveOverflow, ovfSpendBal, ordSpendFree, tboOrderIsLegIcon, ORD_SET_LABELS, ORD_SET_DIFFS, ORD_HIGH_EV_PPO, ordSpecSet, ordSpecMatch, ordSetLabel, ordSetDiffs, ordSetSpecLeft, ordEmStdBlocked, ordMixProfile, ordMixPick, ordReadForm, ordFormOk, ordQuoteOk, TBO_MAX_OPEN, TBO_DAY_MAX, TBO_GAP_MS, TBO_STALE_MS, tboDay, tboPrintKey, tboItemKey, tboOpenOrders, tboOwnershipSets, tboPlanCandidates, tboMixPick, tboStalePick, tboReadForm, tboFormOk, tboCanPlace, tboPlaceOne, maybeTargetedOrders, tboStatusShort, AUC_SNIPE_MIN_PPO, AUC_SNIPE_HIGH_PPO, AUC_SNIPE_DAY_WINS, AUC_SNIPE_DAY_ORBS, aucSnipeEval, aucPlain, DAY_REST_CAP_WAKE, DAY_REST_CAP_SLEEP, dayRestEtParts, dayRestGenerate, dayRestSchedule, dayRestActive, dayRestSummary, DQS_DAILY_MAX_COPIES, DQS_SESSION_COOLDOWN_MS, sellOne, qsLogLoad, qsLogAdd, qsDiagLines, QS_LOG_MAX, dqsTargetOrbs, dqsRate, dqsQuickSellOrbs, dqsCardMarketVal, dqsProtectReason, dqsShouldRun, dqsPlanBatch, dqsMatchDomRow, dqsVintageSpare, dqsSpecFundable, dqsRowThumbId, dqsClearCollectionFilters, dqsExecuteBatch, maybeDeepQuickSell, ptsNow, dqsDay, dqsStatusShort, DQS_EV_MARGIN, DQS_AUC_VAL_FLOOR, DQS_DAILY_MAX_SESSIONS, DQS_SESSION_MAX_COPIES, onLoaderUpdated, tryReloadNow, copyDiagText, isIdle, aucInBand, aucBandNow, aucMineMatch, onAucMine, aucSellMem, aucRungLine, aucCandVal, aucCandLabel, aucCandPts, uiAucTop, buildHud, paint, sporadicPick, nonRepeatGap, sporadicOrder, aucEffScore, realRate, ordSpecLeft, ordRankSpecs, ordPrimarySpec, ordSecondarySpec, ordSpecStalled, aucListGapMs, updateTick, directUpdateCheck, applyRemoteVersion, tryReloadNow, ordLegIconStalled, ordLegIconOpenAge, ordPlan, BUY_FLOOR_PPO, buyWaitForCap, mktEval, aucCeil, mfCapImminent, ordNearCapFallback, ordCommitted, ordEval, ORD_SPECS, ordIdleSkip, aucBuyLegIconSkip, aucListDue, ordFillsStalled, ordFillsFast, exLegIconSkip, isPaidPack, paidPacksOff, capSweep, capSweepMode, capSweepNeed, capSweepMissed, mktSpendBal, packBal, marketOnlyStep, windfallWake, ordBookAt, ordBookProbe, open, maybeSell, aucPending, ordBeatsTarget, dealHoldTarget, aucOverflowNeed, aucHasOverflow, aucOrderKeep, aucSnipeKeep, ledEscrowReconcile, aucSnipeWatch, aucBnScan, aucReleasePick, aucBuyBackoff, aucScan, aucExpNet, aucPSell, AUC_PEER_K, aucDay, aucDaySave, mktOrderReserve, ordLastFill, attMarginal, attOptions, attOrderRate, attSupply, attSupplyNote, aucPx, aucPxFill, aucSellCandsQ, aucSellOne, aucWindowNext, AUC_NEVER_KEY, itemKeyOf, aucDecide, aucSellPool, aucSellCands, aucLadder, aucLadderOutcome, aucHoursFor, aucEndOk, aucQuoteMem, aucQuoteFrom, realRate, ordFillPrice, ordQuickFloor, ordStalePick, ordTouch, ordSeen, ordBookMem, ordNeedPpo, ordGatePrice, ordPlan, ordEval, ordSizing, windfall, windfallHeld, mktPerBuyMax, packCal, packCalAdd, packCalMem, ledWallet, ledRefund, ledCredit, mktBestPts, mktEval, regenBal, mktNeedPpo, nearCap });   // v12.1 tests
-  if (typeof window !== 'undefined' && window.__GDAO_TEST__) Object.assign(window.__gdao, { nlEt, nlIsNight, nlNightId, nlMem, nlNight, nlMode, nlProfile, nlAdjust, nlIsolate, nlSampleRegen, nlNoteProbeFill, nlNoteOrderFill, nlNoteStaleCancel, nlNoteSupply, nlDiagLine, nlOvfWake, nlOvfSleep, nlOvfFloor, nlOvfHardMin, tlProbePriceDay, copyDiagText, TBO_MIN_PPO, TBO_TIER_A_MIN_PPO, TBO_TIER_B_MIN_PPO, AUC_SNIPE_MIN_PPO, tboMixPick, aucCeil, aucCandidates, aucSnipeWatch, aucSnipeCloseMs, aucSnipeReturnPending, aucBuyBackoff, AUC_SNIPE_CLOSE_MIN, AUC_SNIPE_CLOSE_MAX, AUC_END_WIN, AUC_BID_MIN_LEFT, ovfTodWake, ovfTodSleep, ovfTodNight, OVF_DAY_WAKE, OVF_DAY_SLEEP, OVF_NIGHT_WAKE, OVF_NIGHT_SLEEP, capPinnedActive, capPinnedFloor, capPinnedBudget, capPinnedDiag, ordReserveOverflow, ovfSpendBal, restActive, balance, regenBal });
+  if (typeof window !== 'undefined' && window.__GDAO_TEST__) Object.assign(window.__gdao, { runV1440Migration, dynNormalFloor, ordEmStdCap, fishStats, aucSnipeReserve, aucSnipeEval, restSeededRng, nightRestGenerate, nightRestEtInfo, nightRestSchedule, nightRestWindowsUtc, nightRestSummary, nightRestBidBlock, restGate, restFinish, dayRestGenerate, dayRestSchedule, ordAdaptiveStaleMs, ordStalePick, tboLearnBucket, tboLearnMaxBid, TBO_TARGET_BIDS, AUC_SNIPE_RELAX_RESERVE_PPO, DYN_FLOOR_HI, DYN_FLOOR_RELAX, nlExFloor, nlEt, nlIsNight, nlNightId, nlMem, nlNight, nlMode, nlProfile, nlAdjust, nlIsolate, nlSampleRegen, nlNoteProbeFill, nlNoteOrderFill, nlNoteStaleCancel, nlNoteSupply, nlDiagLine, nlOvfWake, nlOvfSleep, nlOvfFloor, nlOvfHardMin, tlProbePriceDay, copyDiagText, TBO_MIN_PPO, TBO_TIER_A_MIN_PPO, TBO_TIER_B_MIN_PPO, AUC_SNIPE_MIN_PPO, tboMixPick, aucCeil, aucCandidates, aucSnipeWatch, aucSnipeCloseMs, aucSnipeReturnPending, aucBuyBackoff, AUC_SNIPE_CLOSE_MIN, AUC_SNIPE_CLOSE_MAX, AUC_END_WIN, AUC_BID_MIN_LEFT, ovfTodWake, ovfTodSleep, ovfTodNight, OVF_DAY_WAKE, OVF_DAY_SLEEP, OVF_NIGHT_WAKE, OVF_NIGHT_SLEEP, capPinnedActive, capPinnedFloor, capPinnedBudget, capPinnedDiag, ordReserveOverflow, ovfSpendBal, restActive, balance, regenBal });
   document.addEventListener('gd-loader-updated', (e) => { if (S.booted) onLoaderUpdated(e); else S.pendingLoaderUpdate = e; });
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', boot); else boot();
 })();
