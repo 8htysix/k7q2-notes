@@ -1,7 +1,8 @@
 // ==UserScript==
 // @name         GD Gacha - Auto Opener (Points + Signed)
 // @namespace    http://tampermonkey.net/
-// @version      14.4.0
+// @version      14.4.1
+// v14.4.1: leg-icon headroom deadlock fix (Dec 20 2026 12:19 PM ET) - (1) the FIRST leg-icon buy order no longer subtracts non-escrow open buy orders (ordReserveOverflow) from the wallet: GachaGD buy orders are not escrowed, so its headroom is balance - live auction bid only; (2) Deep Quick-Sell dqsSpecHeadroom uses the same live-auction-only headroom for the first leg-icon slot; (3) all non-leg-icon ORD_SPECS capped at qmax 1 so one fishing order cannot open qty 2 and bloat the reserve. leg-icon qmax/ordLiQmax untouched. Zero extra API calls.
 // v14.4.0: Aggressive Non-Overflow Pricing + Randomized Day/Night Rest (David 2026-12-20) - (1) Normal floor outside overflow raised to 1.45 pts/orb (Exchange, Buy-Now, Sniper, Sweeper), relaxing gently toward 1.40 only when regen >= 4,000 (day) or >= 3,800 (night); 1.20 strictly overflow-only; Night Learning unconditional 1.20 pin removed; (2) Targeted Print Sweeper 1.45 floor outside overflow (icon <= 2,795, std <= 172) and counts at most 1 Sweeper pilot against FISH_MAX_OPEN so core em-leg-holo / em-leg-fa always have a slot; (3) One-time v14.4.0 migration resets drifted holo/FA lines to proven 570/655 and clamps drifted Sweeper bids; unfilled core orders cancel after ~90 min when regen < 3,800; em-leg-std capped at <= 175 day & night; (4) Auction Sniper 1.45 floor outside overflow, with >= 1.55 snipes able to use surplus above the single largest open order (ordReserveOverflow); (5) Night Learning overflow floor hard-clamped >= 0.65 (OVF_HARD_MIN_PPO) unless regen >= 4,850, and Diag displays true effective hard min; (6) Night Learning telemetry records per-spec order fills and counts all stale cancels (probes, core, Sweeper); (7) Randomized ET-date-seeded Night Rest (11 PM-7 AM ET, 1-3 windows weighted to 2, 3.0-6.5h total, 60-180m each, >=45m awake gap, ends by jittered 6:35-6:55 AM ET) + Daytime Rest (2-3 windows 20-40m, 9:00 AM-8:30 PM ET, >=110m gap), both zero-loss order-backed, waking on regen cap target (4,000-4,250 / 4,400 hard stop night; 4,300 day), balance drop (fill), or live/imminent auction bid, never dumping orbs to force sleep. Zero extra API calls; all safety invariants unchanged.
 // v14.3.3: Deep Quick-Sell stall/funding guard + Collection row matching + Copy Diag freshness (Dec 20 2026 00:55-00:56 ET) - (1) DQS only tops up toward a buy order that could actually be placed once the wallet reaches the target: a leg-icon target that is stalled by fill history, cooling, over the points gate, or still short of price + keep + its placement headroom AT the target (00:52:40 decline: 767o open orders) is replaced by the best eligible spec that needs funding, or DQS stays idle; it resumes automatically once leg-icon is fundable again; (2) vintage spares (level rarity changed, shown as "Vintage · Rare") are no longer planned as "Standard" and no longer count as row mismatches, and two same-name same-version rows of different levels (Firewall x3 / x10) are told apart by the thumbnail level id, then by the exact owned count, never by guessing; (3) Copy Diag stamps "Generated" time, reads the live log, and falls back to a synchronous copy when the async clipboard write is refused. Zero extra API calls; all safety invariants unchanged.
 // v14.3.2: overnight buy-order fill fix (Dec 20 2026 00:29-00:34 ET: 1 x leg-icon 2,690 placed, filled ~4 min later, wallet 3,992 -> 1,330) - (1) placing a buy order no longer records a ledger 'held' credit (buy orders do not escrow out of the wallet at placement; only live auction bids do), so the later fill drop is no longer swallowed as a hold; (2) a wallet drop that matches a buy order placed since the last Orders read (within the regen allowance) is attributed to that buy-order fill, clears the matched S.ordPendCost, and marks Orders dirty so the next Orders read happens promptly; ledOrdersSeen then does not count that fill twice; (3) Deep Quick-Sell waits ('waiting on fresh orders read') while S.ordPendCost > 0 or Orders is dirty after a placement / sudden balance drop, and resumes once a fresh /api/market/mine read arrives. Zero extra API calls; all safety invariants unchanged.
@@ -242,7 +243,7 @@
       if (typeof window !== 'undefined' && window.__gdOpenerVersion) return String(window.__gdOpenerVersion);
       if (typeof GM_info !== 'undefined' && GM_info.script && GM_info.script.version) return String(GM_info.script.version);
     } catch (e) {}
-    return '14.4.0';
+    return '14.4.1';
   })();
   function fmtCheckTime(ts) {
     try { return new Date(ts).toLocaleTimeString('en-US', { timeZone: 'America/New_York', hour: 'numeric', minute: '2-digit' }); } catch (e) { return ''; }
@@ -3572,7 +3573,7 @@
   // block (stalled fills, cooling, gate, caps, already open, fallback hold) makes the spec ineligible.
   function dqsSpecHeadroom(sp) {
     try {
-      if (sp && sp.id === 'leg-icon' && !ordLegIconOpen()) return ordReserveOverflow();
+      if (sp && sp.id === 'leg-icon' && !ordLegIconOpen()) return (S.aucLive && Number(S.aucLive.amount) > 0 ? Number(S.aucLive.amount) : 0);   // v14.4.1: live auction bid only, matches ordOrderFreeBal
       const h = ordCommitted(), r = ordReserveStrict();
       if (h == null) return null;
       return Math.max(h, r == null ? h : r);
@@ -8395,19 +8396,19 @@
 
   const ORD_SPECS = [
     { id: 'leg-icon', rarity: 'legendary', combo: 'icon', ver: 'Icon', set: 'any', p0: 3000, qmax: 2, multi: 4 },
-    { id: 'em-leg-golden', rarity: 'legendary', combo: 'golden', ver: 'Gold', set: 'easy-medium', p0: 420, qmax: 2, passive: true },
-    { id: 'em-leg-holo', rarity: 'legendary', combo: 'foil', ver: 'Holo', set: 'easy-medium', p0: 525, qmax: 2, passive: true },
-    { id: 'em-leg-fa', rarity: 'legendary', combo: 'full-art', ver: 'Full art', set: 'easy-medium', p0: 625, qmax: 2, passive: true },
+    { id: 'em-leg-golden', rarity: 'legendary', combo: 'golden', ver: 'Gold', set: 'easy-medium', p0: 420, qmax: 1, passive: true },
+    { id: 'em-leg-holo', rarity: 'legendary', combo: 'foil', ver: 'Holo', set: 'easy-medium', p0: 525, qmax: 1, passive: true },
+    { id: 'em-leg-fa', rarity: 'legendary', combo: 'full-art', ver: 'Full art', set: 'easy-medium', p0: 625, qmax: 1, passive: true },
     { id: 'em-myth-holo', rarity: 'mythic', combo: 'foil', ver: 'Holo', set: 'easy-medium', p0: 2250, qmax: 1, passive: true },
     { id: 'em-myth-fa', rarity: 'mythic', combo: 'full-art', ver: 'Full art', set: 'easy-medium', p0: 2675, qmax: 1, passive: true },
-    { id: 'em-leg-std', rarity: 'legendary', combo: '', ver: 'Standard', set: 'easy-medium', p0: 155, qmax: 6, protectSetLevels: true },
-    { id: 'em-myth-std', rarity: 'mythic', combo: '', ver: 'Standard', set: 'easy-medium', p0: 801, qmax: 2 },
-    { id: 'hi-myth-std', rarity: 'mythic', combo: '', ver: 'Standard', set: 'hard-insane', p0: 801, qmax: 2 },
-    { id: 'hi-leg-std', rarity: 'legendary', combo: '', ver: 'Standard', set: 'hard-insane', p0: 205, qmax: 4 },
-    { id: 'leg-std', rarity: 'legendary', combo: '', ver: 'Standard', set: 'any', p0: 320, qmax: 8, protectSetLevels: true },
-    { id: 'leg-fa', rarity: 'legendary', combo: 'full-art', ver: 'Full art', set: 'any', p0: 1550, qmax: 2 },
-    { id: 'myth-std', rarity: 'mythic', combo: '', ver: 'Standard', set: 'any', p0: 1365, qmax: 3 },
-    { id: 'epic-icon', rarity: 'epic', combo: 'icon', ver: 'Icon', set: 'any', p0: 480, qmax: 6 },
+    { id: 'em-leg-std', rarity: 'legendary', combo: '', ver: 'Standard', set: 'easy-medium', p0: 155, qmax: 1, protectSetLevels: true },
+    { id: 'em-myth-std', rarity: 'mythic', combo: '', ver: 'Standard', set: 'easy-medium', p0: 801, qmax: 1 },
+    { id: 'hi-myth-std', rarity: 'mythic', combo: '', ver: 'Standard', set: 'hard-insane', p0: 801, qmax: 1 },
+    { id: 'hi-leg-std', rarity: 'legendary', combo: '', ver: 'Standard', set: 'hard-insane', p0: 205, qmax: 1 },
+    { id: 'leg-std', rarity: 'legendary', combo: '', ver: 'Standard', set: 'any', p0: 320, qmax: 1, protectSetLevels: true },
+    { id: 'leg-fa', rarity: 'legendary', combo: 'full-art', ver: 'Full art', set: 'any', p0: 1550, qmax: 1 },
+    { id: 'myth-std', rarity: 'mythic', combo: '', ver: 'Standard', set: 'any', p0: 1365, qmax: 1 },
+    { id: 'epic-icon', rarity: 'epic', combo: 'icon', ver: 'Icon', set: 'any', p0: 480, qmax: 1 },
     { id: 'leg-holo', rarity: 'legendary', combo: 'foil', ver: 'Holo', set: 'any', p0: 1300, qmax: 1 },
     { id: 'myth-fa', rarity: 'mythic', combo: 'full-art', ver: 'Full art', set: 'any', p0: 5800, qmax: 1 },
     { id: 'myth-holo', rarity: 'mythic', combo: 'foil', ver: 'Holo', set: 'any', p0: 5400, qmax: 1 },
@@ -9776,8 +9777,10 @@
   function ordSpendFree() { const b = balance(), r = ordReserveStrict(); if (b == null || r == null) return null; return b - r; }
   // v14.3.0: GachaGD does not escrow buy-order orbs. For placing the FIRST leg-icon buy order, keep headroom for the largest
   // single other open order (ordReserveOverflow) instead of subtracting 100% of all open orders — breaks the 4-way deadlock.
+  // v14.4.1: first leg-icon slot subtracts ONLY the live auction bid escrow (open buy orders are not escrowed), so a qty-2
+  // fishing order (e.g. em-leg-fa 660 x 2 = 1,320) can no longer push leg-icon's requirement to price + 1,320 + keep.
   function ordOrderFreeBal(sp) {
-    if (sp && sp.id === 'leg-icon' && !ordLegIconOpen()) return ovfSpendBal();
+    if (sp && sp.id === 'leg-icon' && !ordLegIconOpen()) { const b = balance(); if (b == null) return null; return b - (S.aucLive && Number(S.aucLive.amount) > 0 ? Number(S.aucLive.amount) : 0); }
     return ordFreeBal();
   }
   function ordPendAdd(cost, unit) { if (cost > 0) { S.ordPendCost = (Number(S.ordPendCost) || 0) + cost; (S.ordPendList || (S.ordPendList = [])).push({ t: Date.now(), cost, left: cost, price: unit > 0 ? unit : cost, filledSeen: 0 }); S.ordersDirty = true; } }   // v14.3.2: track each pending placement
@@ -10108,7 +10111,7 @@
     const bal = ordOrderFreeBal(sp); if (bal == null) return { ...r, ok: false, why: 'balance unknown' };   // v14.3.0: non-escrow headroom for first leg-icon slot
     const keep = ordKeep();
     if (ordFallbackBlocked(sp)) return { ...r, ok: false, why: 'a leg-icon order is open and the wallet is not near the cap - keeping these orbs for leg-icon orders' };
-    if (bal - qty * price < keep) return { ...r, ok: false, why: 'would leave less than the ' + keep + '-orb reserve after the ' + held.toLocaleString() + ' orbs open orders will take' };
+    if (bal - qty * price < keep) { if (sp.id === 'leg-icon' && !ordLegIconOpen()) { const aucH = S.aucLive && Number(S.aucLive.amount) > 0 ? Number(S.aucLive.amount) : 0; return { ...r, ok: false, why: 'would leave less than the ' + keep + '-orb reserve' + (aucH > 0 ? ' after the ' + aucH.toLocaleString() + ' orbs in the live auction bid' : '') }; } return { ...r, ok: false, why: 'would leave less than the ' + keep + '-orb reserve after the ' + held.toLocaleString() + ' orbs open orders will take' }; }   // v14.4.1
     if (agreeGate()) return { ...r, ok: false, why: 'Rules gate' };
     return { ...r, ok: true, why: 'ok' };
   }
