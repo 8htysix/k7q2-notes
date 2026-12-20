@@ -1,7 +1,8 @@
 // ==UserScript==
 // @name         GD Gacha - Auto Opener (Points + Signed)
 // @namespace    http://tampermonkey.net/
-// @version      14.4.3
+// @version      14.4.4
+// v14.4.4: leg-icon reopen fix (Dec 20 2026) - (1) ordMixPick: while no leg-icon order is open and a leg-icon order is wanted (legIconReserve > 0, i.e. eligible, not cooling/stalled, fundable or <= 30 min away), an eligible leg-icon order is placed FIRST again, as in <= v14.4.2; the v14.4.3 "within 0.03 pts/orb of the best" first-dibs test let em-leg-std / em-leg-fa take the turns after the 1:36 PM pre-cap step-up cancel; once leg-icon is open, best live pts/orb still ranks the other tiers; (2) fishStats: Targeted Print Sweeper pilot orders no longer count against FISH_MAX_OPEN (Sweeper keeps its own tboMaxOpen cap), so 3 non-leg-icon core tiers + 1 Sweeper can never fill the 4 core slots; leg-icon itself stays exempt from fishBlockWhy; (3) overflow / cap-pinned Exchange + auction Buy-now buys may not drop the wallet below a missing leg-icon order price + reserve (buy orders are non-escrow, but the wallet itself pays the fill). All safety bans unchanged.
 // v14.4.3: buy-order book pricing + best live pts/orb + 1.30-1.60 adaptive band (Dec 20 2026) - (1) ordBookProbe no longer depends on cards listed on the Exchange: candidates come from listed items + loaded pack contents + level bases + owned copies, so thin tiers (leg-icon, em-leg-fa, em-leg-holo) are read too; (2) tier top = highest competing bid seen on >= 2 distinct item books (skip-owned tier bids repeat across the levels that bidder does not own; single-print targeted bids ignored), accumulated over the last 2 h of the same item reads (6 reads/probe, 8 while regen >= 4,100), instead of the median of <= 3 listed tops; previously seen top-bid levels are re-read first; (3) targeted single-print orders are no longer subtracted as 'mine' from every tier; pre-v14.4.3 cached tops are ignored; open-order books re-read every 15-25m while regen >= 4,100 or pressure >= 0.40; (4) live pts/orb per tier = score / live fill price (top+1 anchored); ordMixPick takes the best live pts/orb tier (leg-icon first dibs only while it is within 0.03 pts/orb of the best and >= 1.30); tiers whose live top+1 drops under their adaptive floor are skipped; (5) per-tier adaptive bands (David): leg-icon 1.40-1.60 (1.38 only via the v14.4.2 pre-cap release when regen >= 4,250), em-leg-fa / em-leg-holo / em-leg-std 1.30-1.60; ordinary outbid re-pricing may go to top+1 while top+1 stays at/above the tier floor; a dry (>= 60m unfilled) or regen >= 4,100 tier steps up +3.5% per >= 20m toward top+1 / the tier floor price ceiling; never below the tier floor, >= 20m between step-ups, cleared on fill or regen < 3,800. v14.4.1 qmax 1 kept for em-leg-fa / em-leg-holo (em-leg-std qmax 2, cap 192o) and v14.4.2 pre-cap leg-icon step-up kept; (6) FISH_MAX_OPEN 2 -> 4 so all active rarity tiers can stay open together. Same /api/market/item read only; all safety bans unchanged.
 // v14.4.2: pre-cap leg-icon fill fix (Dec 20 2026 12:53 PM ET) - (1) leg-icon order-book top expires after 15m (was 45m) while regen >= 4,100, and the open-order probe may re-read leg-icon after 15m then, so outbids are caught sooner; (2) pre-cap step-up: regen >= 4,250 and a leg-icon order unfilled >= 25m (or outbid >= 5m) -> cancel-and-reprice at max(+3.5%, top+5) rounded up to 5o, hard-capped at 1.38 pts/orb, >= 15m between pre-cap reprices, pre-cap reprices not blocked by the daily cancel cap, leg-icon cooldown 0-60s after a pre-cap cancel; bump clears on a leg-icon fill or regen < 3,800. No loop at the 1.38 ceiling. Zero extra API calls; all v14.4.1 logic unchanged.
 // v14.4.1: leg-icon headroom deadlock fix (Dec 20 2026 12:19 PM ET) - (1) the FIRST leg-icon buy order no longer subtracts non-escrow open buy orders (ordReserveOverflow) from the wallet: GachaGD buy orders are not escrowed, so its headroom is balance - live auction bid only; (2) Deep Quick-Sell dqsSpecHeadroom uses the same live-auction-only headroom for the first leg-icon slot; (3) all non-leg-icon ORD_SPECS capped at qmax 1 so one fishing order cannot open qty 2 and bloat the reserve. leg-icon qmax/ordLiQmax untouched. Zero extra API calls.
@@ -245,7 +246,7 @@
       if (typeof window !== 'undefined' && window.__gdOpenerVersion) return String(window.__gdOpenerVersion);
       if (typeof GM_info !== 'undefined' && GM_info.script && GM_info.script.version) return String(GM_info.script.version);
     } catch (e) {}
-    return '14.4.3';
+    return '14.4.4';
   })();
   function fmtCheckTime(ts) {
     try { return new Date(ts).toLocaleTimeString('en-US', { timeZone: 'America/New_York', hour: 'numeric', minute: '2-digit' }); } catch (e) { return ''; }
@@ -6078,7 +6079,12 @@
     } catch (_) { return ''; }
   }
   function overflowRelaxOk(price, now = Date.now()) {
-    return price > 0 && overflowRelaxActive(now) && price <= overflowRelaxBudget();
+    if (!(price > 0 && overflowRelaxActive(now) && price <= overflowRelaxBudget())) return false;
+    try {   // v14.4.4: an overflow / cap-pinned buy must leave the wallet able to fund a missing leg-icon order (price + reserve)
+      const liRes = legIconReserve(now);
+      if (liRes > 0) { const b = balance(); if (b == null || b - price < liRes + ordKeep()) return false; }
+    } catch (_) {}
+    return true;
   }
   // ── v13.3.2 passive market-depth learner (zero extra API calls: fed only by Exchange / auction list responses already received) ──
   function ovfDepthMem() {
@@ -6860,7 +6866,7 @@
     const ppoOf = (x) => (x && x.v && x.v.ppo) || (x && x.price > 0 ? ordScore(x.sp) / x.price : 0);
     const bestLive = ok.reduce((a, x) => Math.max(a, ppoOf(x)), 0);
     const liFirstOk = (li) => !!li && (ppoOf(li) >= ORD_ADAPT_MIN_PPO ? ppoOf(li) >= bestLive - ORD_ADAPT_LI_BAND : bestLive < ORD_ADAPT_MIN_PPO);   // v14.4.3: leg-icon first only while it is (near) the best live pts/orb
-    if (legIconReserve(now) > 0) { const li = ok.find((x) => x.sp && x.sp.id === 'leg-icon'); if (li && liFirstOk(li)) return li; }   // v14.2.0: leg-icon first while eligible and not open
+    if (legIconReserve(now) > 0) { const li = ok.find((x) => x.sp && x.sp.id === 'leg-icon'); if (li) return li; }   // v14.2.0: leg-icon first while eligible and not open   // v14.4.4: unconditional again (v14.4.3 liFirstOk let cheaper tiers take leg-icon's re-open turn)
     if (ordLiWantsMore(now)) { const li = ok.find((x) => x.sp && x.sp.id === 'leg-icon'); if (li && liFirstOk(li)) return li; }   // v13.5.1: leg-icon first dibs for its extra big-wallet slots
     const high = ok.filter((x) => ppoOf(x) >= ORD_HIGH_EV_PPO);
     let pool = high.length ? high : ok;
@@ -10030,7 +10036,7 @@
     }
     let pendN = 0;
     for (const c of (Array.isArray(S.fishPend) ? S.fishPend : [])) { pendN++; orbs += Number(c) || 0; }
-    const n = coreN + Math.min(1, sweeperN) + pendN;   // v14.4.0: at most 1 Sweeper pilot counts against FISH_MAX_OPEN so core holo/FA always have a slot
+    const n = coreN + pendN;   // v14.4.4: Sweeper pilot orders never count against FISH_MAX_OPEN (own tboMaxOpen cap) so core tiers keep all 4 slots; was coreN + min(1, sweeperN) + pendN
     return { n, coreN, sweeperN, orbs, liOpen };
   }
   // leg-icon price to hold back for a leg-icon order that could be placed but is not open; 0 = no reservation
