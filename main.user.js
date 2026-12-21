@@ -1,7 +1,9 @@
 // ==UserScript==
 // @name         GD Gacha - Auto Opener (Points + Signed)
 // @namespace    http://tampermonkey.net/
-// @version      14.6.1
+// @version      14.6.3
+// v14.6.3: fixes for v14.6.2 (Dec 21 2026) - (freeze) the learned-vintage and quarantine maps were re-read + JSON-parsed from localStorage once per candidate copy inside dqsPlanBatch, which paint() runs through dqsEligSummary: ~98k localStorage reads per plan on a 66k-copy collection; both maps are now held in memory and re-read only after a write; (quick-sell) the site's Sell custom confirm posts /api/cards/sell {groups:[{key,id,qty,n}], spares:[]} (plain layout) or /api/market/sale {groups, spares, uids, mode, expect} (market layout) - the sell interlock only knew uids/picks, so every verified deep quick-sell on the plain layout was BLOCKED, and market-layout sales were never counted as confirmed; both shapes are now verified against the armed batch (allowed keys, qty <= selected, no spares/uids, quick mode only, never Zorin) and the sale reply counts as confirmation; DQS returns to result page 1 before matching each card (a previous card's page walk could leave a later page showing when the next card has the same name); vintage is learned only when the same-name Vintage row was seen and no same-name non-Vintage row was seen on any visited page, and only when every result page was visited. v14.6.2 improvements kept: page walking, learned-vintage set, 6 h quarantine, richer mismatch diagnostics.
+// v14.6.2: Deep Quick-Sell matching fix for the new Collection search (Dec 21 2026) - the Sell custom search is now fuzzy, paginated (Page 1 of N) and sorted Rarest first, so an exact-name row can sit on a later page; DQS now walks up to 6 result pages (human-paced) before giving up on a card; a card whose same-name row shows as Vintage on the site is learned as vintage (persisted 14 days, never planned as Standard again, does not count toward the mismatch breaker); any other unmatched card is quarantined for 6 h so the same bad rows are not retried every batch; the mismatch warning now lists the first rows the site actually showed + page count. Sale flow, Quick-sell requirement, interlocks and all bans unchanged.
 // v14.6.0: high-conviction economy upgrades + passive /api/holdings collection capture + polish (Dec 20 2026) - (0) Passive /api/holdings + /api/versions + read-only IndexedDB gdg-versions decoder (exact Pt/Ft/It/Lt bitmasks, synthetic local UIDs for copies 2..n, zero direct API calls); (1) Auction colFreshEvent (60m + lastColChangeAt) fixes stale-collection stalls in aucCeil/aucSellPool between 55m UI syncs; (2) Liquidation economics: loss-aware DQS/SBO cutoffs (loss/orb < r - 0.15 / 0.12), DQS defers spares with live higher net buy-order bids to SBO, SBO sorts ascending loss_per_orb, wider configurable stealth ceilings (DQS 10x200/1200, SBO 8/60, cap-safe 3500/40%), auction lossPerOrb, persistent daily liquidation telemetry (gdao:liqday:v1); (3) Slot uptime & non-escrow sizing: qmax raised (em-leg-holo 3, em-leg-fa 3, em-leg-std 8), non-escrow ordOrderFreeBal against max(legIconReserve, ordReserveOverflow) + THETA (seed 1.35, gated by unfunded counter) while keeping strict reserve on cash spends & leg-icon protection intact; (4) Passive telemetry: ordBookIngest stores full bid ladder + quick/sales/volume/sold/est (200KB cap) and ordFillTimed logs rich fill records (fillLog) + Diag summary; (5) Fixed instant-vs-order floor inversion: aligned Exchange/Snipe/Sweeper baseline 1.45->1.35 (relax 1.40->1.30).
 // v14.5.1: UI-driven Collection visit in maybeSyncCollection when collection is unread/stale so startup doesn't stall with collection not ready
 // v14.5.0: holistic safety, zero-direct-API, pts/orb & stealth overhaul (Dec 20 2026) - C2: 4-listings/day auction interlock enforced before !ok reject + pending create counter; C3: Sweeper strictly capped at 1 pilot while core active, spec-only liOpen, isolated S.tboPend; C4: network-layer Zorin POST guard + expanded hpress banned-control deny-list; C5: Paid Packs hard-locked OFF in paidPacksOff(), HUD, and fetch wrapper; N8a/N8d: DQS requires Quick sell selected + safer batch caps (6/day, 120/batch); C1/N3: all direct apiGet calls disabled, passive observe() capture for market/item & prices, UI-only ordBookProbe, event-driven mktFreshCollection + local ownAdd; H1: time-to-cap preCapMinPpo ladder (1.38->0.90) + decoupled overflow budget; H5: tied top-bid +5o break, unreliable-book hold, faster near-cap ping-pong window; H6: passive not-enough-orbs telemetry counter; N1/N2: order-backed Night Rest + pre-rest fresh Orders read + mid-rest check-in for >90m windows; N5/N7: market-ladder replacement rate when paid packs OFF for dup sells (>=1.00) & auction seller (aucSafeRate/7d realRate + jittered end window); S2-S6/N4/N9: heavy-tailed logNormMs intervals, ~15% low-regen skip, maybeGoHome(), 1-3 Exchange views, step-up jitter & sub-2k rounding, 14/h visitOk ceiling, delayed cancel re-place, 30% non-min auction bids, 25-150s snipe lead, 25 bids/day soft cap; EXTRA: faster buy-order cadence for >=1,000 non-regen daily-claim windfalls.
@@ -402,6 +404,24 @@
     warn(`rate limited (429) → waiting ${fmtDur(S.slowUntil - Date.now())}`);
   }
 
+  // v14.6.3: a Sell custom batch body is verified when it sells only armed level keys, 1..maxCopies copies in total, no spares / loose uids, and never Zorin
+  function dqsArmGroupsOk(b, arm) {
+    try {
+      if (!b || !arm || !Array.isArray(b.groups) || !b.groups.length) return false;
+      if (Array.isArray(b.spares) && b.spares.length) return false;
+      if (Array.isArray(b.uids) && b.uids.length) return false;
+      let tot = 0;
+      for (const g of b.groups) {
+        if (!g || g.key == null) return false;
+        const k = String(g.key);
+        if (k === '134541844' || !arm.allowedKeys.has(k)) return false;
+        const q = Number(g.qty);
+        if (!(q > 0)) return false;
+        tot += q;
+      }
+      return tot > 0 && tot <= arm.maxCopies;
+    } catch (_) { return false; }
+  }
   const origFetch = window.fetch;
   window.fetch = function (input, init) {
     let url = '', method = 'GET';
@@ -419,6 +439,8 @@
             } else if (Array.isArray(b.picks) && b.picks.length > 0) {
               const tot = b.picks.reduce((a, p) => a + (Number(p && p.qty) || 0), 0);
               ok = tot > 0 && tot <= S.sellArm.maxCopies && b.picks.every((p) => p && S.sellArm.allowedKeys.has(String(p.key)));
+            } else if (Array.isArray(b.groups) && b.groups.length > 0) {   // v14.6.3: the site's Sell custom confirm posts {groups:[{key,id,qty,n}], spares:[]}
+              ok = Date.now() < S.sellArm.until && dqsArmGroupsOk(b, S.sellArm);
             }
           }
         } else {
@@ -426,6 +448,16 @@
         }
       } catch (_) {}
       if (!ok) { warn('BLOCKED a sell request that is not verified by the script'); S.sellBlocked = true; return Promise.reject(new TypeError('blocked by GD Opener safety check')); }
+    }
+    // v14.6.3: market-layout Sell custom confirm posts /api/market/sale {groups, spares, uids, mode, expect}. While a deep quick-sell batch is armed,
+    // only that verified batch in Quick sell mode may go through.
+    if (method === 'POST' && path === '/api/market/sale' && S.sellArm && S.sellArm.deep) {
+      let ok = false;
+      try {
+        const b = JSON.parse(typeof init?.body === 'string' ? init.body : '');
+        ok = Date.now() < S.sellArm.until && !!b && typeof b === 'object' && b.mode === 'quick' && dqsArmGroupsOk(b, S.sellArm);
+      } catch (_) {}
+      if (!ok) { warn('BLOCKED a market sale request that is not the verified deep quick-sell batch'); S.sellBlocked = true; return Promise.reject(new TypeError('blocked by GD Opener safety check')); }
     }
     // v12.5 interlock: "Sell now" (fill another player's buy order). Supports single-copy Sell now or verified deep quick-sell items.
     if (method === 'POST' && path === '/api/market/sell-now') {
@@ -554,6 +586,12 @@
         goneFromRequest(res, reqBody, j);   // v11.6: any sale, including your own manual ones
         onSellResponse(res, j && typeof j === 'object' ? j : null);
         if (res.ok && j && Array.isArray(j.sold) && (j.sold.length > 1 || !S.sellArm)) markCollectionStale('cards sold on the site');
+      } else if (method === 'POST' && path === '/api/market/sale') {   // v14.6.3: market-layout Sell custom sale reply
+        const soldN = j && typeof j === 'object' ? (Array.isArray(j.sold) ? j.sold.length : Number(j.sold) || 0) : 0;
+        S.lastSell = { ok: !!res.ok && !(j && j.error), status: res.status, sold: j && Array.isArray(j.sold) ? j.sold : [], soldN, amount: j && Number(j.amount) || 0, error: (j && j.error) || null };
+        if (j && j.wallet) S.wallet = j.wallet;
+        S.sellSeq = (S.sellSeq || 0) + 1;
+        if (res.ok) markCollectionStale('cards sold on the site');
       } else if (method === 'POST' && path === '/api/market/sell-now') {
         onSellNowResponse(res, j && typeof j === 'object' ? j : null);
         if (res.ok) markCollectionStale('a card was sold to a buy order');   // the site picks which copy of a plain version it sells
@@ -3901,10 +3939,89 @@
   }
   // v14.3.3: vintage = site isVintage (misprint / level changed). itemKeyOf decides when level data is known; otherwise compare
   // the copy's rarity with its level rarity in the cached pack catalog (S.contents). Unknown stays unknown (DOM check still guards).
+  // v14.6.2: learned-vintage set + unmatched-row quarantine (persisted), and result-page walking for the fuzzy/paginated Collection search.
+  const DQS_VIN_LS = 'gdao:dqsvin:v1', DQS_QUAR_LS = 'gdao:dqsq:v1', DQS_VIN_TTL = 14 * 864e5, DQS_QUAR_TTL = 6 * 3600e3;
+  function dqsRowKeyOf(c) { return String(c.key) + '|' + c.rarity + '|' + dqsModKey(c.modifiers) + '|' + (c.series ?? 1); }
+  const dqsMapMem = new Map();   // v14.6.3: in-memory copies; re-read from localStorage only after a write (these are checked once per candidate copy)
+  function dqsMapLoad(ls, ttl) {
+    const hit = dqsMapMem.get(ls);
+    if (hit) return hit;
+    const o = dqsMapLoad0(ls, ttl);
+    dqsMapMem.set(ls, o);
+    return o;
+  }
+  function dqsMapLoad0(ls, ttl) {
+    try {
+      const raw = JSON.parse(localStorage.getItem(ls) || '{}') || {}, now = Date.now(), o = {};
+      for (const k of Object.keys(raw)) if (now - Number(raw[k]) < ttl) o[k] = raw[k];
+      return o;
+    } catch (_) { return {}; }
+  }
+  function dqsMapAdd(ls, ttl, key) {
+    try { const m = dqsMapLoad(ls, ttl); m[key] = Date.now(); localStorage.setItem(ls, JSON.stringify(m)); } catch (_) { } finally { dqsMapMem.delete(ls); } }
+  function dqsVinHas(c) { try { return !!c && dqsMapLoad(DQS_VIN_LS, DQS_VIN_TTL)[dqsRowKeyOf(c)] != null; } catch (_) { return false; } }
+  function dqsVinLearn(item) { if (item && item.rowKey) dqsMapAdd(DQS_VIN_LS, DQS_VIN_TTL, item.rowKey); }
+  function dqsQuarHas(rowKey) { try { return dqsMapLoad(DQS_QUAR_LS, DQS_QUAR_TTL)[rowKey] != null; } catch (_) { return false; } }
+  function dqsQuarAdd(rowKey) { if (rowKey) dqsMapAdd(DQS_QUAR_LS, DQS_QUAR_TTL, rowKey); }
+  // v14.6.3: a previous card with the same name may have left the results on a later page (typing the same search does not reset the page)
+  async function dqsGotoFirstPage() {
+    try {
+      const fb = () => $$('button').find((b) => b && !b.disabled && usable(b) && /^first page$/i.test(b.getAttribute('aria-label') || ''));
+      const f = fb();
+      if (!f) return false;   // already on page 1 (button disabled) or no pager
+      const rowsNow = () => $$('[role="table"] [role="row"]');
+      const firstText = () => { const r = rowsNow().find((el) => el.querySelector('button b')); return r ? txt(r) : ''; };
+      const before = firstText();
+      await pause(250, 550);
+      await hpress(f);
+      await waitFor(() => !fb() || (firstText() && firstText() !== before), 3500);
+      await sleep(rnd(180, 380));
+      return true;
+    } catch (e) { if (e && e.passAborted) throw e; }
+    return false;
+  }
+  function dqsScanVintage(rows, item, ev) {
+    try {
+      const want = dqsNormTxt(item.name);
+      for (const el of rows || []) {
+        if (!el || el.getAttribute('role') !== 'row') continue;
+        const bEl = el.querySelector('button b');
+        if (!bEl || dqsNormTxt(txt(bEl)) !== want) continue;
+        const lab = dqsRowLabels(el) || {};
+        if (/\bvintage\b/.test(dqsStripSeries(lab.ver || ''))) ev.vin++; else ev.other++;
+      }
+    } catch (_) {}
+  }
+  async function dqsPagedMatch(item, ev = { vin: 0, other: 0, all: true }) {
+    try {
+      const body = () => txt(document.body || document.documentElement);
+      const pm = /Page[\s\S]{0,80}?of\s+(\d+)/i.exec(body());
+      const total = pm ? Number(pm[1]) : 0;
+      if (!(total > 1)) return null;
+      const maxP = Math.min(total, DQS_MAX_PAGES);
+      if (total > maxP) ev.all = false;   // v14.6.3: not every result page will be visited
+      const rowsNow = () => $$('[role="table"] [role="row"]');
+      const firstText = () => { const r = rowsNow().find((el) => el.querySelector('button b')); return r ? txt(r) : ''; };
+      const nextBtn = () => $$('button').find((b) => b && !b.disabled && usable(b) && (/^[\u203a>]$/.test(txt(b).trim()) || /^next\b/i.test(b.getAttribute('aria-label') || '')));
+      for (let pg = 2; pg <= maxP; pg++) {
+        const nb = nextBtn(); if (!nb) { ev.all = false; return null; }
+        const before = firstText();
+        await pause(350, 800);
+        await hpress(nb);
+        await waitFor(() => { const t = firstText(); return t && t !== before; }, 3500);
+        await sleep(rnd(180, 380));
+        const m = dqsMatchDomRow(rowsNow(), item);
+        dqsScanVintage(rowsNow(), item, ev);
+        if (m) return m;
+      }
+    } catch (e) { if (e && e.passAborted) throw e; }
+    return null;
+  }
   function dqsVintageSpare(c) {
     try {
       if (!c) return false;
       if (isVintageCopy(c)) return true;
+      if (dqsVinHas(c)) return true;   // v14.6.2: the site showed this print as Vintage
       if (c.signature || c.artistCopy) return false;
       let k = null; try { k = itemKeyOf(c); } catch (_) { k = null; }
       if (k) return String(k).startsWith('vintage|');
@@ -3916,6 +4033,7 @@
     if (S.mine && !S.mine.bad && Array.isArray(S.mine.open)) return true;
     try { const m = aucMineRef(); return !!(m && !m.bad && Array.isArray(m.open)); } catch (_) { return false; }
   }
+  const DQS_MAX_PAGES = 6;   // v14.6.2: result pages DQS may walk looking for the exact-name row
   const DQS_MISMATCH_BREAK = 5;                 // v14.1.1: consecutive unmatched rows (nothing selected) before the batch stops
   const DQS_MISMATCH_COOLDOWN_MS = 12 * 60e3;   // v14.1.1: short cooldown after the mismatch breaker trips
   function dqsShouldRun(now = Date.now()) {
@@ -4006,6 +4124,7 @@
         const mods = dqsModKey(c.modifiers);
         const series = c.series ?? 1;
         const rowKey = String(c.key) + '|' + c.rarity + '|' + mods + '|' + series;
+        if (dqsQuarHas(rowKey)) continue;   // v14.6.2: this row did not match the site's list recently
         let item = null;
         try { item = itemKeyOf(c); } catch (_) {}
         if (deferToSbo && item && sboBestNetBid(item) > qs) continue;   // v14.6.0: prefer live buy-order bid over quick-sell (+20-50% orbs)
@@ -4181,6 +4300,15 @@
     const steppers = list.filter((el) => el && el.querySelector && el.querySelector('button[aria-label="More"]')).length;
     let s = 'rows ' + (d.rows || 0) + ', name hits ' + (d.name || 0) + ', locked ' + (d.locked || 0) + ', no stepper ' + (d.noStepper || 0) + ', label mismatch ' + (d.labels || 0) + ', series ' + (d.series || 0) + ', count<2 ' + (d.count || 0) + (d.vintage ? ', vintage rows ' + d.vintage : '') + (d.ambiguous ? ', ambiguous ' + d.ambiguous : '') + ', matches ' + (d.matched || 0) + ', steppers on page ' + steppers;
     try { const q = document.querySelector('input[type="search"]'); if (q) s += ', search "' + String(q.value || '').slice(0, 40) + '"'; } catch (_) {}
+    try {   // v14.6.2: show what the site actually listed
+      const smp = list.filter((el) => el && el.querySelector && el.querySelector('button b')).slice(0, 4).map((el) => {
+        const nm = txt(el.querySelector('button b')); const lb = dqsRowLabels(el) || {}; const ow = /[\u00d7x]\s*([\d,]+)/i.exec(txt(el));
+        return nm + ' [' + (lb.ver || '?') + ' / ' + (lb.rar || '?') + (ow ? ' x' + ow[1] : '') + ']';
+      });
+      if (smp.length) s += ', first rows: ' + smp.join('; ');
+      const pg = /Page[\s\S]{0,80}?of\s+(\d+)/i.exec(txt(document.body || document.documentElement));
+      if (pg) s += ', pages ' + pg[1];
+    } catch (_) {}
     return s;
   }
 
@@ -4301,6 +4429,9 @@
           return rows.length > 0 && rows.some((el) => dqsNormTxt(txt(el.querySelector('button b'))) === wantN);
         }, 4000);
         await sleep(rnd(150, 300));
+        try { await dqsGotoFirstPage(); } catch (e) { if (e && e.passAborted) throw e; }   // v14.6.3
+        const dqsEv = { vin: 0, other: 0, all: true };   // v14.6.3
+        dqsScanVintage($$('[role="table"] [role="row"]'), item, dqsEv);
         let matched = await waitFor(() => {
           const rows = $$('[role="table"] [role="row"]');
           return dqsMatchDomRow(rows, item);
@@ -4312,6 +4443,7 @@
             try { if (await dqsEnsurePicking()) matched = await waitFor(() => dqsMatchDomRow($$('[role="table"] [role="row"]'), item), 2500); } catch (e) { if (e && e.passAborted) throw e; }
           }
         }
+        if (!matched) { try { matched = await dqsPagedMatch(item, dqsEv); } catch (e) { if (e && e.passAborted) throw e; } }   // v14.6.2
         if (!matched) {
           const bodyTxt = txt(document.body || document.documentElement);
           const isNoCards = /No cards match/i.test(bodyTxt);
@@ -4326,6 +4458,11 @@
             }
           }
           if (!matched) {
+            let vinLearned = false;   // v14.6.2
+            try {
+              if (dqsEv.vin > 0 && dqsEv.other === 0 && dqsEv.all) { dqsVinLearn(item); vinLearned = true; } else { dqsQuarAdd(item.rowKey); }   // v14.6.3: learn Vintage only when every same-name row seen was Vintage and all pages were visited
+            } catch (_) { try { dqsQuarAdd(item.rowKey); } catch (_2) {} }
+            if (vinLearned) { warn('deep quick-sell: ' + item.name + ' is listed as a Vintage print on the site - learned, it will not be planned as Standard'); continue; }
             mismatchStreak++; mismatchTotal++;
             warn('deep quick-sell: row mismatch or locked for ' + item.name + ' (' + item.modLabel + ' ' + item.rarLabel + '), skipping [' + dqsDescribeMismatch($$('[role="table"] [role="row"]'), item) + ']');
             if (mismatchStreak >= DQS_MISMATCH_BREAK && selectedCopies === 0) {
@@ -4422,7 +4559,7 @@
       const ls = S.lastSell;
       const gotSell = (S.sellSeq || 0) > seqBefore && ls && ls.ok;
       const soldUids = gotSell && Array.isArray(ls.sold) ? ls.sold : [];
-      let soldCount = soldUids.length;
+      let soldCount = soldUids.length || (gotSell && Number(ls.soldN) > 0 ? Math.min(Number(ls.soldN), selectedCopies) : 0);   // v14.6.3: /api/market/sale reports sold as a count
       let amount = gotSell ? (Number(ls.amount) || 0) : 0;
       const balAfter = balance();
       if (!soldCount && balBefore != null && balAfter != null && balAfter > balBefore) {
