@@ -1,7 +1,8 @@
 // ==UserScript==
 // @name         GD Gacha - Auto Opener (Points + Signed)
 // @namespace    http://tampermonkey.net/
-// @version      14.6.5
+// @version      14.6.6
+// v14.6.6: cap-pinned overflow drain fix (Dec 21 2026) - (1) cap-pinned now turns ON at regen >= 4,850 (was 4,950) and LATCHES (S.capPinnedOn) until regen <= the overflow sleep line (4,500 day / 4,000 night), rest, or non-regen > 600o, so one 300o Exchange buy (5,000 -> 4,700) no longer snaps the floor back to 0.65 and bounces back to 5,000; (2) cap-pinned floor now really steps down 0.58 -> 0.54 (regen >= 4,950 or stuck >= 10 min) -> 0.50 (regen >= 4,980 or stuck >= 20 min), Night Learning 0.40 emergency kept; (3) while cap-pinned maybeMarket scans ALL Exchange views, is not blocked by the hourly visit cap, re-checks in 1-2 min after a buy while still draining, and retries in 2-4 min when nothing passed; (4) ordBookProbe: the open-order book probe ran while the Orders tab was showing, where no Exchange tiles exist, so all 20 book checks today read 0 books and outbid detection never had a fresh top (outbid recovered 0); the probe now switches to the Exchange tab, reads the book, and returns to the Orders tab before any stale cancel.
 // v14.6.5: Core-Order-First Flywheel & Brisk DQS (Dec 21 2026) - (A) move maybeDeepQuickSell() after maybeOrders() in step() and add dqsCoreOrdersPending() in dqsShouldRun() so missing affordable core buy orders (leg-icon, em-leg-fa, em-leg-holo) ALWAYS place before DQS opens Collection; (B) cap DQS sessions at 60 copies x 20 sessions/day (same 1,200/day cap) and tie-break within 0.05 pts/orb cost buckets by higher orbs/copy first so each DQS trip finishes in ~1-1.5 min; (C) replace stale v13.2.1 strict ordReserveStrict() abort in maybeOrders() confirm step with non-escrow ordReserveOverflow() (matching ordEval/ordOrderFreeBal), bypass the 15% random skip when affordable core orders are missing, and tighten follow-up placement cadence to 45-95s until all affordable core slots are filled. (D) ignore read-only /api/market/fill-quote (and quote/prices) POSTs in observe() so Sell custom stepper clicks stop spamming markCollectionStale('market') every 4s; (E) wait up to 8s for Collection's Sell button and handle already-open Sell custom mode so 'Sell menu button not found' stops failing; (F) add 6-min DQS pick-time budget (sells already-selected copies cleanly instead of timing out) + mark S.dqsBusy as longOp in wdTick so the 12-min watchdog never kills an active DQS batch mid-pick. (G) add lightweight in-memory Observer (24h) watch-and-learn telemetry + Observer Recommendations block in Copy Diag (outbid hit rate, core 3-slot uptime/re-place latency, DQS pace/aborts, SBO/Sniper/Overflow/Sweeper; throttled localStorage save). Zero extra API calls; all safety guards untouched.
 // v14.6.4: 5 quantitative pts/orb & throughput upgrades (Dec 21 2026) - (1) unlock non-regen DQS orb recycling while leg-icon is open whenever regen < 3,600 (sizing target for parallel leg-icon + em-leg-fa + em-leg-holo buffer <= 4,200o, all Zorin/Vintage/sole-copy/loss-cutoff/cap guards intact); (2) fix UI ordBookProbe to apply mktSetFilters before sampling <= 2 tiles, stop poisoning unreliable=true on empty page-1 scans, and allow single-witness outbid recovery within ordAdaptCeil; (3) anchor graduated Tier Learning ordLine ceiling to ~1.015x proven TL clearing price (unless fresh live book top is higher) and tighten ordFillPrice jitter to 0-0.5% so em-leg-fa (~660o, 1.55/O) & em-leg-holo (~575o, 1.54/O) stay above ORD_HIGH_EV_PPO=1.48; (4) switch ordFallbackBlocked & fishBlockWhy to non-escrow ordOrderFreeBal(sp) for parallel slots, raise preCapMinPpo floor 0.90->1.20, and raise night overflow wake to 4,650 when >= 2 core buy orders are open; (5) re-block em-leg-std while unowned E&M Legendary levels remain and remove em-leg-std from TL_WHITELIST.
 // v14.6.3: fixes for v14.6.2 (Dec 21 2026) - (freeze) the learned-vintage and quarantine maps were re-read + JSON-parsed from localStorage once per candidate copy inside dqsPlanBatch, which paint() runs through dqsEligSummary: ~98k localStorage reads per plan on a 66k-copy collection; both maps are now held in memory and re-read only after a write; (quick-sell) the site's Sell custom confirm posts /api/cards/sell {groups:[{key,id,qty,n}], spares:[]} (plain layout) or /api/market/sale {groups, spares, uids, mode, expect} (market layout) - the sell interlock only knew uids/picks, so every verified deep quick-sell on the plain layout was BLOCKED, and market-layout sales were never counted as confirmed; both shapes are now verified against the armed batch (allowed keys, qty <= selected, no spares/uids, quick mode only, never Zorin) and the sale reply counts as confirmation; DQS returns to result page 1 before matching each card (a previous card's page walk could leave a later page showing when the next card has the same name); vintage is learned only when the same-name Vintage row was seen and no same-name non-Vintage row was seen on any visited page, and only when every result page was visited. v14.6.2 improvements kept: page walking, learned-vintage set, 6 h quarantine, richer mismatch diagnostics.
@@ -253,7 +254,7 @@
       if (typeof window !== 'undefined' && window.__gdOpenerVersion) return String(window.__gdOpenerVersion);
       if (typeof GM_info !== 'undefined' && GM_info.script && GM_info.script.version) return String(GM_info.script.version);
     } catch (e) {}
-    return '14.6.5';
+    return '14.6.6';
   })();
   function fmtCheckTime(ts) {
     try { return new Date(ts).toLocaleTimeString('en-US', { timeZone: 'America/New_York', hour: 'numeric', minute: '2-digit' }); } catch (e) { return ''; }
@@ -6524,18 +6525,24 @@
     return Math.max(0, rb - Math.min(nlOvfSleep(), 4000));   // v14.5.0 (H1): decouple overflow per-buy budget from 4,500 hysteresis-off line
   }
   // ── v14.0.5: cap-pinned overflow rule ──
-  // Active only when regen >= 4,950 (of 5,000) AND the wallet is pure regen (balance - regen <= 0), and never during Nightly Rest.
-  const CAP_PINNED_REGEN = 4950, CAP_PINNED_FLOOR_MAX = 0.58, CAP_PINNED_FLOOR_MIN = 0.50;
+  // v14.6.6: turns ON at regen >= 4,850 (~7.5 min before the 5,000 cap) with at most OVF_NONREG_ALLOW non-regen dust, never during Nightly Rest,
+  // and LATCHES (S.capPinnedOn) until regen <= nlOvfSleep (4,500 day / 4,000 night), so a buy that drops regen below 4,850 keeps draining.
+  const CAP_PINNED_REGEN = 4850, CAP_PINNED_FLOOR_MAX = 0.58, CAP_PINNED_FLOOR_MIN = 0.50;
+  const CAP_PINNED_STEP2_REGEN = 4950, CAP_PINNED_STEP3_REGEN = 4980, CAP_PINNED_STEP2_FLOOR = 0.54;
+  const CAP_PINNED_STEP2_STUCK = 10 * 60e3, CAP_PINNED_STEP3_STUCK = 20 * 60e3;
   function capPinnedActive(now = Date.now()) {
     try {
-      if (restActive(now)) return false;
-      const b = balance(); if (b == null) return false;
-      const rb = regenBal(b); if (rb == null || !(rb >= CAP_PINNED_REGEN)) return false;
-      if (b - rb > OVF_NONREG_ALLOW) return false;   // v14.1.0: large non-regen balance present (<= 600o dust does not block cap-pinned)
-      return true;
+      const off = () => { S.capPinnedOn = false; return false; };
+      if (restActive(now)) return off();
+      const b = balance(); if (b == null) return off();
+      const rb = regenBal(b); if (rb == null) return off();
+      if (b - rb > OVF_NONREG_ALLOW) return off();   // v14.1.0: large non-regen balance present (<= 600o dust does not block cap-pinned)
+      if (rb <= nlOvfSleep(now)) return off();   // v14.6.6: drained to the overflow sleep line -> release the latch
+      if (rb >= CAP_PINNED_REGEN) S.capPinnedOn = true;   // v14.6.6: latch on
+      return !!S.capPinnedOn;   // v14.6.6: hysteresis - stays on between the sleep line and 4,850
     } catch (_) { return false; }
   }
-  // v14.0.4 relaxed floor, capped at 0.58 when pinned; never below 0.50 unless Night Learning's cap emergency (L2/L3, regen >= 4,850) allows 0.40
+  // v14.0.4 relaxed floor, capped at 0.58 when pinned (v14.6.6: steps 0.58 -> 0.54 -> 0.50); never below 0.50 unless Night Learning's cap emergency (L2/L3, regen >= 4,850) allows 0.40
   function capPinnedFloor(now = Date.now()) {
     const base = Math.max(nlOvfHardMin(now), ovfDynamicFloor(now));
     try {
@@ -6544,7 +6551,12 @@
       let emerg = false;
       if (a.active && a.emergency) { const rb = regenBal(balance()); emerg = rb != null && rb >= NL_EMERG_REGEN; }
       const lo = emerg ? NL_EMERG_FLOOR : CAP_PINNED_FLOOR_MIN;
-      const f = Math.max(lo, Math.min(base, CAP_PINNED_FLOOR_MAX));
+      // v14.6.6: progressive cap-pinned ceiling 0.58 -> 0.54 -> 0.50 by regen level or time stuck (was always min(base, 0.58) with base >= 0.65)
+      const rb2 = regenBal(balance()), stuck = ovfStuckMs(now);
+      let stepCap = CAP_PINNED_FLOOR_MAX;
+      if ((rb2 != null && rb2 >= CAP_PINNED_STEP2_REGEN) || stuck >= CAP_PINNED_STEP2_STUCK) stepCap = CAP_PINNED_STEP2_FLOOR;
+      if ((rb2 != null && rb2 >= CAP_PINNED_STEP3_REGEN) || stuck >= CAP_PINNED_STEP3_STUCK) stepCap = CAP_PINNED_FLOOR_MIN;
+      const f = Math.max(lo, Math.min(base, stepCap));
       return Math.round(f * 100) / 100;
     } catch (_) { return base; }
   }
@@ -6553,7 +6565,7 @@
     try {
       if (!capPinnedActive(now)) return '';
       const rs = ordReserveOverflow(), b = capPinnedBudget();
-      return ' | cap-pinned ACTIVE (regen >= ' + CAP_PINNED_REGEN + ', pure regen): per-buy budget ' + (b != null ? Math.round(b).toLocaleString() : '?') + 'o (regen - largest single open order ' + (rs != null ? Math.round(rs).toLocaleString() : '?') + 'o), floor ' + capPinnedFloor(now).toFixed(2) + ' pts/o, unfilled-order reserve skipped';
+      return ' | cap-pinned ACTIVE (latched from regen >= ' + CAP_PINNED_REGEN + ' until <= ' + Math.round(nlOvfSleep(now)).toLocaleString() + ', <= ' + OVF_NONREG_ALLOW + 'o non-regen): per-buy budget ' + (b != null ? Math.round(b).toLocaleString() : '?') + 'o (regen - largest single open order ' + (rs != null ? Math.round(rs).toLocaleString() : '?') + 'o), floor ' + capPinnedFloor(now).toFixed(2) + ' pts/o, unfilled-order reserve skipped';
     } catch (_) { return ''; }
   }
   function overflowRelaxOk(price, now = Date.now()) {
@@ -6951,7 +6963,7 @@
     const d = mktDay();
     if (d.fails >= 3 && now - (d.failAt || 0) >= 60 * 60e3) { d.fails = 0; mktDaySave(); mktNote('Exchange visits back on after a 1 h pause'); }   // v12.5
     if (d.fails >= 3 || d.n >= MKT_DAY_BUYS || d.orbs >= MKT_DAY_ORBS) { S.mktNextAt = now + 60 * 60e3; if (armed) tgtDisarm('daily Exchange limit reached'); return 0; }
-    if (!(armed && S.tgt && S.tgt.wake)) { if (!capSweepMode() && !visitOk(now)) { S.mktNextAt = now + Math.max(60e3, hDelay(visitWaitMs(now), now)); return 0; } visitNote(now); }   // v12.5   // v12.6: not during the cap sweep
+    if (!(armed && S.tgt && S.tgt.wake)) { if (!capSweepMode() && !capPinnedActive(now) && !visitOk(now)) { S.mktNextAt = now + Math.max(60e3, hDelay(visitWaitMs(now), now)); return 0; } visitNote(now); }   // v12.5   // v12.6: not during the cap sweep   // v14.6.6: nor while cap-pinned
     S.mktNextAt = now + logNormMs((armed ? 9 : 13) * 60e3, 0.5, 4 * 60e3, 45 * 60e3);   // v14.5.0 (N4/S2): heavy-tailed Exchange cadence
     let bought = false, failed = '', tgtBuy = false;
     S.tgtSoftBuy = false;
@@ -6969,7 +6981,7 @@
       const armable = [];
       if (!(await mktFreshCollection())) { mktNote('skip: collection data stale'); if (armed) tgtSoftMiss('collection data stale'); return 0; }   // v14.5.0 (N3): once per visit, never per view
       const viewsAll = armed ? [[S.tgt.rarity, S.tgt.mods.includes('icon') ? 'Icon' : 'Any']] : sporadicOrder('mktViews', MKT_VIEWS);
-      const views = armed ? viewsAll : viewsAll.slice(0, Math.round(rnd(1, Math.min(3, viewsAll.length))));   // v14.5.0 (N4): browse 1-3 views per visit instead of always all 5
+      const views = armed || capPinnedActive(now) ? viewsAll : viewsAll.slice(0, Math.round(rnd(1, Math.min(3, viewsAll.length))));   // v14.5.0 (N4): browse 1-3 views per visit instead of always all 5   // v14.6.6: cap-pinned drains scan every view
       for (const [rar, ver] of views) {
         const t0 = Date.now();
         await mktSetFilters(rar, ver);
@@ -7079,6 +7091,11 @@
       if (failed) { const dd = mktDay(); dd.fails = (dd.fails || 0) + 1; dd.failAt = Date.now(); mktDaySave(); mktNote('visit failed: ' + failed + (dd.fails >= 3 ? ' — Exchange paused 1 h' : '')); }
       if (tgtBuy && !bought && S.tgt) { if (S.tgtSoftBuy) tgtSoftMiss('the price moved while buying'); else tgtDisarm('the buy did not go through'); }   // v10.5: never keep saving after a refused/odd buy
       if (bought && marketCandidates().length) S.mktNextAt = Date.now() + logNormMs(12 * 60e3, 0.5, 4 * 60e3, 35 * 60e3);
+      try {   // v14.6.6: fast drain cadence while cap-pinned / still draining above the overflow sleep line
+        const nowEnd = Date.now();
+        if (bought && (overflowRelaxActive(nowEnd) || capPinnedActive(nowEnd))) S.mktNextAt = nowEnd + rnd(60e3, 120e3);   // buy landed, still > sleep line: follow up in 1-2 min
+        else if (!bought && capPinnedActive(nowEnd)) S.mktNextAt = nowEnd + rnd(120e3, 240e3);   // nothing bought while cap-pinned: retry in 2-4 min
+      } catch (_) {}
       try { await closeMktDialogs(); } catch (_) {}
       await sleep(rnd(800, 2000));
       await maybeGoHome();   // v14.5.0 (S3/N4)
@@ -9234,9 +9251,18 @@
     }
     const cands = ordBookCands(sp);
     if (!cands.length) return;
-    let okReads = 0;
+    let okReads = 0, probeBackTo = null;   // v14.6.6: section to restore after the probe (Orders tab hides the Exchange tiles)
     try {
       if (location.pathname.startsWith('/market')) {
+        try {   // v14.6.6: the open-order probe runs right after the Orders tab read, where no Exchange tiles are rendered -> every probe read 0 books
+          const exSeg = byText(document, 'button[aria-pressed]', /^Exchange$/);
+          if (exSeg && !pressed(exSeg)) {
+            probeBackTo = $$('button[aria-pressed]').find((b) => b !== exSeg && pressed(b) && /^(Orders|Auctions)$/.test(txt(b))) || null;
+            await pause(400, 900); await hpress(exSeg);
+            await waitFor(() => pressed(exSeg) && $$('main button article[data-key]').length > 0, 6000);
+            await sleep(rnd(600, 1200));
+          }
+        } catch (_) {}
         const spMods = sp.combo ? sp.combo.split('+') : [];
         const scanMatched = () => $$('main button article[data-key]')
           .filter((a) => !a.closest('[role="dialog"]') && !a.closest('#' + HUD_ID))
@@ -9268,6 +9294,9 @@
         }
       }
     } catch (_) { try { await closeMktDialogs(); } catch (_) {} }
+    if (probeBackTo) {   // v14.6.6: go back to the Orders tab so the stale-cancel row lookup still sees the Buy orders list
+      try { await closeMktDialogs(); if (probeBackTo.isConnected && !pressed(probeBackTo)) { await pause(300, 700); await hpress(probeBackTo); await sleep(rnd(600, 1200)); } } catch (_) {}
+    }
     if (prev && prev.unreliable) {   // v14.6.4: never poison outbid recovery because page 1 had no matching tile
       mem[sp.id] = { ...prev, unreliable: false };
       try { localStorage.setItem(ORD_BOOK_LS, JSON.stringify(mem)); } catch (_) {}
