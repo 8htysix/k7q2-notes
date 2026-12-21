@@ -1,7 +1,8 @@
 // ==UserScript==
 // @name         GD Gacha - Auto Opener (Points + Signed)
 // @namespace    http://tampermonkey.net/
-// @version      14.6.8
+// @version      14.6.9
+// v14.6.9: Deep Quick-Sell confirm fix (Dec 21 2026) - the site's Sell custom confirm is now a plain "Sell N cards for X?" alertdialog (Cancel / Sell) with no "Quick sell" choice; the sell method is picked per row with How = Sell now / List, and with Market on the confirm posts /api/market/sale mode "best" (buy orders first, the rest quick sold). DQS no longer requires a "Quick sell" control: it accepts the plain confirm only when every picked row was verified Sell now and none shows List, the dialog title is "Sell <selected count> card(s) for ...?", confirm is plain Sell, there is no Trade in / Sell duplicates / Sell all / buy-order / List text, and the action-bar split shows 0 to buy orders whenever the Market split layout is used; the network guard lets that verified batch through only as mode quick, or mode best with expect.orders 0 copies and 0 orbs. The old "Quick sell" control is still accepted. Zorin, Paid Packs OFF, auction cap and zero extra API calls unchanged.
 // v14.6.8: /market "Go to the Home page to open packs" deadlock fix (Dec 21 2026) - maybeGoHome() always returns Home after an Exchange visit (it used to stay on /market ~when the next visit was < 15 min away or 20% of the time, clearing S.mktAway so step() waited 10 min for the watchdog); startup/reload while on /market goes back Home by itself ~4 s after load; Deep Quick-Sell no longer clears S.mktAway when returning Home failed; watchdog recovers "Go to the Home page" / "Going back to Home" after 2 min (other stuck statuses keep 10 min). Zero extra API calls; all safety bans unchanged.
 // v14.6.7: leg-icon winning-bid self-cancel fix (Dec 21 2026) - ordStalePick's 'priced under the fill line' cancel no longer fires when a fresh book top exists and our bid is already >= that top (live 2:53 PM ET: leg-icon 2,745 > live top 2,323 was cancelled as an 'outbid recovery' because the pre-cap step-up target 2,865 had raised ordFillPrice). Real outbids (our bid < top) and the no-fresh-book case are unchanged; pre-cap step-up logic untouched. Zero extra API calls.
 // v14.6.6: cap-pinned overflow drain fix (Dec 21 2026) - (1) cap-pinned now turns ON at regen >= 4,850 (was 4,950) and LATCHES (S.capPinnedOn) until regen <= the overflow sleep line (4,500 day / 4,000 night), rest, or non-regen > 600o, so one 300o Exchange buy (5,000 -> 4,700) no longer snaps the floor back to 0.65 and bounces back to 5,000; (2) cap-pinned floor now really steps down 0.58 -> 0.54 (regen >= 4,950 or stuck >= 10 min) -> 0.50 (regen >= 4,980 or stuck >= 20 min), Night Learning 0.40 emergency kept; (3) while cap-pinned maybeMarket scans ALL Exchange views, is not blocked by the hourly visit cap, re-checks in 1-2 min after a buy while still draining, and retries in 2-4 min when nothing passed; (4) ordBookProbe: the open-order book probe ran while the Orders tab was showing, where no Exchange tiles exist, so all 20 book checks today read 0 books and outbid detection never had a fresh top (outbid recovered 0); the probe now switches to the Exchange tab, reads the book, and returns to the Orders tab before any stale cancel.
@@ -256,7 +257,7 @@
       if (typeof window !== 'undefined' && window.__gdOpenerVersion) return String(window.__gdOpenerVersion);
       if (typeof GM_info !== 'undefined' && GM_info.script && GM_info.script.version) return String(GM_info.script.version);
     } catch (e) {}
-    return '14.6.8';
+    return '14.6.9';
   })();
   function fmtCheckTime(ts) {
     try { return new Date(ts).toLocaleTimeString('en-US', { timeZone: 'America/New_York', hour: 'numeric', minute: '2-digit' }); } catch (e) { return ''; }
@@ -411,6 +412,10 @@
   }
 
   // v14.6.3: a Sell custom batch body is verified when it sells only armed level keys, 1..maxCopies copies in total, no spares / loose uids, and never Zorin
+  // v14.6.9: a mode "best" market sale may go through only when its own expectation says nothing goes to buy orders
+  function dqsBestNoOrders(b) {
+    try { const o = b && b.expect && b.expect.orders; if (!o || typeof o !== 'object') return false; return Number(o.qty) === 0 && Number(o.total) === 0; } catch (_) { return false; }
+  }
   function dqsArmGroupsOk(b, arm) {
     try {
       if (!b || !arm || !Array.isArray(b.groups) || !b.groups.length) return false;
@@ -461,7 +466,8 @@
       let ok = false;
       try {
         const b = JSON.parse(typeof init?.body === 'string' ? init.body : '');
-        ok = Date.now() < S.sellArm.until && !!b && typeof b === 'object' && b.mode === 'quick' && dqsArmGroupsOk(b, S.sellArm);
+        const modeOk = !!b && (b.mode === 'quick' || (b.mode === 'best' && S.sellArm.allowBest === true && dqsBestNoOrders(b)));   // v14.6.9: verified plain confirm, nothing to buy orders
+        ok = Date.now() < S.sellArm.until && !!b && typeof b === 'object' && modeOk && dqsArmGroupsOk(b, S.sellArm);
       } catch (_) {}
       if (!ok) { warn('BLOCKED a market sale request that is not the verified deep quick-sell batch'); S.sellBlocked = true; return Promise.reject(new TypeError('blocked by GD Opener safety check')); }
     }
@@ -4395,6 +4401,34 @@
     } catch (_) { return false; }
   }
 
+  // v14.6.9: decide whether the Sell custom confirm dialog is the verified quick-sell path.
+  // t = { dialogText, title, labels:[button labels in the dialog], hasQsChoice, rowsSellNow, listPressed, splitText, selectedCopies }
+  function dqsConfirmCheck(t) {
+    const no = (why) => ({ ok: false, why, plain: false, noOrders: false });
+    const norm = (x) => String(x || '').replace(/\s+/g, ' ').trim();
+    const dtxt = norm(t.dialogText);
+    const labels = (t.labels || []).map(norm);
+    if (/trade[- ]?in/i.test(dtxt) || labels.some((l) => /trade/i.test(l))) return no('confirm dialog is a Trade-in');
+    if (/sell duplicates|sell all\b/i.test(dtxt) || labels.some((l) => /^Sell (duplicates|all)\b/i.test(l))) return no('confirm dialog is Sell duplicates / Sell all');
+    if (t.hasQsChoice) return { ok: true, why: 'old Quick sell control present', plain: false, noOrders: false };   // old dialog (may offer "Sell to buy order"): unchanged, Quick sell gets selected
+    if (/buy orders?/i.test(dtxt) || labels.some((l) => /buy orders?/i.test(l))) return no('confirm dialog mentions buy orders');
+    if (/\bList\s+[\d,]+/.test(dtxt)) return no('confirm dialog lists cards for sale (List)');
+    if (!t.rowsSellNow) return no('not every picked row was verified Sell now');
+    if (t.listPressed) return no('a picked row is set to List');
+    const title = norm(t.title);
+    const m = /(?:^|\s)Sell\s+([\d,]+)\s+cards?\s+for\b/i.exec(title);
+    if (!m) return no('confirm title is not "Sell N cards for ...?"');
+    const n = Number(m[1].replace(/,/g, ''));
+    if (!(n > 0) || n !== Number(t.selectedCopies)) return no('confirm count ' + n + ' differs from the ' + t.selectedCopies + ' picked copies');
+    if (!labels.some((l) => /^Sell(\s+[\d,]+)?$/i.test(l))) return no('no plain Sell confirm button');
+    const sp = norm(t.splitText);
+    const market = /Sell\s+[\d,]+\s+for\b/i.test(sp);   // Market split layout: action bar reads "Sell N for <orbs>"
+    const om = /([\d,]+)\s+to buy orders/i.exec(sp);
+    if (market && !om) return no('Market sell layout but the buy-order split could not be read');
+    if (om && Number(om[1].replace(/,/g, '')) > 0) return no(om[1] + ' picked copies would go to buy orders');
+    return { ok: true, why: 'plain Sell confirm, Sell now rows' + (om ? ', 0 to buy orders' : ''), plain: true, noOrders: !!om };
+  }
+
   // Pure UI-driven execution of a verified deep-spare quick-sell batch via Collection -> Sell -> Sell custom.
   async function dqsExecuteBatch(plan) {
     if (!plan || !plan.rows || !plan.rows.length || !(plan.copies > 0)) return { ok: false, why: 'empty plan', sold: 0, amount: 0 };
@@ -4587,7 +4621,8 @@
         selectedCopies += curQty;
         selectedOrbs += Math.round(item.orbs * frac);
         selectedLoss += item.loss * frac;
-        selectedRows.push({ item, qty: curQty });
+        { const hg = matched.el.querySelector('[role="group"][aria-label="How"]'); const sn = hg ? byText(hg, 'button', /^Sell now$/i) : null;
+          selectedRows.push({ item, qty: curQty, el: matched.el, how: !hg ? 'none' : (sn && sn.getAttribute('aria-pressed') === 'true' ? 'now' : 'other') }); }   // v14.6.9: remember the row's How choice
         for (const u of item.uids.slice(0, curQty)) if (typeof u === 'string' && !u.startsWith('h:')) allowedUids.add(u);
         for (const u of (item.realUids || [])) if (typeof u === 'string' && !u.startsWith('h:')) allowedUids.add(u);
         allowedKeys.add(item.key);
@@ -4609,12 +4644,32 @@
       if (!dlg) return { ok: false, why: 'confirm modal did not open', sold: 0, amount: 0 };
 
       const qsChoice = byText(dlg, 'button, [role="radio"], [role="tab"], label', /^Quick sell$/i);
-      if (!qsChoice) return { ok: false, why: 'quick sell option missing', sold: 0, amount: 0 };   // v14.5.0 (N8a)
-      await pause(180, 380);
-      await hpress(qsChoice);
-      await sleep(rnd(150, 300));
-      const qsSel = qsChoice.getAttribute('aria-checked') === 'true' || qsChoice.getAttribute('aria-pressed') === 'true' || qsChoice.getAttribute('aria-selected') === 'true' || (qsChoice.querySelector && !!qsChoice.querySelector('input:checked')) || /active|selected|checked/i.test(String(qsChoice.className || ''));
-      if (!qsSel) return { ok: false, why: 'quick sell option not selected', sold: 0, amount: 0 };   // v14.5.0 (N8a)
+      let dqsAllowBest = false;   // v14.6.9: plain confirm verified as a 0-to-buy-orders Market sale
+      if (qsChoice) {   // old dialog with a "Quick sell" choice: unchanged v14.5.0 (N8a) path
+        await pause(180, 380);
+        await hpress(qsChoice);
+        await sleep(rnd(150, 300));
+        const qsSel = qsChoice.getAttribute('aria-checked') === 'true' || qsChoice.getAttribute('aria-pressed') === 'true' || qsChoice.getAttribute('aria-selected') === 'true' || (qsChoice.querySelector && !!qsChoice.querySelector('input:checked')) || /active|selected|checked/i.test(String(qsChoice.className || ''));
+        if (!qsSel) return { ok: false, why: 'quick sell option not selected', sold: 0, amount: 0 };   // v14.5.0 (N8a)
+      }
+      { // v14.6.9: the current site confirm is a plain "Sell N cards for X?" dialog; verify it is the quick-sell path before Sell.
+        const idEl = dlg.querySelector('[id]');
+        const titleEl = idEl && /^Sell\b/i.test(txt(idEl)) ? idEl : null;
+        const labels = $$('button', dlg).map((b) => txt(b));
+        const rowsSellNow = selectedRows.length > 0 && selectedRows.every((r) => r.how === 'now' || r.how === 'none');
+        const listPressed = selectedRows.some((r) => { try { if (!r.el || r.el.isConnected === false) return false; const hg = r.el.querySelector('[role="group"][aria-label="How"]'); const lb = hg && byText(hg, 'button', /^List$/i); return !!(lb && lb.getAttribute('aria-pressed') === 'true'); } catch (_) { return true; } });
+        let splitText = '';
+        try {
+          const bar = $$('button').find((x) => /^Sell\s+(\d[\d,]*\s+)?for\b/i.test(txt(x)) && !x.closest('[role="alertdialog"], [role="dialog"]'));
+          let box = bar ? bar.parentElement : null;
+          for (let k = 0; box && k < 3 && !/for\b/i.test(flat(box)); k++) box = box.parentElement;
+          if (box && box.parentElement && !/to buy orders/i.test(flat(box)) && /to buy orders/i.test(flat(box.parentElement)) && !box.parentElement.closest('[role="table"]')) box = box.parentElement;
+          splitText = box ? flat(box) : '';
+        } catch (_) { splitText = ''; }
+        const chk = dqsConfirmCheck({ dialogText: flat(dlg), title: titleEl ? txt(titleEl) : flat(dlg), labels, hasQsChoice: !!qsChoice, rowsSellNow, listPressed, splitText, selectedCopies });
+        if (!chk.ok) return { ok: false, why: 'quick sell option missing (' + chk.why + ')', sold: 0, amount: 0 };   // v14.6.9: still fails closed
+        dqsAllowBest = !!chk.noOrders;
+      }
 
       const confirmBtn = await waitFor(() => {
         const b = byText(dlg, 'button', /^Sell(\s+[\d,]+)?$/i);
@@ -4626,7 +4681,7 @@
       const seqBefore = S.sellSeq || 0;
       const snSeqBefore = S.sellNowSeq || 0;
       const balBefore = balance();
-      S.sellArm = { deep: true, until: Date.now() + 25000, maxCopies: selectedCopies, allowedUids, allowedKeys, allowedItems };
+      S.sellArm = { deep: true, until: Date.now() + 25000, maxCopies: selectedCopies, allowedUids, allowedKeys, allowedItems, allowBest: dqsAllowBest };   // v14.6.9
       await hpress(confirmBtn);
 
       await waitFor(() => (S.sellSeq || 0) > seqBefore || (S.sellNowSeq || 0) > snSeqBefore, 12000);
