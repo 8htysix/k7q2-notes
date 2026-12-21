@@ -1,7 +1,8 @@
 // ==UserScript==
 // @name         GD Gacha - Auto Opener (Points + Signed)
 // @namespace    http://tampermonkey.net/
-// @version      14.6.7
+// @version      14.6.8
+// v14.6.8: /market "Go to the Home page to open packs" deadlock fix (Dec 21 2026) - maybeGoHome() always returns Home after an Exchange visit (it used to stay on /market ~when the next visit was < 15 min away or 20% of the time, clearing S.mktAway so step() waited 10 min for the watchdog); startup/reload while on /market goes back Home by itself ~4 s after load; Deep Quick-Sell no longer clears S.mktAway when returning Home failed; watchdog recovers "Go to the Home page" / "Going back to Home" after 2 min (other stuck statuses keep 10 min). Zero extra API calls; all safety bans unchanged.
 // v14.6.7: leg-icon winning-bid self-cancel fix (Dec 21 2026) - ordStalePick's 'priced under the fill line' cancel no longer fires when a fresh book top exists and our bid is already >= that top (live 2:53 PM ET: leg-icon 2,745 > live top 2,323 was cancelled as an 'outbid recovery' because the pre-cap step-up target 2,865 had raised ordFillPrice). Real outbids (our bid < top) and the no-fresh-book case are unchanged; pre-cap step-up logic untouched. Zero extra API calls.
 // v14.6.6: cap-pinned overflow drain fix (Dec 21 2026) - (1) cap-pinned now turns ON at regen >= 4,850 (was 4,950) and LATCHES (S.capPinnedOn) until regen <= the overflow sleep line (4,500 day / 4,000 night), rest, or non-regen > 600o, so one 300o Exchange buy (5,000 -> 4,700) no longer snaps the floor back to 0.65 and bounces back to 5,000; (2) cap-pinned floor now really steps down 0.58 -> 0.54 (regen >= 4,950 or stuck >= 10 min) -> 0.50 (regen >= 4,980 or stuck >= 20 min), Night Learning 0.40 emergency kept; (3) while cap-pinned maybeMarket scans ALL Exchange views, is not blocked by the hourly visit cap, re-checks in 1-2 min after a buy while still draining, and retries in 2-4 min when nothing passed; (4) ordBookProbe: the open-order book probe ran while the Orders tab was showing, where no Exchange tiles exist, so all 20 book checks today read 0 books and outbid detection never had a fresh top (outbid recovered 0); the probe now switches to the Exchange tab, reads the book, and returns to the Orders tab before any stale cancel.
 // v14.6.5: Core-Order-First Flywheel & Brisk DQS (Dec 21 2026) - (A) move maybeDeepQuickSell() after maybeOrders() in step() and add dqsCoreOrdersPending() in dqsShouldRun() so missing affordable core buy orders (leg-icon, em-leg-fa, em-leg-holo) ALWAYS place before DQS opens Collection; (B) cap DQS sessions at 60 copies x 20 sessions/day (same 1,200/day cap) and tie-break within 0.05 pts/orb cost buckets by higher orbs/copy first so each DQS trip finishes in ~1-1.5 min; (C) replace stale v13.2.1 strict ordReserveStrict() abort in maybeOrders() confirm step with non-escrow ordReserveOverflow() (matching ordEval/ordOrderFreeBal), bypass the 15% random skip when affordable core orders are missing, and tighten follow-up placement cadence to 45-95s until all affordable core slots are filled. (D) ignore read-only /api/market/fill-quote (and quote/prices) POSTs in observe() so Sell custom stepper clicks stop spamming markCollectionStale('market') every 4s; (E) wait up to 8s for Collection's Sell button and handle already-open Sell custom mode so 'Sell menu button not found' stops failing; (F) add 6-min DQS pick-time budget (sells already-selected copies cleanly instead of timing out) + mark S.dqsBusy as longOp in wdTick so the 12-min watchdog never kills an active DQS batch mid-pick. (G) add lightweight in-memory Observer (24h) watch-and-learn telemetry + Observer Recommendations block in Copy Diag (outbid hit rate, core 3-slot uptime/re-place latency, DQS pace/aborts, SBO/Sniper/Overflow/Sweeper; throttled localStorage save). Zero extra API calls; all safety guards untouched.
@@ -255,7 +256,7 @@
       if (typeof window !== 'undefined' && window.__gdOpenerVersion) return String(window.__gdOpenerVersion);
       if (typeof GM_info !== 'undefined' && GM_info.script && GM_info.script.version) return String(GM_info.script.version);
     } catch (e) {}
-    return '14.6.7';
+    return '14.6.8';
   })();
   function fmtCheckTime(ts) {
     try { return new Date(ts).toLocaleTimeString('en-US', { timeZone: 'America/New_York', hour: 'numeric', minute: '2-digit' }); } catch (e) { return ''; }
@@ -338,6 +339,7 @@
   const SELL_FALLBACK = { rarities: { common: 2, uncommon: 4, rare: 15, epic: 50, legendary: 250, mythic: 1250, impossible: 25000 }, modifiers: { foil: 5, 'full-art': 6, icon: 9, special: 50, golden: 3 }, difficulties: { Easy: .3, Medium: .3, Hard: .6, Insane: .6 }, supremeModifiers: { foil: 4, 'full-art': 5, special: 5 } };
 
   // ───────────────────────── state (from the site's own responses) ─────────────────────────
+  const SCRIPT_T0 = Date.now(); let HOME_SEEN = false;   // v14.6.8: startup-off-Home recovery window
   const S = {
     packs: null, wallet: null, inFlight: 0, openSeq: 0, lastOpen: null, lastOpenAt: 0, pullLog: [], gone: new Map(),
     downUntil: 0, downMs: 0, downReason: '', slowUntil: 0, slowMs: 0, signedOut: false,
@@ -4688,7 +4690,7 @@
         if (clr && usable(clr)) await hpress(clr);
       } catch (_) {}
       try { await goHome(); } catch (_) {}
-      S.mktAway = false;
+      if (onHome()) S.mktAway = false;   // v14.6.8: if Home did not load, keep mktAway so step() goes back itself instead of stranding
       S.dqsBusy = false;
     }
   }
@@ -6865,10 +6867,10 @@
     if (ok) S.mktAway = false;
     return ok;
   }
-  // v14.5.0 (S3): skip redundant goHome() when next market visit is due within 15 min (or stay ~20% of the time)
+  // v14.6.8: always go back Home after an Exchange visit. v14.5.0 (S3) skipped goHome() when the next market visit was
+  // due within 15 min (or ~20% of the time) and cleared S.mktAway while still on /market, so step() sat on
+  // "Go to the Home page to open packs" until the watchdog fired 10 min later.
   async function maybeGoHome(now = Date.now()) {
-    const nextSoon = Math.min(S.ordNextAt || Infinity, S.mktNextAt || Infinity, S.aucNextAt || Infinity, S.tboNextAt || Infinity);
-    if (nextSoon - now < 15 * 60e3 || Math.random() < 0.20) { S.mktAway = false; return true; }
     return goHome();
   }
   async function closeMktDialogs() {
@@ -11971,7 +11973,14 @@
     // v9.5: Rules/TOS gate. Never ticked or clicked by the script; everything waits until you agree once on the site.
     if (agreeGate()) { S.agreeSeenAt = Date.now(); S.agreeHintAt = 0; return setStatus('Agree to Rules/TOS once: tick both boxes and press Continue in the site\'s Rules box. The opener never clicks it and is paused until then.', 'warn'), 3000; }
     if (S.agreeHintAt && Date.now() - S.agreeHintAt < 5 * 60e3) return setStatus('The site says you need to agree to its Rules/TOS — reload the page and accept once. The opener never clicks it.', 'warn'), 5000;
+    if (onHome()) HOME_SEEN = true;   // v14.6.8
     if (!onHome()) {
+      // v14.6.8: the page (re)loaded while on /market, /collection, ...: S.mktAway starts false, so go back Home ourselves
+      // ~4 s after load (nav links rendered), only while running and only if this page load has never been on Home.
+      if (!HOME_SEEN && !S.mktAway && cfg.running && Date.now() - SCRIPT_T0 < 60e3) {
+        if (Date.now() - SCRIPT_T0 < 4000) { setStatus('Going back to Home after the page loaded off Home…', 'work'); return 1000; }
+        setStatus('Going back to Home after the page loaded off Home…', 'work'); S.mktAway = true; await goHome(); return 1500;
+      }
       if (S.mktAway && cfg.running) { setStatus('Going back to Home after the Exchange…', 'work'); await goHome(); return 1500; }   // v10: we left Home ourselves, so we go back ourselves
       return setStatus('Go to the Home page to open packs', 'idle'), 3000;
     }
@@ -12251,7 +12260,8 @@
     if (w.inFlightSince && now - w.inFlightSince > 3 * 60e3) return { act: 'clear-inflight', why: 'an open request has not answered for ' + Math.round((now - w.inFlightSince) / 60e3) + ' min' };
     if (WD_STUCK_RE.test(s.status || '')) { if (!w.stuckSince) { w.stuckSince = now; w.stuckRecoveries = 0; } } else { w.stuckSince = 0; w.stuckRecoveries = 0; return none; }
     const d = now - w.stuckSince;
-    if (d < 10 * 60e3 || now - (w.lastRecoveryAt || 0) < 5 * 60e3) return none;
+    const stuckNeed = /Home/.test(s.status || '') ? 2 * 60e3 : 10 * 60e3;   // v14.6.8: off-Home statuses recover after 2 min
+    if (d < stuckNeed || now - (w.lastRecoveryAt || 0) < 5 * 60e3) return none;
     const why = 'stuck on "' + String(s.status).slice(0, 60) + '" for ' + Math.round(d / 60e3) + ' min';
     if (w.stuckRecoveries >= 2 && d > 30 * 60e3) return { act: 'reload', why };
     if (/site window/.test(s.status)) return { act: 'close-dialog', why };
