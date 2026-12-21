@@ -1,7 +1,8 @@
 // ==UserScript==
 // @name         GD Gacha - Auto Opener (Points + Signed)
 // @namespace    http://tampermonkey.net/
-// @version      14.6.11
+// @version      14.6.12
+// v14.6.12: Deep Quick-Sell buy-order skip & rollback + 60m bookTTL (Dec 21 2026) - (1) DQS skips any matched Sell custom row carrying the site "Buy order" tag before stepping + and quarantines it for 6h so DQS stops aborting on active buy orders and tripping the 45m circuit breaker; (2) belt-and-suspenders post-step live split check reads the action-bar "N to buy orders" count after stepping and rolls back via Fewer (or aborts fail-closed if rollback stalls) + quarantines the row if buy-order routing increased; (3) when every matched row in a batch is deferred for buy orders, cools down 3-6m without incrementing S.dqsFails so the next batch plans fresh spares; (4) relax ORD_BOOK_TTL 45m->60m per Observer 24h telemetry (0% outbid rate across 50 checks; leg-icon 15m pre-cap TTL unchanged) and make Observer bookTTL recommendation threshold dynamic. Zero extra API calls; all safety guards unchanged.
 // v14.6.11: main-thread freeze / lag & Deep Quick-Sell settle fix (Dec 21 2026) - (1) memoize ptsNow() (was scanning all 65k+ copies and sorting 17k+ print groups every 1 s in paint()), trophyAlerts() (65k+ scan every 3 s), tboOwnershipSets() (65k+ scan every 3 s via tboStatusShort()), and ordLegCatalog()/ordLegIconLeft()/ordSetSpecLeft()/ordSpecLeft() (was rescanning 328 KB S.contents dozens of times and calling localStorage.setItem(LEG_CAT_LS) every 3 s); (2) move paint()'s tboPlanCandidates() call off the synchronous 3 s UI timer via async cached uiTboTop(now), bucket dqsEligSummary() need/TTL (60 s), reuse ranked in paint(), and skip heavy paint() blocks while S.dqsBusy is active; (3) prune gdao:aucdemand:v1 (drops sales=0 and <2-bid UUID bloat: ~512 KB -> ~109 KB, -78%), debounce aucDemSave() (15 s dirty flush + pagehide flush instead of synchronous 512 KB localStorage.setItem on every market fetch), and remove dead legacy v1 keys (gdao:contents:v1, gdao:pullhist:v1) on boot; (4) Deep Quick-Sell search loop short-circuits !rows.length before reading document.body text, tracks pre-search row signature with a 6.5 s settle window + single mid-wait input/Enter retrigger if stale, and avoids quarantining a card when the search table never updated from the prior row. Zero extra API calls; all safety guards unchanged.
 // v14.6.10: set-aware order-book probe + single-witness book pricing (Dec 21 2026) - (1) ordBookProbe picked the first <= 2 Exchange tiles matching only rarity + version, so for the set-filtered tiers em-leg-holo / em-leg-fa it opened Legendary Holo / Full art tiles from other sets; ordBookIngest rightly ignores items outside the tier set, so those tiers kept books last written at 8:31 / 10:08 AM while the probe still counted the read as a book (Observer books=1) and outbid detection stayed blind (outbid recovered 0); the probe now keeps only tiles whose item is in ordBookCands(sp) (the same set test ingest uses), tries the rarity/version filter when no in-set tile is visible, opens up to 3 in-set tiles (was 2), and counts a read only when it updated this tier book; (2) ordFillPrice now also anchors to a fresh single-witness top (ordBookSingleTop, same source ordStalePick already trusts for thin tiers) within the tier adaptive ceiling, so new em-leg-holo / em-leg-fa orders are placed above a lone competing tier bid instead of under it (live: holo bids 606 vs single-witness 609, fa 670 vs 703), and a tier whose fresh single-witness top+1 is over the ceiling is treated as overbid by ordOverbid. Tier floors, ceilings, gates, FISH_MAX_OPEN 4, em-leg-std block, Safety guards (protected card, Paid Packs OFF, auction cap) and zero extra API calls unchanged.
 // v14.6.9: Deep Quick-Sell confirm fix (Dec 21 2026) - the site's Sell custom confirm is now a plain "Sell N cards for X?" alertdialog (Cancel / Sell) with no "Quick sell" choice; the sell method is picked per row with How = Sell now / List, and with Market on the confirm posts /api/market/sale mode "best" (buy orders first, the rest quick sold). DQS no longer requires a "Quick sell" control: it accepts the plain confirm only when every picked row was verified Sell now and none shows List, the dialog title is "Sell <selected count> card(s) for ...?", confirm is plain Sell, there is no Trade in / Sell duplicates / Sell all / buy-order / List text, and the action-bar split shows 0 to buy orders whenever the Market split layout is used; the network guard lets that verified batch through only as mode quick, or mode best with expect.orders 0 copies and 0 orbs. The old "Quick sell" control is still accepted. Zorin, Paid Packs OFF, auction cap and zero extra API calls unchanged.
@@ -259,7 +260,7 @@
       if (typeof window !== 'undefined' && window.__gdOpenerVersion) return String(window.__gdOpenerVersion);
       if (typeof GM_info !== 'undefined' && GM_info.script && GM_info.script.version) return String(GM_info.script.version);
     } catch (e) {}
-    return '14.6.11';
+    return '14.6.12';
   })();
   function fmtCheckTime(ts) {
     try { return new Date(ts).toLocaleTimeString('en-US', { timeZone: 'America/New_York', hour: 'numeric', minute: '2-digit' }); } catch (e) { return ''; }
@@ -4409,6 +4410,31 @@
     } catch (_) { return false; }
   }
 
+  // v14.6.12: detect the site per-row "Buy order" badge (<span>Buy order</span>) without false-matching a card name inside <button><b>.
+  function dqsRowHasBuyOrder(el) {
+    if (!el || !el.querySelectorAll) return false;
+    for (const sp of el.querySelectorAll('span')) {
+      if (sp.closest && sp.closest('button')) continue;
+      if (/^Buy orders?$/i.test(txt(sp))) return true;
+    }
+    return false;
+  }
+  // v14.6.12: read the Sell custom action-bar split summary text ("N to buy orders · ...").
+  function dqsReadSplitText() {
+    try {
+      const bar = $$('button').find((x) => /^Sell\s+(\d[\d,]*\s+)?for\b/i.test(txt(x)) && !x.closest('[role="alertdialog"], [role="dialog"]'));
+      let box = bar ? bar.parentElement : null;
+      for (let k = 0; box && k < 3 && !/for\b/i.test(flat(box)); k++) box = box.parentElement;
+      if (box && box.parentElement && !/to buy orders/i.test(flat(box)) && /to buy orders/i.test(flat(box.parentElement)) && !box.parentElement.closest('[role="table"]')) box = box.parentElement;
+      return box ? flat(box) : '';
+    } catch (_) { return ''; }
+  }
+  function dqsReadToBuyOrders() {
+    const sp = dqsReadSplitText();
+    const om = /([\d,]+)\s+to buy orders/i.exec(sp);
+    return om ? Number(om[1].replace(/,/g, '')) : null;
+  }
+
   // v14.6.9: decide whether the Sell custom confirm dialog is the verified quick-sell path.
   // t = { dialogText, title, labels:[button labels in the dialog], hasQsChoice, rowsSellNow, listPressed, splitText, selectedCopies }
   function dqsConfirmCheck(t) {
@@ -4523,7 +4549,8 @@
       };
 
       let noMatchStreak = 0;
-      let mismatchStreak = 0, mismatchTotal = 0;   // v14.1.1 consecutive-mismatch circuit breaker
+      let mismatchStreak = 0, mismatchTotal = 0;
+      let boSkipped = 0;   // v14.6.12: rows deferred because they have active buy orders   // v14.1.1 consecutive-mismatch circuit breaker
       let pickingRetried = false;
       const DQS_PICK_BUDGET_MS = 6 * 60e3;   // v14.6.5: finish picking within 6 min and sell what is already selected (well inside watchdog)
       const pickStartedAt = Date.now();
@@ -4622,6 +4649,14 @@
         const safeQty = Math.min(item.qty, matched.domOwned - 1);
         if (!(safeQty > 0)) continue;
 
+        // v14.6.12: skip rows marked with the site "Buy order" badge before clicking + and quarantine for 6h
+        if (dqsRowHasBuyOrder(matched.el)) {
+          boSkipped++;
+          try { dqsQuarAdd(item.rowKey); } catch (_) {}
+          log('deep quick-sell: skipping ' + item.name + ' (active Buy order on row — deferred)');
+          continue;
+        }
+
         const howGroup = matched.el.querySelector('[role="group"][aria-label="How"]');
         if (howGroup) {
           const sellNowBtn = byText(howGroup, 'button', /^Sell now$/i);
@@ -4636,6 +4671,7 @@
           }
         }
 
+        const splitBefore = dqsReadToBuyOrders();   // v14.6.12
         let curQty = Number(txt(matched.outEl).replace(/[^\d]/g, '')) || 0;
         let stepFails = 0;
         while (curQty < safeQty && stepFails < 4) {
@@ -4647,6 +4683,28 @@
           if (nextQty > curQty) { curQty = nextQty; stepFails = 0; } else { stepFails++; await sleep(150); }
         }
         if (curQty <= 0) continue;
+        // v14.6.12: belt-and-suspenders live split check — if stepping + routed copies to buy orders, roll back via Fewer
+        await sleep(rnd(120, 220));
+        const splitAfter = dqsReadToBuyOrders();
+        if (splitAfter != null && splitAfter > (splitBefore || 0)) {
+          boSkipped++;
+          try { dqsQuarAdd(item.rowKey); } catch (_) {}
+          const stepperFewer = matched.el.querySelector('button[aria-label="Fewer"]');
+          let undoFails = 0;
+          while (curQty > 0 && undoFails < 6 && stepperFewer && !stepperFewer.disabled) {
+            passGuard();
+            await hpress(stepperFewer);
+            await sleep(rnd(80, 160));
+            const nextQty = Number(txt(matched.outEl).replace(/[^\d]/g, '')) || 0;
+            if (nextQty < curQty) { curQty = nextQty; undoFails = 0; } else { undoFails++; await sleep(150); }
+          }
+          if (curQty > 0) {
+            warn('deep quick-sell: could not roll back buy-order row ' + item.name + ' (still ' + curQty + ' picked) — aborting batch');
+            return { ok: false, why: 'could not roll back buy-order row (' + item.name + ')', sold: 0, amount: 0 };
+          }
+          warn('deep quick-sell: rolled back ' + item.name + ' (' + splitAfter + ' to buy orders — deferred)');
+          continue;
+        }
         const frac = curQty / item.qty;
         selectedCopies += curQty;
         selectedOrbs += Math.round(item.orbs * frac);
@@ -4659,7 +4717,10 @@
         if (item.item) allowedItems.add(item.item);
       }
 
-      if (selectedCopies <= 0) return { ok: false, why: 'no rows matched safely', sold: 0, amount: 0 };
+      if (selectedCopies <= 0) {
+        if (boSkipped > 0) return { ok: false, why: 'all matched rows had active buy orders (' + boSkipped + ' deferred)', sold: 0, amount: 0, boDeferred: true };
+        return { ok: false, why: 'no rows matched safely', sold: 0, amount: 0 };
+      }
 
       const actionSellBtn = await waitFor(() => {
         const b = $$('button').find((x) => /^Sell\s+(\d[\d,]*\s+)?for\b/i.test(txt(x)) && !x.disabled);
@@ -4688,14 +4749,7 @@
         const labels = $$('button', dlg).map((b) => txt(b));
         const rowsSellNow = selectedRows.length > 0 && selectedRows.every((r) => r.how === 'now' || r.how === 'none');
         const listPressed = selectedRows.some((r) => { try { if (!r.el || r.el.isConnected === false) return false; const hg = r.el.querySelector('[role="group"][aria-label="How"]'); const lb = hg && byText(hg, 'button', /^List$/i); return !!(lb && lb.getAttribute('aria-pressed') === 'true'); } catch (_) { return true; } });
-        let splitText = '';
-        try {
-          const bar = $$('button').find((x) => /^Sell\s+(\d[\d,]*\s+)?for\b/i.test(txt(x)) && !x.closest('[role="alertdialog"], [role="dialog"]'));
-          let box = bar ? bar.parentElement : null;
-          for (let k = 0; box && k < 3 && !/for\b/i.test(flat(box)); k++) box = box.parentElement;
-          if (box && box.parentElement && !/to buy orders/i.test(flat(box)) && /to buy orders/i.test(flat(box.parentElement)) && !box.parentElement.closest('[role="table"]')) box = box.parentElement;
-          splitText = box ? flat(box) : '';
-        } catch (_) { splitText = ''; }
+        const splitText = dqsReadSplitText();
         const chk = dqsConfirmCheck({ dialogText: flat(dlg), title: titleEl ? txt(titleEl) : flat(dlg), labels, hasQsChoice: !!qsChoice, rowsSellNow, listPressed, splitText, selectedCopies });
         if (!chk.ok) return { ok: false, why: 'quick sell option missing (' + chk.why + ')', sold: 0, amount: 0 };   // v14.6.9: still fails closed
         dqsAllowBest = !!chk.noOrders;
@@ -4801,6 +4855,12 @@
       }
       paint();
       return rnd(1200, 2400);
+    }
+    if (res && res.boDeferred) {
+      log('deep quick-sell deferred: ' + res.why + ' — cooling down 3-6m for fresh spares');
+      S.dqsCooldownUntil = Date.now() + rnd(3 * 60e3, 6 * 60e3);
+      paint();
+      return rnd(2000, 4000);
     }
     S.dqsFails = (S.dqsFails || 0) + 1;
     warn('deep quick-sell failed (' + S.dqsFails + '/' + DQS_CB_MAX_FAILS + '): ' + res.why);
@@ -9132,7 +9192,7 @@
   const ORD_SUPER_FAST_MS = 15 * 60e3, ORD_LINE_SUPER_DN = 0.985;   // v14.2.0: gentler fast-fill step-down -1.5% (was -3% = -93o on leg-icon)
   const ORD_LINE_DN = 0.9925;   // v14.2.0: -0.75% on 15-25m fills (was -1.5%); never walks below live book top+1
   const ORD_FILL_DEFAULT = { 'leg-icon': 2700, 'em-leg-golden': 420, 'em-leg-holo': 525, 'em-leg-fa': 625, 'em-myth-holo': 2250, 'em-myth-fa': 2675, 'em-leg-std': 155, 'em-myth-std': 801, 'hi-myth-std': 801, 'hi-leg-std': 205, 'epic-icon': 610, 'leg-std': 346, 'myth-std': 1510, 'leg-holo': 1510, 'leg-fa': 1550, 'myth-fa': 5900, 'myth-holo': 5400 };   // v13.2.0
-  const ORD_BOOK_LS = 'gdao:ordbook:v1', ORD_BOOK_TTL = 45 * 60e3, ORD_SEEN_LS = 'gdao:ordseen:v1', ORD_CANCEL_DAY_MAX = 18, ORD_REAL_K = 0.8;   // v14.2.0: 45m book TTL, 18 cancels/day (>=8m spacing)
+  const ORD_BOOK_LS = 'gdao:ordbook:v1', ORD_BOOK_TTL = 60 * 60e3, ORD_SEEN_LS = 'gdao:ordseen:v1', ORD_CANCEL_DAY_MAX = 18, ORD_REAL_K = 0.8;   // v14.6.12: 60m book TTL (Observer 0% outbids; leg-icon 15m pre-cap TTL unchanged), 18 cancels/day (>=8m spacing)
   function ordSpecGraduated(sp) { try { return !!(sp && tierLearnOn() && TL_WHITELIST.includes(sp.id) && tlTier(sp.id).status === 'consistent'); } catch (_) { return false; } }
   const ordFee = (p) => Math.max(1, Math.floor(p * 0.02));
   function ordQuickFloor(sp) {   // smallest price whose seller net beats quick-sell for the best-paying difficulty in sp.set
@@ -12724,8 +12784,9 @@
       };
 
       const recs = [];
-      if (bk.length >= 4 && hitPct >= 35) recs.push('tighten bookTTL (45m->25m; outbid hit ' + hitPct + '%)');
-      else if (bk.length >= 10 && hitPct < 5) recs.push('relax bookTTL (45m->60m; outbid hit ' + hitPct + '%)');
+      const ttlM = Math.round(ORD_BOOK_TTL / 60e3);
+      if (bk.length >= 4 && hitPct >= 35 && ttlM > 25) recs.push('tighten bookTTL (' + ttlM + 'm->' + Math.max(25, ttlM - 20) + 'm; outbid hit ' + hitPct + '%)');
+      else if (bk.length >= 10 && hitPct < 5 && ttlM < 60) recs.push('relax bookTTL (' + ttlM + 'm->60m; outbid hit ' + hitPct + '%)');
       if (upPct != null && sl.length >= 6 && upPct < 70) recs.push('speed up core re-place (3-slot uptime ' + upPct + '%)');
       if (dqFail.length > dqOk.length && dq.length >= 2) recs.push('inspect DQS aborts' + topFail);
       else if (dqOk.length >= 2 && dqDurS > 240) recs.push('trim DQS batch (60->40; avg ' + dqDurS + 's)');
