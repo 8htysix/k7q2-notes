@@ -1,7 +1,8 @@
 // ==UserScript==
 // @name         GD Gacha - Auto Opener (Points + Signed)
 // @namespace    http://tampermonkey.net/
-// @version      14.6.9
+// @version      14.6.10
+// v14.6.10: set-aware order-book probe + single-witness book pricing (Dec 21 2026) - (1) ordBookProbe picked the first <= 2 Exchange tiles matching only rarity + version, so for the set-filtered tiers em-leg-holo / em-leg-fa it opened Legendary Holo / Full art tiles from other sets; ordBookIngest rightly ignores items outside the tier set, so those tiers kept books last written at 8:31 / 10:08 AM while the probe still counted the read as a book (Observer books=1) and outbid detection stayed blind (outbid recovered 0); the probe now keeps only tiles whose item is in ordBookCands(sp) (the same set test ingest uses), tries the rarity/version filter when no in-set tile is visible, opens up to 3 in-set tiles (was 2), and counts a read only when it updated this tier book; (2) ordFillPrice now also anchors to a fresh single-witness top (ordBookSingleTop, same source ordStalePick already trusts for thin tiers) within the tier adaptive ceiling, so new em-leg-holo / em-leg-fa orders are placed above a lone competing tier bid instead of under it (live: holo bids 606 vs single-witness 609, fa 670 vs 703), and a tier whose fresh single-witness top+1 is over the ceiling is treated as overbid by ordOverbid. Tier floors, ceilings, gates, FISH_MAX_OPEN 4, em-leg-std block, Safety guards (protected card, Paid Packs OFF, auction cap) and zero extra API calls unchanged.
 // v14.6.9: Deep Quick-Sell confirm fix (Dec 21 2026) - the site's Sell custom confirm is now a plain "Sell N cards for X?" alertdialog (Cancel / Sell) with no "Quick sell" choice; the sell method is picked per row with How = Sell now / List, and with Market on the confirm posts /api/market/sale mode "best" (buy orders first, the rest quick sold). DQS no longer requires a "Quick sell" control: it accepts the plain confirm only when every picked row was verified Sell now and none shows List, the dialog title is "Sell <selected count> card(s) for ...?", confirm is plain Sell, there is no Trade in / Sell duplicates / Sell all / buy-order / List text, and the action-bar split shows 0 to buy orders whenever the Market split layout is used; the network guard lets that verified batch through only as mode quick, or mode best with expect.orders 0 copies and 0 orbs. The old "Quick sell" control is still accepted. Zorin, Paid Packs OFF, auction cap and zero extra API calls unchanged.
 // v14.6.8: /market "Go to the Home page to open packs" deadlock fix (Dec 21 2026) - maybeGoHome() always returns Home after an Exchange visit (it used to stay on /market ~when the next visit was < 15 min away or 20% of the time, clearing S.mktAway so step() waited 10 min for the watchdog); startup/reload while on /market goes back Home by itself ~4 s after load; Deep Quick-Sell no longer clears S.mktAway when returning Home failed; watchdog recovers "Go to the Home page" / "Going back to Home" after 2 min (other stuck statuses keep 10 min). Zero extra API calls; all safety bans unchanged.
 // v14.6.7: leg-icon winning-bid self-cancel fix (Dec 21 2026) - ordStalePick's 'priced under the fill line' cancel no longer fires when a fresh book top exists and our bid is already >= that top (live 2:53 PM ET: leg-icon 2,745 > live top 2,323 was cancelled as an 'outbid recovery' because the pre-cap step-up target 2,865 had raised ordFillPrice). Real outbids (our bid < top) and the no-fresh-book case are unchanged; pre-cap step-up logic untouched. Zero extra API calls.
@@ -257,7 +258,7 @@
       if (typeof window !== 'undefined' && window.__gdOpenerVersion) return String(window.__gdOpenerVersion);
       if (typeof GM_info !== 'undefined' && GM_info.script && GM_info.script.version) return String(GM_info.script.version);
     } catch (e) {}
-    return '14.6.9';
+    return '14.6.10';
   })();
   function fmtCheckTime(ts) {
     try { return new Date(ts).toLocaleTimeString('en-US', { timeZone: 'America/New_York', hour: 'numeric', minute: '2-digit' }); } catch (e) { return ''; }
@@ -9107,7 +9108,7 @@
     ordSeenSave();
   }   // v14.3.0 / v14.6.4: TL anchor clamp
   function ordFillPrice(sp, now = Date.now()) {
-    const top = ordBookTop(sp, now);
+    const top = ordBookTop(sp, now) || ordBookSingleTop(sp, now);   // v14.6.10: fresh single-witness top counts for thin tiers (as in ordStalePick)
     const aCeil = ordAdaptCeil(sp);
     const topOk = top != null && !(aCeil > 0 && top + 1 > aCeil && top + 1 > ordLine(sp));   // v14.4.3: never anchor above the 1.30 pts/orb ceiling
     const topBump = top != null && topOk ? (top < 2000 ? Math.min(aCeil > 0 ? aCeil : top + 15, top + Math.round(rnd(2, 15))) : top + 1) : 0;   // v14.5.0 (S4): avoid exact +1 penny-bid under 2k
@@ -9131,7 +9132,7 @@
   }
   function ordAdaptCeil(sp) { const sc = ordScore(sp); return sc > 0 ? Math.floor(sc / ordAdaptMinPpo(sp) + 1e-9) : 0; }   // highest price still >= the tier's adaptive floor
   // a tier is overbid when beating its live tier-wide top (top+1) would drop it under 1.30 pts/orb
-  function ordOverbid(sp, now = Date.now()) { try { const top = ordBookTop(sp, now), c = ordAdaptCeil(sp); return top != null && top > 0 && c > 0 && top + 1 > c; } catch (_) { return false; } }
+  function ordOverbid(sp, now = Date.now()) { try { const top = ordBookTop(sp, now) || ordBookSingleTop(sp, now), c = ordAdaptCeil(sp); return top != null && top > 0 && c > 0 && top + 1 > c; } catch (_) { return false; } }   // v14.6.10: single-witness top too
   function ordLivePpo(sp, now = Date.now()) { const fp = ordFillPrice(sp, now), sc = ordScore(sp); return fp > 0 && sc > 0 ? sc / fp : 0; }
   function ordDryBumpMem() { const v = ordSeen(); return v.dryB || (v.dryB = {}); }
   function ordDryBump(sp, now = Date.now()) {
@@ -9299,6 +9300,21 @@
     } catch (_) { return false; }
   }
   // v14.5.0 (C1): UI-only book probe (opens at most 2 visible Exchange tiles via hpress, zero direct API GETs)
+  // v14.6.10: tile -> item id, and whether a set-filtered tier may learn from it (mirrors ordBookIngest's candidate test)
+  function ordBookTileItem(a, spMods) {
+    try { if (!a || a.dataset.key == null) return ''; return 'plain|' + String(a.dataset.key) + '|' + (spMods || []).join('+') + '|1'; } catch (_) { return ''; }
+  }
+  function ordBookTileInSet(sp, a, cands) {
+    try {
+      if (!sp || ordSpecSet(sp) === 'any' || !cands) return true;
+      if (!cands.size) return true;   // set membership unknown (contents not loaded): keep old behaviour
+      const it = ordBookTileItem(a, sp.combo ? sp.combo.split('+') : []);
+      return !!it && cands.has(it);
+    } catch (_) { return true; }
+  }
+  function ordBookReadUpdated(sp, since) {
+    try { const b = ordBookMem()[sp.id]; return !!(b && b.src === 'v1443' && b.at >= since - 1000); } catch (_) { return false; }
+  }
   async function ordBookProbe(sp, now = Date.now(), opt = {}) {
     if (!sp) return;
     if (!opt.force && ordBookTop(sp, now) != null) return;
@@ -9309,7 +9325,7 @@
     }
     const cands = ordBookCands(sp);
     if (!cands.length) return;
-    let okReads = 0, probeBackTo = null;   // v14.6.6: section to restore after the probe (Orders tab hides the Exchange tiles)
+    let okReads = 0, probeBackTo = null; const probeT0 = Date.now();   // v14.6.6: section to restore after the probe (Orders tab hides the Exchange tiles)
     try {
       if (location.pathname.startsWith('/market')) {
         try {   // v14.6.6: the open-order probe runs right after the Orders tab read, where no Exchange tiles are rendered -> every probe read 0 books
@@ -9322,10 +9338,12 @@
           }
         } catch (_) {}
         const spMods = sp.combo ? sp.combo.split('+') : [];
+        let spCands = null; try { spCands = ordSpecSet(sp) !== 'any' ? new Set(ordBookCands(sp)) : null; } catch (_) { spCands = null; }
         const scanMatched = () => $$('main button article[data-key]')
           .filter((a) => !a.closest('[role="dialog"]') && !a.closest('#' + HUD_ID))
           .filter((a) => a.dataset.rarity === sp.rarity && mktSameMods(mktTileMods(a), spMods))
-          .slice(0, 2);
+          .filter((a) => ordBookTileInSet(sp, a, spCands))   // v14.6.10: set-filtered tiers only read tiles of their own set (ingest ignores the others)
+          .slice(0, 3);   // v14.6.10: up to 3 in-set tiles so a tier top can get 2 witnesses
         let matched = scanMatched();
         if (!matched.length && typeof mktSetFilters === 'function') {   // v14.6.4: apply /market UI rarity/version filters (zero extra API calls)
           try {
@@ -9346,7 +9364,7 @@
           await pause(350, 800);
           await hpress(btn);
           const got = await waitFor(() => S.pageItem && S.pageItem.seq > seq0 && Array.isArray(S.pageItem.buys), 5000);
-          if (got) okReads++;
+          if (got && ordBookReadUpdated(sp, probeT0)) okReads++;   // v14.6.10: only reads that updated THIS tier book count
           await sleep(rnd(400, 900));
           await closeMktDialogs();
         }
