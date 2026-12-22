@@ -1,7 +1,8 @@
 // ==UserScript==
 // @name         GD Gacha - Auto Opener (Points + Signed)
 // @namespace    http://tampermonkey.net/
-// @version      14.6.13
+// @version      14.6.14
+// v14.6.14: Core buy-order fill velocity, non-escrow wake & thin-tier book probe fix (Dec 22 2026) - (1) ordWakeOnFunds() now wakes promptly (45-120s) when dqsCoreOrdersPending() sees a missing affordable core order and checks non-escrow ordOrderFreeBal(top.sp) instead of strict escrow ordFreeBal() (was -976 live, delaying leg-icon/em-leg-fa re-place by 27-84m and keeping 3-slot uptime at 24%); (2) maybeOrders() aligns post-cancel follow-up with core cancel cooldown (no 3-6m wake-into-cooldown -> 14-55m sleep trap), skips the 25% delayCancel on core tiers, and caps finally backoff when a core slot is pending or cooling down <=15m; (3) ordTlAnchorCeil() widens from 1.015x to min(ordAdaptCeil, 1.12x) (~1.39/O ceiling, still >1.35/O floor) and ordLine/ordLineAdj/ordDryStale/ordFillTimed now honor fresh ordBookSingleTop() so em-leg-fa & em-leg-holo can step up above competing bids instead of staying frozen at Dec 18 Tier Learning prices; (4) mktSetFilters() matches version labels case-insensitively (fixes Full Art vs Full art), ordBookProbe() walks up to 2 Exchange pages (human-paced) when page 1 has no in-set tiles, and obsDiagLines() computes outbid % and bookTTL recommendations over successful book reads instead of 0-read misses. Zero extra API calls; all safety guards unchanged.
 // v14.6.13: Deep Quick-Sell synthetic-UID log attribution & forgetCopy/actualLoss fix (Dec 21 2026) - (1) qsLogDeep() indexes realUids alongside uids and attributes unmapped server-returned sold UUIDs (from /api/holdings synthetic h:... spare copies) back to selectedRows with remaining capacity (prioritizing rows with synthetic h:... UIDs) so DQS logs accurate card names, kept counts, orbs, and pts lost instead of uid-only +0 orb rows; (2) dqsReconcileForget() reconciles sold real UUIDs against synthetic h:... copies in S.ownedCards (and forgets synthetic copies on count-only sales too) so actualLoss and S.ownedCards/S.verCount stay accurate immediately without altering the sell interlock (allowedUids still excludes h:). Zero extra API calls; all safety guards unchanged.
 // v14.6.12: Deep Quick-Sell buy-order skip & rollback + 60m bookTTL (Dec 21 2026) - (1) DQS skips any matched Sell custom row carrying the site "Buy order" tag before stepping + and quarantines it for 6h so DQS stops aborting on active buy orders and tripping the 45m circuit breaker; (2) belt-and-suspenders post-step live split check reads the action-bar "N to buy orders" count after stepping and rolls back via Fewer (or aborts fail-closed if rollback stalls) + quarantines the row if buy-order routing increased; (3) when every matched row in a batch is deferred for buy orders, cools down 3-6m without incrementing S.dqsFails so the next batch plans fresh spares; (4) relax ORD_BOOK_TTL 45m->60m per Observer 24h telemetry (0% outbid rate across 50 checks; leg-icon 15m pre-cap TTL unchanged) and make Observer bookTTL recommendation threshold dynamic. Zero extra API calls; all safety guards unchanged.
 // v14.6.11: main-thread freeze / lag & Deep Quick-Sell settle fix (Dec 21 2026) - (1) memoize ptsNow() (was scanning all 65k+ copies and sorting 17k+ print groups every 1 s in paint()), trophyAlerts() (65k+ scan every 3 s), tboOwnershipSets() (65k+ scan every 3 s via tboStatusShort()), and ordLegCatalog()/ordLegIconLeft()/ordSetSpecLeft()/ordSpecLeft() (was rescanning 328 KB S.contents dozens of times and calling localStorage.setItem(LEG_CAT_LS) every 3 s); (2) move paint()'s tboPlanCandidates() call off the synchronous 3 s UI timer via async cached uiTboTop(now), bucket dqsEligSummary() need/TTL (60 s), reuse ranked in paint(), and skip heavy paint() blocks while S.dqsBusy is active; (3) prune gdao:aucdemand:v1 (drops sales=0 and <2-bid UUID bloat: ~512 KB -> ~109 KB, -78%), debounce aucDemSave() (15 s dirty flush + pagehide flush instead of synchronous 512 KB localStorage.setItem on every market fetch), and remove dead legacy v1 keys (gdao:contents:v1, gdao:pullhist:v1) on boot; (4) Deep Quick-Sell search loop short-circuits !rows.length before reading document.body text, tracks pre-search row signature with a 6.5 s settle window + single mid-wait input/Enter retrigger if stale, and avoids quarantining a card when the search table never updated from the prior row. Zero extra API calls; all safety guards unchanged.
@@ -261,7 +262,7 @@
       if (typeof window !== 'undefined' && window.__gdOpenerVersion) return String(window.__gdOpenerVersion);
       if (typeof GM_info !== 'undefined' && GM_info.script && GM_info.script.version) return String(GM_info.script.version);
     } catch (e) {}
-    return '14.6.12';
+    return '14.6.14';
   })();
   function fmtCheckTime(ts) {
     try { return new Date(ts).toLocaleTimeString('en-US', { timeZone: 'America/New_York', hour: 'numeric', minute: '2-digit' }); } catch (e) { return ''; }
@@ -7160,7 +7161,7 @@
     for (const b of $$('button[aria-pressed]').filter((b) => rarOf(b) && b.getAttribute('aria-pressed') === 'true' && rarOf(b) !== rar)) { await pause(300, 800); await hpress(b); await sleep(rnd(500, 1000)); }
     const chip = $$('button[aria-pressed]').find((b) => rarOf(b) === rar);
     if (chip && chip.getAttribute('aria-pressed') !== 'true') { await pause(400, 900); await hpress(chip); await sleep(rnd(600, 1200)); }
-    const vb = byText(document, 'button[aria-pressed]', new RegExp('^' + ver + '$'));
+    const vb = byText(document, 'button[aria-pressed]', new RegExp('^' + ver + '$', 'i'));   // v14.6.14: case-insensitive (Full art vs Full Art)
     if (vb && vb.getAttribute('aria-pressed') !== 'true') { await pause(400, 900); await hpress(vb); await sleep(rnd(700, 1300)); }
     return !!chip;
   }
@@ -9319,11 +9320,13 @@
   }
   // the price that wins sellers: max(quick-sell line, best competing bid + 1), humanised up to +2% and rounded like a person (never above the gate)
   // learned fill line per spec: +6% after an order sat 3-5 h unfilled, -3% after one filled within 90 min (never under the quick-sell line)
-  function ordTlAnchorCeil(sp) {   // v14.6.4: anchor graduated Tier Learning specs to ~1.015x proven clearing price
+  function ordTlAnchorCeil(sp) {   // v14.6.14: widen graduated TL anchor to min(ordAdaptCeil, 1.12x) (~1.39/O) so stale Dec-18 TL prices never freeze outbids
     try {
       if (!sp || !ordSpecGraduated(sp)) return 0;
       const t = tlTier(sp.id);
-      return t && t.price > 0 ? Math.round(t.price * 1.015) : 0;
+      if (!(t && t.price > 0)) return 0;
+      const w = Math.round(t.price * 1.12), ac = ordAdaptCeil(sp);
+      return ac > 0 ? Math.min(ac, w) : w;
     } catch (_) { return 0; }
   }
   function ordLine(sp) {
@@ -9332,7 +9335,7 @@
     l = l > 0 ? l : (ORD_FILL_DEFAULT[sp.id] || 0);
     const anc = ordTlAnchorCeil(sp);
     if (anc > 0 && l > anc) {
-      const top = ordBookTop(sp);
+      const top = ordBookTop(sp) || ordBookSingleTop(sp);   // v14.6.14: single-witness fresh top overrides TL anchor
       if (!(top != null && top + 1 > anc)) l = anc;
     }
     return l;
@@ -9342,10 +9345,10 @@
     const sc = ordScore(sp), c0 = sc > 0 ? Math.min(MKT_PER_BUY_MAX, Math.floor(sc / DYN_FLOOR_LO)) : MKT_PER_BUY_MAX;
     let ceil = sp && sp.id === 'em-leg-std' ? Math.min(c0, ordEmStdCap()) : c0;
     const anc = ordTlAnchorCeil(sp);
-    if (anc > 0) { const top = ordBookTop(sp); if (!(top != null && top + 1 > anc)) ceil = Math.min(ceil, anc); }
+    if (anc > 0) { const top = ordBookTop(sp) || ordBookSingleTop(sp); if (!(top != null && top + 1 > anc)) ceil = Math.min(ceil, anc); }
     v.line[sp.id] = Math.max(ordQuickFloor(sp), Math.min(ceil, Math.round(ordLine(sp) * f)));
     ordSeenSave();
-  }   // v14.3.0 / v14.6.4: TL anchor clamp
+  }   // v14.3.0 / v14.6.14: TL anchor clamp + single-witness top
   function ordFillPrice(sp, now = Date.now()) {
     const top = ordBookTop(sp, now) || ordBookSingleTop(sp, now);   // v14.6.10: fresh single-witness top counts for thin tiers (as in ordStalePick)
     const aCeil = ordAdaptCeil(sp);
@@ -9398,7 +9401,7 @@
         if (sp.id === 'leg-icon' && reg != null && reg >= LI_PRE_REGEN) continue;   // v14.4.2 pre-cap leg-icon step-up owns this case
         const q = Number(o.qty), f = Number(o.filled) || 0, p = Number(o.price); if (!(q > f) || !(p > 0)) continue;
         const x = v.ids[String(o.id)] || { t: now, last: now }, idle = now - (x.last || x.t || now);
-        const top = ordBookTop(sp, now), ceil = ordAdaptCeil(sp); if (!(ceil > 0)) continue;
+        const top = ordBookTop(sp, now) || ordBookSingleTop(sp, now), ceil = ordAdaptCeil(sp); if (!(ceil > 0)) continue;   // v14.6.14: thin-tier single-witness outbid
         const isOb = top != null && top > 0 && p < top;
         const elevated = reg != null && reg >= LI_PRE_TTL_REGEN;
         if (isOb) { if (!(top + 1 <= ceil)) continue; }   // overbid below 1.30: never chase
@@ -9590,6 +9593,13 @@
             await mktSetFilters(sp.rarity, verLab);
             await sleep(rnd(400, 800));
             matched = scanMatched();
+            for (let pg = 0; !matched.length && pg < 2; pg++) {   // v14.6.14: walk up to 2 Exchange pages for set-filtered tiers (e.g. em-leg-fa/holo)
+              const nxt = $$('main button').find((b) => /^Next$/i.test(txt(b)) && usable(b));
+              if (!nxt) break;
+              await pause(350, 750); await hpress(nxt);
+              await sleep(rnd(700, 1200));
+              matched = scanMatched();
+            }
             if (!matched.length && verLab !== 'Any') {
               await mktSetFilters(sp.rarity, 'Any');
               await sleep(rnd(400, 800));
@@ -9881,7 +9891,7 @@
     const ORD_WALK_DN_COOL_MS = 30 * 60e3;   // v14.6.0: prevent burst fills from ratcheting bid price down
     const stepDn = (f, maxDrop) => {
       if (now - (w.lastDnAt || 0) < ORD_WALK_DN_COOL_MS) return false;
-      const cur = ordLine(sp), top = ordBookTop(sp);
+      const cur = ordLine(sp), top = ordBookTop(sp) || ordBookSingleTop(sp);   // v14.6.14: never step down below single-witness top
       let next = Math.round(cur * f);
       if (cur >= 2000 && cur - next > maxDrop) next = cur - maxDrop;
       if (top != null && top > 0 && next < top + 1) next = Math.min(cur, top + 1);
@@ -11749,8 +11759,12 @@
       if (stale) {
         const er = await ordCancelOne(stale);
         if (er) return stop('stale order kept: ' + er);
-        { const rbC = regenBal(balance()); const delayCancel = !(stale && stale.liPre) && (rbC == null || rbC < LI_PRE_REGEN) && Math.random() < 0.25;
-          S.ordNextAt = Date.now() + (delayCancel ? logNormMs(14 * 60e3, 0.5, 6 * 60e3, 40 * 60e3) : rnd(3, 6) * 60e3); }   // v14.5.0 (S6)
+        { const nowC2 = Date.now(), rbC = regenBal(balance());
+          const isCore = !!(stale && stale.sp && (stale.sp.id === 'leg-icon' || stale.sp.id === 'em-leg-fa' || stale.sp.id === 'em-leg-holo'));
+          const coolEnd = (stale && stale.sp && ordSeen().cool && ordSeen().cool[stale.sp.id]) || 0;
+          const coolWait = coolEnd > nowC2 ? (coolEnd - nowC2) + rnd(30e3, 90e3) : 0;
+          const delayCancel = !isCore && !(stale && stale.liPre) && (rbC == null || rbC < LI_PRE_REGEN) && Math.random() < 0.25;
+          S.ordNextAt = nowC2 + (delayCancel ? logNormMs(14 * 60e3, 0.5, 6 * 60e3, 40 * 60e3) : Math.max(rnd(3, 6) * 60e3, coolWait)); }   // v14.6.14: align core re-place with cancel cooldown
         return stop('cancelled the ' + stale.sp.id + ' order: ' + stale.why + ' - ' + ((stale.qty - stale.filled) * stale.price).toLocaleString() + ' orbs back');
       }
       // v14.2.0: pre-probe 1 active unopened spec per visit (skip retired/inactive specs so em-leg-golden never traps the loop)
@@ -11843,8 +11857,23 @@
     finally {
       if (failed) { const dd = ordDay(); dd.fails = (dd.fails || 0) + 1; dd.failAt = Date.now(); ordDaySave(); ordNote('visit failed: ' + failed + (dd.fails >= 3 ? ' — buy orders paused 1 h' : '')); }
       if (placed) { const top = ordBestSpec(), eta = top ? orbEta(top.cost) : null; S.ordNextAt = Date.now() + (top && eta != null ? Math.max(rnd(1, 3) * 60e3, eta + rnd(1, 6) * 60e3) : rnd(10, 20) * 60e3); }   // v12.5: next order once it is funded (was 10-20 min)
-      if (placed && !failed && dqsCoreOrdersPending(Date.now())) S.ordNextAt = Date.now() + rnd(45e3, 95e3);   // v14.6.5: fill remaining affordable core slots promptly
-      else if (placed && !failed && ordMoreWaiting(placedSp, placedProbe)) S.ordNextAt = Date.now() + nonRepeatGap('ordFastNext', 2 * 60e3, 4 * 60e3);   // v13.5.1: big surplus + more orders/probes waiting -> next Orders visit in 2-4 min (visitOk still applies)
+      { const nowF = Date.now();
+        if (placed && !failed && dqsCoreOrdersPending(nowF)) S.ordNextAt = nowF + rnd(45e3, 95e3);   // v14.6.5: fill remaining affordable core slots promptly
+        else if (placed && !failed && ordMoreWaiting(placedSp, placedProbe)) S.ordNextAt = nowF + nonRepeatGap('ordFastNext', 2 * 60e3, 4 * 60e3);   // v13.5.1: big surplus + more orders/probes waiting -> next Orders visit in 2-4 min (visitOk still applies)
+        else if (!placed && !failed) {   // v14.6.14: never sleep 14-55m while a core slot is pending or about to exit cooldown
+          if (dqsCoreOrdersPending(nowF)) S.ordNextAt = Math.min(S.ordNextAt || Infinity, nowF + rnd(90e3, 180e3));
+          else {
+            const vC = ordSeen().cool || {};
+            let soonCool = Infinity;
+            for (const cid of ['leg-icon', 'em-leg-fa', 'em-leg-holo']) {
+              const csp = ORD_SPECS.find((q) => q.id === cid);
+              if (!csp || ordOpenFor(csp) || ordSpecLeft(csp) === 0) continue;
+              const ce = Number(vC[cid]) || 0;
+              if (ce > nowF && ce - nowF <= 15 * 60e3 && ce < soonCool) soonCool = ce;
+            }
+            if (isFinite(soonCool)) S.ordNextAt = Math.min(S.ordNextAt || Infinity, soonCool + rnd(30e3, 90e3));
+          }
+        } }
       if ((failed || S.ordReadFail) && mfOrdersUnread()) { S.ordNextAt = Math.min(S.ordNextAt || Infinity, Date.now() + rnd(2, 5) * 60e3); ordNote('orders not read — retrying in a few minutes'); }   // v12.4
       S.ordReadFail = false;
       try { await closeMktDialogs(); } catch (_) {}
@@ -12193,10 +12222,16 @@
   function ordWakeOnFunds(now = Date.now()) {
     try {
       if (cfg.orders === false || ordDayOff(now)) return;
-      const top = ordBestSpec(now), b = balance(); if (!top || b == null || b < top.cost) return;
-      { const fb = ordFreeBal(); if (fb != null && fb < top.cost) return;   // v12.5.5: open orders still owe their orbs
-        if (ordLegIconOpen() && ordNearCapFallback() && !ordPlan().some((x) => x.ok)) return; }   // v12.5.5: nothing fits the surplus: don't wake
       if (S.ordWokeAt && now - S.ordWokeAt < 3 * 60e3) return;
+      const pendCore = dqsCoreOrdersPending(now);   // v14.6.14: wake promptly for missing affordable core slots (non-escrow)
+      if (pendCore) {
+        const dC = hDelay(rnd(45e3, 120e3), now);
+        if (S.ordNextAt && S.ordNextAt > now + dC) { S.ordWokeAt = now; S.ordNextAt = now + dC; }
+        return;
+      }
+      const top = ordBestSpec(now), b = balance(); if (!top || b == null || b < top.cost) return;
+      { const fb = ordOrderFreeBal(top.sp, now); if (fb != null && fb < top.cost) return;   // v14.6.14: non-escrow headroom (buy orders do not escrow)
+        if (ordLegIconOpen() && ordNearCapFallback() && !ordPlan().some((x) => x.ok)) return; }
       // a person notices the orbs a random 1-6 min later, now and then much later or not this cycle - all cut short before the cap
       let d = rnd(1, 6) * 60e3; const u = Math.random();
       if (humanSlack(now)) { if (u < 0.06) d = rnd(15, 30) * 60e3; else if (u < 0.18) d = rnd(8, 15) * 60e3; }
@@ -12820,10 +12855,10 @@
     try {
       const v = obsMem();
       obsPrune(v, now);
-      const bk = v.books, obHits = bk.filter((x) => x[3]).length, obRec = v.obRecov.length;
+      const bk = v.books, bkOk = bk.filter((x) => x[2]).length, obHits = bk.filter((x) => x[3]).length, obRec = v.obRecov.length;
       let bkGapM = '-';
       if (bk.length >= 2) bkGapM = Math.round(((bk[bk.length - 1][0] - bk[0][0]) / (bk.length - 1)) / 60e3) + 'm';
-      const hitPct = bk.length ? Math.round((obHits / bk.length) * 100) : 0;
+      const hitPct = bkOk ? Math.round((obHits / bkOk) * 100) : 0;   // v14.6.14: rate over successful book reads
 
       const sl = v.slots, full3 = sl.filter((x) => x[1] >= 3).length;
       const upPct = sl.length ? Math.round((full3 / sl.length) * 100) : null;
@@ -12858,8 +12893,8 @@
 
       const recs = [];
       const ttlM = Math.round(ORD_BOOK_TTL / 60e3);
-      if (bk.length >= 4 && hitPct >= 35 && ttlM > 25) recs.push('tighten bookTTL (' + ttlM + 'm->' + Math.max(25, ttlM - 20) + 'm; outbid hit ' + hitPct + '%)');
-      else if (bk.length >= 10 && hitPct < 5 && ttlM < 60) recs.push('relax bookTTL (' + ttlM + 'm->60m; outbid hit ' + hitPct + '%)');
+      if (bkOk >= 4 && hitPct >= 35 && ttlM > 25) recs.push('tighten bookTTL (' + ttlM + 'm->' + Math.max(25, ttlM - 20) + 'm; outbid hit ' + hitPct + '%)');
+      else if (bkOk >= 10 && hitPct < 5 && ttlM < 60) recs.push('relax bookTTL (' + ttlM + 'm->60m; outbid hit ' + hitPct + '%)');
       if (upPct != null && sl.length >= 6 && upPct < 70) recs.push('speed up core re-place (3-slot uptime ' + upPct + '%)');
       if (dqFail.length > dqOk.length && dq.length >= 2) recs.push('inspect DQS aborts' + topFail);
       else if (dqOk.length >= 2 && dqDurS > 240) recs.push('trim DQS batch (60->40; avg ' + dqDurS + 's)');
@@ -12870,7 +12905,7 @@
 
       return [
         'Observer (24h):',
-        '  Outbids/Books: ' + bk.length + ' checks (avg gap ' + bkGapM + ') · outbids ' + obHits + ' (' + hitPct + '%) · recovered ' + obRec,
+        '  Outbids/Books: ' + bk.length + ' checks (' + bkOk + ' ok, avg gap ' + bkGapM + ') · outbids ' + obHits + ' (' + hitPct + '%) · recovered ' + obRec,
         '  Core Orders: 3-slot uptime ' + (upPct == null ? '-' : upPct + '% (' + full3 + '/' + sl.length + ')') + ' · avg re-place ' + repAvgM + ' · fills [' + tierStr + ']',
         '  DQS: ' + dqOk.length + '/' + dq.length + ' completed, ' + dqFail.length + ' aborted' + topFail + ' · avg ' + dqDurS + 's · ' + dqCpm + ' cop/m · ' + dqOpm + ' o/m · loss ' + dqLpo + '/O',
         '  Other: ' + ['sbo', 'sniper', 'ovf', 'sweeper'].map(mFmt).join(' · '),
