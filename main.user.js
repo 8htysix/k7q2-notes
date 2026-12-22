@@ -1,7 +1,8 @@
 // ==UserScript==
 // @name         GD Gacha - Auto Opener (Points + Signed)
 // @namespace    http://tampermonkey.net/
-// @version      15.0.2
+// @version      15.0.3
+// v15.0.3: By-rarity buy-order quantity fix (Dec 22 2026) - the live By rarity form starts "How many" at 20, and v15.0.0-15.0.2 only filled the price, so the site asked "Buy order for 20 ... cards" and the confirm check cancelled every generic order. Both forms now find the price and "How many" inputs by their labels, set price and quantity 1, and verify both before pressing Place buy order; booting a newer version clears stale orderfail:* quarantines; confirmOrderDialog is exported for tests; DQS-v2 confirm accepts the site's "Sell N" label used for batches over 50 copies or 10,000 orbs.
 // @description  Ground-up v15.0.0 rebuild for maximum leaderboard pts/day: unified non-escrow capital allocator, 11-bucket dynamic Generic + Targeted buy orders, DQS-v2 difficulty-arbitrage liquidation, live SBO arbitrage, Auction Flip Seller (<=4/day), Auction/Whale Sniper, and zero-burn cap guard.
 // @match        https://gachagd.com/*
 // @run-at       document-start
@@ -18,7 +19,7 @@
   if (window.__gdOpenerRunning) return;
   window.__gdOpenerRunning = true;
 
-  const VERSION = '15.0.1';
+  const VERSION = '15.0.3';
   const HUD_ID = 'gdao-v15-hud';
   const SOURCE_URL = 'https://raw.githubusercontent.com/8htysix/k7q2-notes/main/main.user.js';
 
@@ -363,7 +364,7 @@
     busy: false,
     lastAction: 'init',
     lastError: '',
-    statusLine: 'Booting v15.0.1...',
+    statusLine: 'Booting v15.0.3...',
     navLock: false,
     lastPressAt: 0,
     tradeInRefused: 0,
@@ -2183,6 +2184,52 @@
     }
   }
 
+  // Buy-order form inputs (By rarity and By card). Live DOM (Market bundle, Dec 22 2026):
+  //   price: <label class=field><small class=caps>Max price each</small> (By rarity) / <small>Price each</small> (By card) ... <input inputmode=numeric></label>
+  //   qty:   <div class=field><label class=caps for=ID>How many</label><span class=stepper><button>-</button><input id=ID inputmode=numeric><button>+</button></span></div>
+  // The By rarity "How many" starts at 20 (useState(20)); By card starts at 1. Every order is quantity 1, so both inputs
+  // are located by their labels, filled, and read back; anything else fails closed before "Place buy order" is pressed.
+  function orderInputLabel(inp, panel) {
+    const parts = [];
+    const cl = inp.closest('label');
+    if (cl) parts.push(txt(cl));
+    if (inp.id) {
+      try {
+        for (const l of $$('label[for]', panel)) if (l.htmlFor === inp.id || l.getAttribute('for') === inp.id) parts.push(txt(l));
+      } catch (_) {}
+    }
+    parts.push(String(inp.getAttribute('aria-label') || ''), String(inp.placeholder || ''));
+    const field = inp.closest('[class*="field"]');
+    if (field) { const lab = field.querySelector('label, small'); if (lab) parts.push(txt(lab)); }
+    return parts.join(' ');
+  }
+  function findOrderInputs(panel) {
+    if (!panel) return { priceInp: null, qtyInp: null };
+    const nums = $$('input[inputmode="numeric"], input[type="number"]', panel).filter((i) => shown(i) && !i.closest('#' + HUD_ID));
+    const lab = new Map(nums.map((i) => [i, orderInputLabel(i, panel)]));
+    const isQty = (i) => /how many/i.test(lab.get(i));
+    let priceInp = nums.find((i) => !isQty(i) && /max price|price each|set price/i.test(lab.get(i))) || null;
+    let qtyInp = nums.find((i) => i !== priceInp && isQty(i)) || null;
+    if (!priceInp) priceInp = nums.find((i) => i !== qtyInp && !isQty(i)) || null;
+    if (!qtyInp) qtyInp = nums.find((i) => i !== priceInp && !/max price|price each|set price/i.test(lab.get(i))) || null;
+    return { priceInp, qtyInp };
+  }
+  // Sets price and quantity 1, waits, and verifies both. Returns '' on success or a failure reason.
+  async function fillOrderPriceQty(panel, price) {
+    let { priceInp, qtyInp } = findOrderInputs(panel);
+    if (!priceInp) return 'price input missing';
+    if (!qtyInp) return 'quantity (How many) input missing';
+    setInputVal(priceInp, price);
+    if (numOf(qtyInp.value) !== 1) setInputVal(qtyInp, 1);
+    await pace(500, 900);
+    ({ priceInp, qtyInp } = findOrderInputs(buyPanel() || panel));
+    if (!priceInp) return 'price input missing';
+    if (!qtyInp) return 'quantity (How many) input missing';
+    if (numOf(priceInp.value) !== price) return 'price not applied (shows ' + String(priceInp.value).slice(0, 12) + ')';
+    if (numOf(qtyInp.value) !== 1) return 'quantity not applied (How many shows ' + String(qtyInp.value).slice(0, 12) + ', want 1)';
+    return '';
+  }
+
   // Live UI Executor 2: Place Buy Order (Generic skipOwned OR Targeted print order), fail-closed at every step
   async function executePlaceOrder(opp) {
     if (!opp || !orderAffordable(opp.bid)) return false;
@@ -2196,11 +2243,8 @@
       const skipWhy = await ensureSkipLevelsOn();
       if (skipWhy) { note(skipWhy); return false; }
       const panel = buyPanel();
-      const priceInp = panel && $('input[inputmode="numeric"], input[type="number"]', panel);
-      if (!priceInp) { note('price input missing'); return false; }
-      setInputVal(priceInp, price);
-      await pace(500, 900);
-      if (numOf(priceInp.value) !== price) { note('price not applied'); return false; }
+      const fillWhy = await fillOrderPriceQty(panel, price);
+      if (fillWhy) { note(fillWhy); return false; }
       const placeBtn = byText(panel, 'button', /^Place buy order$/i);
       if (!placeBtn || placeBtn.disabled) { note('Place buy order unavailable'); return false; }
       S.orderArm = { until: Date.now() + 25000, maxPrice: price, mode: 'generic', bucket: opp.bucket.id, rarity: opp.bucket.rarity, combo: opp.bucket.combo, set: opp.bucket.set };
@@ -2253,12 +2297,8 @@
       if (!title || txt(title).trim().toLowerCase() !== want) { note('opened level name mismatch'); return false; }
       const orderRadio = byText(panel, 'button, label, [role="radio"]', /^(Buy order|Order)$/i);
       if (orderRadio && orderRadio.getAttribute('aria-pressed') === 'false') { await hpress(orderRadio); await pace(300, 600); }
-      const nums = $$('input[inputmode="numeric"], input[type="number"]', panel).filter((i) => shown(i));
-      if (!nums.length) { note('price input missing'); return false; }
-      setInputVal(nums[0], price);
-      if (nums[1] && numOf(nums[1].value) !== 1) setInputVal(nums[1], 1);
-      await pace(500, 900);
-      if (numOf(nums[0].value) !== price) { note('price not applied'); return false; }
+      const fillWhy = await fillOrderPriceQty(panel, price);
+      if (fillWhy) { note(fillWhy); return false; }
       const placeBtn = byText(panel, 'button', /^Place buy order$/i);
       if (!placeBtn || placeBtn.disabled) { note('Place buy order unavailable'); return false; }
       const item = 'plain|' + opp.targetKey + '|' + opp.bucket.combo + '|1';
@@ -2618,7 +2658,7 @@
     if (!m) return no('confirm title is not "Sell N cards for ...?"');
     const n = Number(m[1].replace(/,/g, ''));
     if (!(n > 0) || n !== Number(picked)) return no('confirm count ' + n + ' differs from ' + picked + ' picked copies');
-    if (!labels.some((l) => /^Sell$/i.test(l))) return no('no plain Sell confirm button');
+    if (!labels.some((l) => /^Sell(\s+[\d,]+)?$/i.test(l))) return no('no plain Sell confirm button');
     const sp = dqsReadSplitText();
     const om = /([\d,]+)\s+to buy orders/i.exec(sp);
     if (/Sell\s+[\d,]+\s+for\b/i.test(sp) && !om) return no('buy-order split unreadable');
@@ -2687,7 +2727,7 @@
     try {
       const actionSell = byText(document, 'button', /^Sell\s+\d/i);
       if (!actionSell || !(await hpress(actionSell))) return false;
-      const confirmBtn = await waitFor(() => byText(document, '[role="alertdialog"] button, [role="dialog"] button', /^Sell$/i), 4000);
+      const confirmBtn = await waitFor(() => byText(document, '[role="alertdialog"] button, [role="dialog"] button', /^Sell(\s+[\d,]+)?$/i), 4000);
       if (!confirmBtn) { diagSkip('dqs', 'confirm dialog missing'); diagSelMiss('dqs', 'Sell confirm dialog'); return false; }
       // v14.6.9 verified-confirm rule, ported: only confirm a plain quick-sell of exactly the picked copies.
       const cdlg = confirmBtn.closest('[role="alertdialog"], [role="dialog"]');
@@ -3162,8 +3202,27 @@
     } catch (_) {}
   }
 
+  // The last booted version is remembered in obs.scriptVer (inside the existing gdao:v15:obs key, no new storage key).
+  // A new version starts without the 30-minute orderfail:* quarantines left by the previous version's bugs.
+  // Only orderfail:* entries are dropped; DQS / SBO quarantines and every other stored key stay untouched.
+  function clearOrderFailOnVersionChange() {
+    try {
+      const prev = S.obs && typeof S.obs === 'object' ? S.obs.scriptVer : undefined;
+      if (prev === VERSION) return 0;
+      let cleared = 0;
+      if (S.quar && typeof S.quar === 'object') {
+        for (const k of Object.keys(S.quar)) if (k.startsWith('orderfail:')) { delete S.quar[k]; cleared++; }
+      }
+      if (cleared) { try { localStorage.setItem(LS.QUAR, JSON.stringify(S.quar)); } catch (_) {} _lsLastJson.set(LS.QUAR, JSON.stringify(S.quar)); }
+      if (S.obs && typeof S.obs === 'object') { S.obs.scriptVer = VERSION; try { localStorage.setItem(LS.OBS, JSON.stringify(S.obs)); } catch (_) {} _lsLastJson.set(LS.OBS, JSON.stringify(S.obs)); }
+      if (cleared) diagTrace('orders', 'version ' + (prev || 'none') + ' -> ' + VERSION + ': cleared ' + cleared + ' stale orderfail quarantine(s)');
+      return cleared;
+    } catch (_) { return 0; }
+  }
+
   function boot() {
     installDiagErrorHooks();
+    clearOrderFailOnVersionChange();
     if (document.body) buildHud();
     else document.addEventListener('DOMContentLoaded', buildHud, { once: true });
     if (!window.__GD_TEST_MODE__) startScheduler();
@@ -3184,7 +3243,7 @@
       agreeGate, isTradeInControl, hpress, setInputVal, mktSetFilters, findPagerNextBtn,
       rowHasBuyOrderBadge, readActionBarBuyOrderCount, dqsStepRowSafely,
       executeBookProbe, executePlaceOrder, executeDqsBatch, executeSboSell, executeAuctionList, executeAuctionSnipe, executeCapGuard,
-      quarantine, isQuarantined, copyDiagText, buildHud, renderHud, dqsConfirmVerify, nightRestBounds, microBreakActive, maybeStartMicroBreak, micro, humanPointerSequence, DIAG, diagCount, diagSkip, diagSelMiss, diagError, diagTrace, schedulerTick, quoteMatchesBucket, executeHydrateHoldings, idleStatusText, browseEntries,
+      quarantine, isQuarantined, clearOrderFailOnVersionChange, confirmOrderDialog, findOrderInputs, copyDiagText, buildHud, renderHud, dqsConfirmVerify, nightRestBounds, microBreakActive, maybeStartMicroBreak, micro, humanPointerSequence, DIAG, diagCount, diagSkip, diagSelMiss, diagError, diagTrace, schedulerTick, quoteMatchesBucket, executeHydrateHoldings, idleStatusText, browseEntries,
     };
   }
 
