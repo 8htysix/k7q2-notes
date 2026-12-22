@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         GD Gacha - Auto Opener (Points + Signed)
 // @namespace    http://tampermonkey.net/
-// @version      15.0.0
+// @version      15.0.1
 // @description  Ground-up v15.0.0 rebuild for maximum leaderboard pts/day: unified non-escrow capital allocator, 11-bucket dynamic Generic + Targeted buy orders, DQS-v2 difficulty-arbitrage liquidation, live SBO arbitrage, Auction Flip Seller (<=4/day), Auction/Whale Sniper, and zero-burn cap guard.
 // @match        https://gachagd.com/*
 // @run-at       document-start
@@ -9,6 +9,7 @@
 // @updateURL    https://raw.githubusercontent.com/8htysix/k7q2-notes/main/main.user.js
 // @downloadURL  https://raw.githubusercontent.com/8htysix/k7q2-notes/main/main.user.js
 // ==/UserScript==
+// v15.0.1: Live day-1 fixes (Dec 22 2026) - book probe reads the default Cards-view Browse grid (v15.0.0 only read List-view table rows) + probe failure reasons in Copy Diag; open buy orders parsed from /api/market/mine with v14 status rule; fill pts attributed per order; holdings completed from the site's IndexedDB version cache (payload without ?versions=1 scored every card as common); day-start anchored only on a complete holdings read; cold-start Collection hydration visit; honest slot status.
 // v15.0.0: Ground-up clean rebuild (Dec 22 2026) — replaces 13,641-line v14.6.15 with a 5-module, single-scheduler, 8-key architecture verified to 0.000% scoring error against live gachagd.com. Zero extra API calls; all standing safety invariants enforced at both UI and fetch-interlock layers.
 
 (function () {
@@ -16,7 +17,7 @@
   if (window.__gdOpenerRunning) return;
   window.__gdOpenerRunning = true;
 
-  const VERSION = '15.0.0';
+  const VERSION = '15.0.1';
   const HUD_ID = 'gdao-v15-hud';
   const SOURCE_URL = 'https://raw.githubusercontent.com/8htysix/k7q2-notes/main/main.user.js';
 
@@ -213,14 +214,49 @@
     }
   }
 
+  // v15.0.1 perf: coalesce localStorage writes (synchronous, shared across same-origin Firefox tabs) to at most one
+  // write per key per 5 s; identical payloads are skipped; pending writes flush on pagehide / hidden tab.
+  const LS_DEBOUNCE_MS = 5000;
+  const _lsPending = new Map();
+  const _lsLastWrite = new Map();
+  const _lsLastJson = new Map();
+  function lsFlush(key) {
+    const keys = key === undefined ? Array.from(_lsPending.keys()) : [key];
+    for (const k of keys) {
+      const p = _lsPending.get(k);
+      if (!p) continue;
+      _lsPending.delete(k);
+      clearTimeout(p.timer);
+      try {
+        if (_lsLastJson.get(k) !== p.json) { localStorage.setItem(k, p.json); _lsLastJson.set(k, p.json); }
+        _lsLastWrite.set(k, Date.now());
+      } catch (_) {}
+    }
+  }
   function lsWrite(key, val) {
     try {
-      localStorage.setItem(key, JSON.stringify(val));
+      const json = JSON.stringify(val);
+      const now = Date.now();
+      const last = _lsLastWrite.get(key) || 0;
+      const pend = _lsPending.get(key);
+      if (pend) { pend.json = json; return true; }
+      if (window.__GD_TEST_MODE__ || now - last >= LS_DEBOUNCE_MS) {
+        if (_lsLastJson.get(key) !== json) { localStorage.setItem(key, json); _lsLastJson.set(key, json); }
+        _lsLastWrite.set(key, now);
+        return true;
+      }
+      const entry = { json, timer: 0 };
+      entry.timer = setTimeout(() => lsFlush(key), LS_DEBOUNCE_MS - (now - last));
+      _lsPending.set(key, entry);
       return true;
     } catch (_) {
       return false;
     }
   }
+  try {
+    window.addEventListener('pagehide', () => lsFlush());
+    document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden') lsFlush(); });
+  } catch (_) {}
 
   function etDayKey(ts) {
     const d = new Date(ts || Date.now());
@@ -326,7 +362,7 @@
     busy: false,
     lastAction: 'init',
     lastError: '',
-    statusLine: 'Booting v15.0.0...',
+    statusLine: 'Booting v15.0.1...',
     navLock: false,
     lastPressAt: 0,
     tradeInRefused: 0,
@@ -410,6 +446,8 @@
   // Today's net points = live collection score minus the first score read this ET day.
   function dayNetPts() {
     const d = S.day || {};
+    // v15.0.1: a day start that was never anchored on a COMPLETE holdings read is not trusted (live: start 1,287 → "+134,656").
+    if (d.ptsStartVerified !== true && !(Number(d.ptsStart) >= Number(d.ptsNow) * 0.5)) return 0;
     if (d.ptsNow !== null && d.ptsNow !== undefined && d.ptsStart !== null && d.ptsStart !== undefined) {
       const a = Number(d.ptsNow), b = Number(d.ptsStart);
       if (Number.isFinite(a) && Number.isFinite(b)) return a - b;
@@ -422,12 +460,51 @@
     return Number.isFinite(n) && n > 0 ? n : 0;
   }
 
+  // v14.6.15 rule: an order listed under "open" is open unless it says otherwise (status may be absent).
+  function isOpenBuyOrder(o) {
+    if (!o || typeof o !== 'object' || o.side !== 'buy') return false;
+    if (!(o.status === undefined || o.status === null || o.status === 'open')) return false;
+    const q = Number(o.qty), f = Number(o.filled) || 0;
+    if (Number.isFinite(q) && q > 0 && f >= q) return false;
+    return true;
+  }
+  function orderSpecOf(o) {
+    if (!o) return null;
+    let s = o.spec;
+    if (typeof s === 'string') { try { s = JSON.parse(s); } catch (_) { s = null; } }
+    return s && typeof s === 'object' && !Array.isArray(s) ? s : null;
+  }
+  // Points one fill of this buy order adds (first-copy face value of its bucket / print); 0 when unknown.
+  function orderFillPtsEach(o) {
+    try {
+      const sp = orderSpecOf(o);
+      if (sp && typeof sp.rarity === 'string') {
+        const combo = Array.isArray(sp.combo) ? sp.combo.join('+') : String(sp.combo || '');
+        const setRaw = sp.set;
+        const hit = BUY_BUCKETS.find((b) => b.rarity === sp.rarity && b.combo === combo && (b.set === 'any' || !setRaw || setRaw === 'any' || b.set === setRaw));
+        if (hit) return hit.pts;
+        return cardBasePts({ rarity: sp.rarity, modifiers: combo ? combo.split('+') : [] });
+      }
+      if (typeof o.item === 'string' && o.item.startsWith('plain|')) {
+        const parts = o.item.split('|');
+        const combo = parts[2] || '';
+        const key = parts[1];
+        const owned = S.holdings.find((c) => String(c.key) === String(key) && c.rarity);
+        const rarity = (o.card && o.card.rarity) || (owned && owned.rarity) || '';
+        if (rarity) return cardBasePts({ rarity, modifiers: combo ? combo.split('+') : [] });
+      }
+      if (o.card && o.card.rarity) return cardBasePts({ rarity: o.card.rarity, modifiers: o.card.modifiers || [] });
+    } catch (_) {}
+    return 0;
+  }
+
   // Passively counts buy-order fills from the site's own Orders read (/api/market/mine: open + closed),
   // so today's orbs spent is known without any extra request. Each order id is counted once per fill delta.
+  // v15.0.1: each counted fill is also credited its points (v15.0.0 never wrote orderPts → "9,953o -> 0 pts").
   function noteOrderFills(data) {
     try {
       if (!data || typeof data !== 'object') return;
-      const open = Array.isArray(data.open) ? data.open : (Array.isArray(data.orders) ? data.orders : null);
+      const open = Array.isArray(data.open) ? data.open : null;
       const closed = Array.isArray(data.closed) ? data.closed : [];
       if (!open && !closed.length) return;
       rollDayIfNeeded();
@@ -435,7 +512,22 @@
       if (!day.fillSeen || typeof day.fillSeen !== 'object' || Array.isArray(day.fillSeen)) day.fillSeen = {};
       const seen = day.fillSeen;
       let changed = false;
-      for (const o of (open || []).concat(closed)) {
+      const all = (open || []).concat(closed);
+      // One-time repair of v15.0.0 day state that counted fills but never credited points.
+      const repair = (Number(day.orderFills) || 0) > 0 && !(Number(day.orderPts) > 0) && day.fillPtsRepaired !== true;
+      if (repair) {
+        let pts = 0;
+        for (const o of all) {
+          if (!o || typeof o !== 'object' || o.side !== 'buy' || o.id === undefined || o.id === null) continue;
+          const id = String(o.id);
+          if (!Object.prototype.hasOwnProperty.call(seen, id)) continue;
+          const created = Date.parse(o.createdAt || o.created || '');
+          if (!(Number.isFinite(created) && etDayKey(created) === day.k)) continue;
+          pts += Math.max(0, Math.floor(Number(seen[id]) || 0)) * orderFillPtsEach(o);
+        }
+        if (pts > 0) { day.orderPts = Math.round(pts); day.fillPtsRepaired = true; changed = true; }
+      }
+      for (const o of all) {
         if (!o || typeof o !== 'object' || o.side !== 'buy' || o.id === undefined || o.id === null) continue;
         const id = String(o.id);
         const filled = Math.max(0, Math.floor(Number(o.filled) || 0));
@@ -453,6 +545,7 @@
           day.orbsSpent = dayOrbsSpent() + k * price;
           day.orderOrbs = (Number(day.orderOrbs) || 0) + k * price;
           day.orderFills = (Number(day.orderFills) || 0) + k;
+          day.orderPts = (Number(day.orderPts) || 0) + Math.round(k * orderFillPtsEach(o));
           changed = true;
         }
         if (!known || filled !== base) { seen[id] = filled; changed = true; }
@@ -519,43 +612,127 @@
     return null;
   }
 
-  function hydrateHoldings(payload) {
-    if (!payload || typeof payload !== 'object') return false;
-    const rawList = Array.isArray(payload.holdings) ? payload.holdings : (Array.isArray(payload.cards) ? payload.cards : null);
-    if (!rawList) return false;
-    const bases = payload.bases || {};
-    if (!S.baseNames) S.baseNames = new Map();
-    for (const bk of Object.keys(bases)) { const bn = bases[bk] && bases[bk].name; if (bn) S.baseNames.set(String(bk), String(bn)); }
-    const versions = payload.versions || {};
+  // ── Holdings hydration (rewritten in v15.0.1) ──
+  // gachagd.com serves /api/holdings WITHOUT ?versions=1 once its IndexedDB "gdg-versions" cache is warm
+  // (live Dec 22 2026: v15.0.0 then defaulted every row to rarity "common" → score 135,943 instead of 891,168,
+  // and still flagged the read complete). Version metadata is completed from the payload, from passive
+  // /api/versions reads and from that read-only IndexedDB cache, exactly like v14.6.15. A read is COMPLETE only
+  // when every row's version is known; partial reads never anchor the day's starting points.
+  const HOLD_MODS = Object.freeze(['foil', 'full-art', 'icon', 'special', 'golden']);
+  const verCache = new Map();
+  function holdingsComplete() { return S.colPartial === false && S.colAt > 0; }
+  function verCacheMerge(versions, bases) {
+    if (bases && typeof bases === 'object') S.levelBases = Object.assign(S.levelBases || {}, bases);
+    if (!versions || typeof versions !== 'object') return 0;
+    let added = 0;
+    for (const [vid, v] of Object.entries(versions)) {
+      if (!v || typeof v !== 'object') continue;
+      const b = (bases && bases[v.key]) || (S.levelBases && S.levelBases[v.key]) || null;
+      verCache.set(String(vid), b ? Object.assign({}, b, v) : v);
+      added++;
+    }
+    return added;
+  }
+  async function readGdgVersionsIdb() {
+    try {
+      if (typeof indexedDB === 'undefined' || !indexedDB || typeof indexedDB.open !== 'function') return 0;
+      const db = await new Promise((resolve) => {
+        let aborted = false;
+        try {
+          const req = indexedDB.open('gdg-versions');
+          req.onupgradeneeded = () => { aborted = true; try { req.transaction && req.transaction.abort(); } catch (_) {} };
+          req.onsuccess = () => resolve(aborted ? null : req.result);
+          req.onerror = () => resolve(null);
+          req.onblocked = () => resolve(null);
+        } catch (_) { resolve(null); }
+      });
+      if (!db) return 0;
+      try {
+        if (!db.objectStoreNames || !db.objectStoreNames.contains('batches')) return 0;
+        const rows = await new Promise((resolve) => {
+          try {
+            const tx = db.transaction('batches', 'readonly');
+            const g = tx.objectStore('batches').getAll();
+            tx.oncomplete = () => resolve(Array.isArray(g.result) ? g.result : []);
+            tx.onerror = () => resolve([]);
+            tx.onabort = () => resolve([]);
+          } catch (_) { resolve([]); }
+        });
+        let added = 0;
+        for (const raw of rows) {
+          try {
+            const obj = typeof raw === 'string' ? JSON.parse(raw) : raw;
+            if (!obj || typeof obj !== 'object') continue;
+            for (const [k, v] of Object.entries(obj)) if (v && typeof v === 'object') { verCache.set(String(k), v); added++; }
+          } catch (_) {}
+        }
+        return added;
+      } finally { try { db.close(); } catch (_) {} }
+    } catch (_) { return 0; }
+  }
+  function isFullCollectionUrl(u) {
+    const q = String(u || '').split('#')[0].split('?')[1];
+    if (!q) return true;
+    try { for (const k of new URLSearchParams(q).keys()) if (k !== 'format') return false; return true; } catch (_) { return false; }
+  }
+  function holdingVersion(row, versions, bases) {
+    if (row.v !== undefined && row.v !== null) {
+      const v = (versions && versions[String(row.v)]) || verCache.get(String(row.v));
+      if (v) {
+        const b = bases[v.key || row.key] || (S.levelBases && S.levelBases[v.key || row.key]) || {};
+        return Object.assign({}, b, v);
+      }
+      return null;
+    }
+    return row.rarity ? {} : null;
+  }
+  function missingVersionCount(rows, versions, bases) {
+    let missing = 0;
+    for (const r of rows) if (r && !holdingVersion(r, versions, bases)) missing++;
+    return missing;
+  }
+
+  // Anchors today's starting score ONLY on a complete holdings read; repairs a start saved from a partial /
+  // version-less read (e.g. day start 1,287 or a start far below the real total).
+  function anchorDayScore(score) {
+    rollDayIfNeeded();
+    const d = S.day;
+    const start = Number(d.ptsStart);
+    const bad = d.ptsStart === null || d.ptsStart === undefined || !Number.isFinite(start) || d.ptsStartVerified !== true || start < score * 0.5;
+    if (bad) {
+      if (d.ptsStart !== null && d.ptsStart !== undefined && Number(d.ptsStart) !== score) log('day start re-anchored ' + d.ptsStart + ' -> ' + score + ' (saved from a partial holdings read)');
+      d.ptsStart = score;
+      d.ptsStartVerified = true;
+    }
+    d.ptsNow = score;
+    saveDay();
+  }
+
+  function applyHoldingsRows(payload, rows, versions, bases, missing) {
     const out = [];
     const byKey = new Map();
     const byPrint = new Map();
     const byUid = new Map();
-
-    for (let i = 0; i < rawList.length; i++) {
-      const h = rawList[i];
+    for (let i = 0; i < rows.length; i++) {
+      const h = rows[i];
       if (!h) continue;
-      const key = String(h.key ?? h.id ?? '');
+      const ver = holdingVersion(h, versions, bases);
+      if (!ver) continue;   // unknown version: never guess "common"
+      const key = String(h.key ?? ver.key ?? h.id ?? '');
       if (!key) continue;
-      const v = (h.v !== undefined && versions[String(h.v)]) ? versions[String(h.v)] : {};
       const b = bases[key] || {};
-      const rarity = h.rarity || v.rarity || b.rarity || 'common';
-      const difficulty = h.difficulty || v.difficulty || b.difficulty || 'Extreme';
-      const name = h.name || v.name || b.name || key;
-      const modifiers = decodeMods(h.modifiers !== undefined ? h.modifiers : (h.mods || 0));
+      const rarity = h.rarity || ver.rarity || b.rarity || 'common';
+      const difficulty = h.difficulty || ver.difficulty || b.difficulty || 'Extreme';
+      const name = h.name || ver.name || b.name || key;
+      const modifiers = h.modifiers !== undefined ? decodeMods(h.modifiers) : (h.mods !== undefined ? HOLD_MODS.filter((_, k) => ((Number(h.mods) || 0) & (1 << k)) !== 0) : []);
       const flags = Number(h.flags) || 0;
       const n = Math.max(1, Number(h.n) || 1);
       const uid = String(h.uid || h.first || ('h:' + key + ':' + rarity + ':' + modifiers.join('+') + ':' + i));
-      const isVint = Boolean(
-        h.vintage ||
-        (v.rarity && b.rarity && v.rarity !== b.rarity) ||
-        (v.difficulty && b.difficulty && v.difficulty !== b.difficulty)
-      );
       const card = {
         key, uid, name, rarity, difficulty, modifiers, n,
-        signature: h.signature || v.signature || null,
-        misprint: Boolean(h.misprint || v.misprint),
-        vintage: isVint,
+        signature: h.signature || ver.signature || null,
+        misprint: Boolean(h.misprint || ver.misprint),
+        vintage: Boolean(h.vintage || (ver.rarity && b.rarity && ver.rarity !== b.rarity) || (ver.difficulty && b.difficulty && ver.difficulty !== b.difficulty)),
         favorite: Boolean(h.favorite || (flags & 1)),
         artistCopy: Boolean(h.artistCopy),
         valueless: Boolean(h.valueless),
@@ -570,19 +747,62 @@
       else byPrint.set(pk, { card, n });
       byUid.set(uid, card);
     }
-
     S.holdings = out;
     S.holdingsByKey = byKey;
     S.holdingsByPrint = byPrint;
     S.holdingsByUid = byUid;
-    S.colPartial = false;
     S.colAt = Date.now();
     const score = computeTotalScore(out);
-    rollDayIfNeeded();
-    if (S.day.ptsStart === null) S.day.ptsStart = score;
-    S.day.ptsNow = score;
-    saveDay();
+    if (missing > 0) {
+      S.colPartial = true;
+      S.holdMissing = missing;
+      // Keep the last complete score on the panel; never publish a version-less score as the live total.
+      if (S.day.ptsStartVerified === true && S.day.ptsNow !== null) { /* keep */ }
+      diagTrace('holdings', 'partial holdings read: ' + missing + '/' + rows.length + ' rows missing version metadata');
+      return false;
+    }
+    S.colPartial = false;
+    S.holdMissing = 0;
+    S.pendingHoldings = null;
+    anchorDayScore(score);
     return true;
+  }
+
+  async function hydrateHoldingsAsync(payload) {
+    if (!payload || typeof payload !== 'object') return false;
+    const rows = Array.isArray(payload.holdings) ? payload.holdings : (Array.isArray(payload.cards) ? payload.cards : null);
+    if (!rows) return false;
+    const bases = payload.bases && typeof payload.bases === 'object' ? payload.bases : {};
+    const versions = payload.versions && typeof payload.versions === 'object' ? payload.versions : {};
+    if (!S.baseNames) S.baseNames = new Map();
+    for (const bk of Object.keys(bases)) { const bn = bases[bk] && bases[bk].name; if (bn) S.baseNames.set(String(bk), String(bn)); }
+    verCacheMerge(payload.versions || null, payload.bases || null);
+    if (!Array.isArray(payload.holdings)) {
+      // /api/collection rows are full cards; a partial URL never reaches here (filtered by the fetch hook).
+      return applyHoldingsRows(payload, rows, versions, bases, rows.some((c) => c && !c.rarity) ? missingVersionCount(rows, versions, bases) : 0);
+    }
+    let missing = missingVersionCount(rows, versions, bases);
+    if (missing > 0) {
+      await readGdgVersionsIdb();
+      missing = missingVersionCount(rows, versions, bases);
+    }
+    if (missing > 0) {
+      S.pendingHoldings = { j: payload, at: Date.now() };
+      if (holdingsComplete()) { S.holdMissing = missing; return false; }   // keep the last complete snapshot
+      return applyHoldingsRows(payload, rows, versions, bases, missing);
+    }
+    return applyHoldingsRows(payload, rows, versions, bases, 0);
+  }
+  function hydrateHoldings(payload) {
+    const p = hydrateHoldingsAsync(payload).catch((e) => { diagError('holdings', e); return false; });
+    S.holdingsJob = p;
+    return p;
+  }
+  function onVersionsPayload(j) {
+    if (!j || typeof j !== 'object') return;
+    verCacheMerge(j.versions && typeof j.versions === 'object' ? j.versions : j, j.bases || null);
+    const ph = S.pendingHoldings;
+    if (ph && ph.j) hydrateHoldings(ph.j);
   }
 
   function forgetSoldCopies(soldUids, soldKeys) {
@@ -639,20 +859,31 @@
     };
   }
 
-  function ingestPassiveJson(path, method, data) {
+  function ingestPassiveJson(path, method, data, url) {
     if (!data || typeof data !== 'object') return;
     const now = Date.now();
     if (path === '/api/wallet' || data.wallet) updateWallet(data.wallet || data);
-    if (path === '/api/holdings' || path === '/api/collection') hydrateHoldings(data);
+    if (path === '/api/holdings' && !/[?&]player=/.test(String(url || ''))) hydrateHoldings(data);
+    else if (path === '/api/collection' && method === 'GET') {
+      // v10.5.1 rule: ?recent=1 / ?keys= / ?key= / ?player= answer with a handful of cards, never the whole collection.
+      if (isFullCollectionUrl(url === undefined ? '' : url)) hydrateHoldings(data);
+      else diagTrace('holdings', 'ignored a partial collection read (' + String(url).split('?')[1] + ')');
+    }
+    if (path === '/api/versions' && method === 'GET') onVersionsPayload(data);
     if (path === '/api/cards/sell' && method === 'GET' && data.rarities) S.sellCfg = data;
-    if (path === '/api/market/orders' || path === '/api/market/mine') {
-      const open = Array.isArray(data.open) ? data.open : (Array.isArray(data.orders) ? data.orders : null);
+    // Only the Orders-tab read GET /api/market/mine → {open:[…], closed:[…], balance} describes my orders.
+    // POST /api/market/orders (place / sell replies) is never treated as an order list.
+    if (path === '/api/market/mine' && method === 'GET') {
+      const open = Array.isArray(data.open) ? data.open : null;
       if (open) {
-        S.openOrders = open.filter((o) => o && o.side === 'buy' && o.status === 'open');
+        S.openOrders = open.filter(isOpenBuyOrder);
         S.ordersAt = now;
         S.obs.lastOrderSyncAt = now;
+        S.ordersShape = { open: open.length, buy: S.openOrders.length, closed: Array.isArray(data.closed) ? data.closed.length : -1 };
+      } else {
+        S.ordersShape = { bad: Object.keys(data).slice(0, 8).join(',') };
       }
-      if (method === 'GET') noteOrderFills(data);
+      noteOrderFills(data);
     }
     if (path === '/api/market/bids') { S.marketBids = data; S.bidsAt = now; }
     if (path === '/api/market/auctions' || path === '/api/market/auctions/mine') {
@@ -784,7 +1015,7 @@
         p.then((res) => {
           try {
             if (!res || !res.ok || typeof res.clone !== 'function') return;
-            res.clone().json().then((j) => ingestPassiveJson(path, method, j)).catch(() => {});
+            res.clone().json().then((j) => ingestPassiveJson(path, method, j, url)).catch(() => {});
           } catch (_) {}
         }).catch(() => {});
       }
@@ -1280,12 +1511,42 @@
     return true;
   }
 
+  // Failed probes retry with a growing backoff: 90 s, 3 min, then 10 min (never stuck forever).
+  function probeBackoffMs(bk) {
+    const f = Math.max(1, Number(bk && bk.fails) || 1);
+    return f <= 1 ? 90 * 1000 : f === 2 ? 3 * 60000 : 10 * 60000;
+  }
+  function idleStatusText(now) {
+    const open = S.openOrders.length;
+    const parts = [];
+    if (open >= FISH_MAX_OPEN) return 'all ' + open + '/' + FISH_MAX_OPEN + ' slots filled · watching';
+    let ranked = [];
+    try { ranked = rankBuyOpportunities(now); } catch (_) { ranked = []; }
+    parts.push(open + '/' + FISH_MAX_OPEN + ' slots open');
+    if (!ranked.length) {
+      const t1 = BUY_BUCKETS.filter((b) => b.tier === 1);
+      const failed = t1.filter((b) => { const bk = S.books[b.id]; return bk && bk.failAt && (!bk.at || bk.failAt > bk.at); });
+      const noBook = t1.filter((b) => !bookFreshFor(b, now));
+      if (failed.length) parts.push(failed.length + ' T1 book probes failed (last: ' + ((S.obs.lastProbeFail && S.obs.lastProbeFail.why) || 'unknown') + ')');
+      else if (noBook.length) parts.push(noBook.length + ' T1 books not read yet');
+      else parts.push('no bucket qualifies at the live floor');
+    } else if (!ranked.some((x) => x.affordable)) parts.push('ranked buckets unaffordable');
+    if (!holdingsComplete()) parts.push('holdings incomplete');
+    return parts.join(' · ');
+  }
+
   function decideNextAction(now) {
     sanitizeBooks();
     if (!cfg.running) return { action: 'idle', why: 'paused' };
     if (agreeGate()) return { action: 'idle', why: 'Rules/TOS gate open — manual action required' };
     if (inRestWindow(now)) return { action: 'rest', why: 'order-backed rest window' };
     if (microBreakActive(now)) return { action: 'rest', why: 'daytime micro-break (' + Math.ceil((micro.until - now) / 1000) + 's left)' };
+
+    // Cold start / incomplete holdings: the Market page never loads the full collection, so visit Collection
+    // through the nav link (the page's own /api/holdings read is captured passively; zero extra requests).
+    if (!holdingsComplete() && now >= (S.colSyncNextAt || 0) && S.myAuctionBids.length === 0) {
+      return { action: 'hydrate_holdings', why: 'holdings incomplete (' + (S.colAt ? (S.holdMissing || 0) + ' rows missing versions' : 'never read') + ') — reading Collection' };
+    }
 
     if (cfg.aucSnipeOn && S.liveAuctions.length) {
       let bestSnipe = null;
@@ -1309,7 +1570,7 @@
         const b = BUY_BUCKETS[i];
         if (b.tier !== 1) continue;
         const bk = S.books[b.id];
-        const cooling = bk && bk.failAt && (now - bk.failAt) < 10 * 60000;
+        const cooling = bk && bk.failAt && (!bk.at || bk.failAt > bk.at) && (now - bk.failAt) < probeBackoffMs(bk);
         if (!cooling && (!bk || (now - (bk.at || 0)) > cfg.bookTtlMs)) {
           return { action: 'probe_book', bucket: b, why: 'refresh stale book for ' + b.id };
         }
@@ -1324,7 +1585,7 @@
       if (dqsCands.length) return { action: 'dqs_sell', cands: dqsCands.slice(0, 12), why: 'DQS-v2 ' + dqsCands.length + ' cands (best ' + dqsCands[0].lossPerOrb.toFixed(2) + '/o)' };
     }
     if (maybeStartMicroBreak(now)) return { action: 'rest', why: 'daytime micro-break started' };
-    return { action: 'wait', why: 'all ' + S.openOrders.length + '/4 slots healthy · watching' };
+    return { action: 'wait', why: idleStatusText(now) };
   }
 
   // ═══════════════════════════════════════════════════════════════════════════
@@ -1332,7 +1593,7 @@
   // ═══════════════════════════════════════════════════════════════════════════
   const $ = (sel, root) => (root || document).querySelector(sel);
   const $$ = (sel, root) => Array.from((root || document).querySelectorAll(sel));
-  const txt = (el) => (el ? String(el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim() : '');
+  const txt = (el) => (el ? String(el.textContent || '').replace(/\s+/g, ' ').trim() : '');
   const rnd = (a, b) => Math.floor(a + Math.random() * Math.max(1, b - a));
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   const escRe = (s) => String(s).replace(/[.*+?^$()|[\]\\]/g, '\\$&').replace(/\{/g, '\\{').replace(/\}/g, '\\}');
@@ -1356,7 +1617,7 @@
   function isTradeInControl(el) {
     if (!el) return false;
     try {
-      const t = String(el.innerText || el.textContent || (el.getAttribute && el.getAttribute('aria-label')) || '').replace(/\s+/g, ' ').trim();
+      const t = String(el.textContent || (el.getAttribute && el.getAttribute('aria-label')) || '').replace(/\s+/g, ' ').trim();
       return BANNED_CONTROL_RE.test(t);
     } catch (_) { return false; }
   }
@@ -1445,6 +1706,39 @@
       await sleep(cfg.humanPace ? rnd(600, 1200) : 20);
     }
     return true;
+  }
+
+  // Opens Collection via the site nav so the site itself loads /api/holdings (captured passively).
+  async function executeHydrateHoldings() {
+    const before = S.colAt;
+    S.colSyncTries = (S.colSyncTries || 0) + 1;
+    let ok = false;
+    try {
+      if (location.pathname.startsWith('/collection') && !(S.colAt > before)) {
+        const home = byText(document, 'a, button', /^(Home|GD Gacha)$/i) || $$('a[href="/"]').find((a) => !a.closest('#' + HUD_ID) && shown(a));
+        if (home) { await hpress(home); await waitFor(() => !location.pathname.startsWith('/collection'), 8000); await pace(600, 1200); }
+      }
+      if (await goCollection()) {
+        await waitFor(() => S.holdingsJob, 3000);
+        try { await S.holdingsJob; } catch (_) {}
+        await waitFor(() => holdingsComplete(), 12000);
+        if (!holdingsComplete() && S.pendingHoldings && S.pendingHoldings.j) {
+          await readGdgVersionsIdb();
+          try { await hydrateHoldings(S.pendingHoldings.j); } catch (_) {}
+        }
+        ok = holdingsComplete();
+      }
+    } catch (e) { diagError('holdings-sync', e); }
+    if (ok) { S.colSyncTries = 0; S.colSyncNextAt = 0; diagTrace('holdings', 'complete holdings read from Collection page (' + S.holdings.length + ' stacks)'); }
+    else {
+      const wait = S.colSyncTries <= 1 ? 60 * 1000 : S.colSyncTries === 2 ? 3 * 60000 : 10 * 60000;
+      S.colSyncNextAt = Date.now() + wait;
+      const why = !location.pathname.startsWith('/collection') ? 'Collection page not reachable' : (S.colAt ? 'holdings read incomplete (' + (S.holdMissing || 0) + ' rows missing version metadata)' : 'Collection page did not deliver /api/holdings');
+      S.obs.lastHoldingsSyncFail = why;
+      if (!location.pathname.startsWith('/collection')) diagSelMiss('holdings', why, location.pathname);
+      diagTrace('holdings', why + ' — retry in ' + Math.round(wait / 1000) + 's');
+    }
+    return ok;
   }
 
   async function mktSetFilters(rar, verLbl, setLbl) {
@@ -1654,91 +1948,157 @@
     return out;
   }
 
-  // Live UI Executor 1: Exchange Book Probe (Browse list rows; reads the site's own item quote passively)
+  // Live UI Executor 1: Exchange Book Probe (rewritten in v15.0.1).
+  // Live gachagd.com Browse defaults to the CARDS view (grid of tile buttons, URL has no view=list); the List view
+  // table only renders with ?view=list. v15.0.0 only scanned "table tbody tr", so on the default view it found no
+  // rows, captured 0 quotes and marked every T1 bucket probe-failed without logging a reason.
+  // This probe: opens Exchange → Browse, applies the bucket filters, reads BOTH views (tiles and list rows),
+  // opens up to 6 prints, waits for the site's own /api/market/item answer, closes the item drawer, and records
+  // an exact failure reason (selector miss + diag) whenever it cannot read a book.
+  function browseEntries() {
+    const out = [];
+    const seen = new Set();
+    const push = (btn) => { if (btn && !seen.has(btn) && !btn.closest('#' + HUD_ID) && !btn.closest('[role="dialog"]') && shown(btn)) { seen.add(btn); out.push(btn); } };
+    for (const row of $$('table tbody tr')) {
+      if (!shown(row)) continue;
+      push(row.querySelector('button') || (row.onclick ? row : null) || row);
+    }
+    for (const art of $$('article[data-key], [data-key][data-rarity]')) {
+      if (art.closest('table')) continue;
+      const btn = art.closest('button, a, [role="button"]') || art;
+      push(btn);
+    }
+    return out;
+  }
+  function probeFail(bucket, why, selMiss) {
+    const prev = S.books[bucket.id] && typeof S.books[bucket.id] === 'object' ? S.books[bucket.id] : { top: 0, at: 0 };
+    const fails = (Number(prev.fails) || 0) + 1;
+    S.books[bucket.id] = Object.assign({}, prev, { failAt: Date.now(), failWhy: String(why).slice(0, 160), fails });
+    S.obs.lastProbeFail = { bucket: bucket.id, why: String(why).slice(0, 160), at: Date.now() };
+    S.obs.lastProbeFailBy = Object.assign({}, S.obs.lastProbeFailBy || {}, { [bucket.id]: String(why).slice(0, 160) });
+    if (selMiss) diagSelMiss('probe', why, bucket.id + ' @ ' + location.pathname + location.search);
+    diagSkip('probe', why);
+    diagTrace('probe', bucket.id + ' probe failed: ' + why + ' (fail #' + fails + ')');
+    saveBooks(); saveObs();
+    return false;
+  }
+  async function closeItemDrawer() {
+    const closeIn = (scope) => byText(scope, 'button', /^(Close|Back to.*|Back)$/i) || $$('button[aria-label="Close"]', scope).find((b) => shown(b)) || null;
+    const drawerOpen = () => /[?&]item=/.test(location.search) || !!$$('[role="dialog"]').find((d) => !d.closest('#' + HUD_ID) && shown(d)) || !!closeIn(document);
+    for (let i = 0; i < 3 && drawerOpen(); i++) {
+      const dlg = $$('[role="dialog"]').find((d) => !d.closest('#' + HUD_ID) && shown(d));
+      const scope = dlg || document;
+      const closeBtn = closeIn(scope) || closeIn(document);
+      if (closeBtn) await hpress(closeBtn);
+      else document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', bubbles: true }));
+      await pace(300, 600);
+    }
+    return !drawerOpen();
+  }
   async function executeBookProbe(bucket) {
     S.obs.bookChecks++;
-    const fail = () => {
-      S.books[bucket.id] = Object.assign({}, S.books[bucket.id] || { top: 0, at: 0 }, { failAt: Date.now() });
-      saveBooks(); saveObs();
-      return false;
-    };
-    if (!(await goMarket(null))) return fail();
-    const ex = byText(document, 'button[aria-pressed]', /^Exchange$/);
-    if (ex && !pressed(ex)) { await hpress(ex); await pace(600, 1100); }
-    const browse = byText(document, 'button[aria-pressed]', /^Browse$/);
-    if (browse && !pressed(browse)) { await hpress(browse); await pace(600, 1100); }
-    const verLbl = VER_LABEL[bucket.combo] !== undefined ? VER_LABEL[bucket.combo] : bucket.verLbl;
-    await mktSetFilters(bucket.rarity, verLbl, bucket.set === 'any' ? 'Any' : (SET_LABEL[bucket.set] || bucket.setLbl));
-    await pace(700, 1200);
-    // Sort "Most sales (7d)" so the prints that actually trade are on the first pages (sparse generic buckets).
-    let sortedBySales = false;
     try {
-      const sortSel = $$('select[aria-label="Sort"]').find((s) => !s.closest('#' + HUD_ID) && shown(s) && [...s.options].some((o) => o.value === 'sold'));
-      if (sortSel) {
-        if (sortSel.value !== 'sold') { setSelectValue(sortSel, 'sold'); await pace(700, 1200); }
-        sortedBySales = sortSel.value === 'sold';
-      }
-    } catch (_) {}
-    const scan = browseVolumeScan();
-
-    const quotes = [];
-    for (let pg = 0; pg < 3 && quotes.length < 6; pg++) {
-      const rows = $$('table tbody tr, [role="table"] [role="row"]').filter((r) => !r.closest('#' + HUD_ID) && shown(r) && r.querySelector('button'));
-      for (let t = 0; t < Math.min(3, rows.length) && quotes.length < 6; t++) {
-        const btn = rows[t].querySelector('button');
-        const before = Date.now();
-        if (!(await hpress(btn))) continue;
-        const q = await waitFor(() => {
-          let best = null;
-          for (const v of S.recentItemQuotes.values()) if (v.at >= before && (!best || v.at > best.at)) best = v;
-          return best;
-        }, 5000);
-        if (q) {
-          const parts = String(q.item).split('|');
-          const combo = parts[2] || '';
-          if (parts[0] === 'plain' && combo === bucket.combo && quoteMatchesBucket(q, bucket)) quotes.push(q);
+      if (!(await goMarket(null))) return probeFail(bucket, 'Market page not reachable', true);
+      const ex = byText(document, 'button[aria-pressed]', /^Exchange$/);
+      if (!ex) return probeFail(bucket, 'Exchange tab button missing', true);
+      if (!pressed(ex)) { await hpress(ex); await pace(600, 1100); }
+      const browse = byText(document, 'button[aria-pressed]', /^Browse$/);
+      if (browse && !pressed(browse)) { await hpress(browse); await pace(600, 1100); }
+      await closeItemDrawer();
+      const verLbl = VER_LABEL[bucket.combo] !== undefined ? VER_LABEL[bucket.combo] : bucket.verLbl;
+      await mktSetFilters(bucket.rarity, verLbl, bucket.set === 'any' ? 'Any' : (SET_LABEL[bucket.set] || bucket.setLbl));
+      await pace(700, 1200);
+      // Sort "Most sales (7d)" so the prints that actually trade are on the first pages (sparse generic buckets).
+      let sortedBySales = false;
+      try {
+        const sortSel = $$('select[aria-label="Sort"]').find((s) => !s.closest('#' + HUD_ID) && shown(s) && [...s.options].some((o) => o.value === 'sold'));
+        if (sortSel) {
+          if (sortSel.value !== 'sold') { setSelectValue(sortSel, 'sold'); await pace(700, 1200); }
+          sortedBySales = sortSel.value === 'sold';
         }
-        const closeBtn = byText(document, 'button', /^(Close|Back to|Back)$/i) || $$('button[aria-label="Close"]').find((b) => shown(b));
-        if (closeBtn) { await hpress(closeBtn); await pace(300, 600); }
-        else if (browse || ex) { if (!(await goMarket(null))) break; const bb = byText(document, 'button[aria-pressed]', /^Browse$/); if (bb && !pressed(bb)) { await hpress(bb); await pace(500, 900); } }
-        await pace(300, 600);
+      } catch (_) {}
+      const stale = () => !!document.querySelector('main section[class*="stale"], main [class*="listbox"][class*="stale"]');
+      let entries = await waitFor(() => { const e = browseEntries(); return !stale() && e.length ? e : null; }, 6000) || [];
+      if (!entries.length) {
+        const empty = byText(document, 'p, div, span', /^No cards$/i);
+        return probeFail(bucket, empty ? 'Browse shows "No cards" for ' + bucket.id + ' filters' : 'no Browse tiles or rows rendered (cards/list view)', true);
       }
-      if (quotes.length < 6) {
-        const nextBtn = findPagerNextBtn(document);
-        if (nextBtn) { await hpress(nextBtn); await pace(700, 1200); } else break;
+      const scan = browseVolumeScan();
+
+      const quotes = [];
+      let opened = 0, noQuote = 0, mismatched = 0;
+      const tried = new Set();
+      for (let pg = 0; pg < 3 && quotes.length < 6; pg++) {
+        entries = browseEntries();
+        for (let t = 0, pageOpened = 0; t < entries.length && quotes.length < 6 && pageOpened < 3; t++) {
+          const btn = entries[t];
+          if (!btn || !btn.isConnected || tried.has(btn)) continue;
+          tried.add(btn);
+          opened++; pageOpened++;
+          const seq0 = (S.pageItem && S.pageItem.seq) || 0;
+          const before = Date.now();
+          if (!(await hpress(btn))) continue;
+          const q = await waitFor(() => {
+            if (S.pageItem && S.pageItem.seq > seq0) {
+              const hit = S.recentItemQuotes.get(String(S.pageItem.item));
+              if (hit && hit.at >= before) return hit;
+            }
+            let best = null;
+            for (const v of S.recentItemQuotes.values()) if (v.at >= before && (!best || v.at > best.at)) best = v;
+            return best;
+          }, 5000);
+          if (q) {
+            const parts = String(q.item).split('|');
+            const combo = parts[2] || '';
+            if (parts[0] === 'plain' && combo === bucket.combo && quoteMatchesBucket(q, bucket)) quotes.push(q);
+            else mismatched++;
+          } else noQuote++;
+          await closeItemDrawer();
+          await pace(300, 600);
+        }
+        if (quotes.length < 6) {
+          const nextBtn = findPagerNextBtn(document);
+          if (nextBtn) { await hpress(nextBtn); await pace(700, 1200); await waitFor(() => !stale(), 3500); } else break;
+        }
       }
+      if (!quotes.length) {
+        const why = noQuote >= opened && opened > 0
+          ? 'opened ' + opened + ' Browse prints but no /api/market/item quote arrived'
+          : (mismatched > 0 ? opened + ' prints opened, ' + mismatched + ' quotes did not match bucket ' + bucket.id : 'no Browse print could be opened');
+        return probeFail(bucket, why, noQuote > 0);
+      }
+      const tops = quotes.map((q) => Number(q.topBuy) || 0).sort((a, b) => a - b);
+      const top = tops[tops.length - 1];
+      // Live check Dec 22 2026: the item payload's sales/sold only count sales at/above the last listing price.
+      // Completed sales (including quick-sells and sales into buy orders) show up in volume, recent and week.sales.
+      const soldEvidence = (q) => (Number(q.volume) || 0) >= 1 || (Number(q.recentN) || 0) >= 1 || (Number(q.weekSales) || 0) >= 1
+        || (Number(q.sales) || 0) >= 1 || (Number(q.sold) || 0) > 0;
+      const activePrints = quotes.filter(soldEvidence).length;
+      const browseActive = scan.col >= 0 ? scan.active : 0;
+      // Sparse generic buckets: bucket-wide buy orders fill regularly while any single print sells rarely.
+      // Remember real sales evidence for 24 h, and only drop it after 3 consecutive probes with no evidence.
+      const prev = S.books[bucket.id] && typeof S.books[bucket.id] === 'object' ? S.books[bucket.id] : {};
+      const nowMs = Date.now();
+      let liquidAt = Number(prev.liquidAt) || 0;
+      let misses = Number(prev.misses) || 0;
+      let liquid;
+      if (activePrints >= 1 || browseActive >= 1) { liquid = true; liquidAt = nowMs; misses = 0; }
+      else {
+        misses++;
+        liquid = liquidAt > 0 && (nowMs - liquidAt) <= LIQUID_MEMORY_MS && misses < 3;
+        if (!liquid) liquidAt = 0;
+      }
+      const saleCeil = Math.max(0, ...quotes.map((q) => Math.max(Number(q.recentMax) || 0, Number(q.sold) || 0)));
+      S.obs.bookOk++;
+      diagCount('probe', 'quotes', quotes.length);
+      S.books[bucket.id] = { top, at: Date.now(), liquid, n: quotes.length, active: activePrints, browseRows: scan.rows, browseActive, sortedBySales, saleCeil, liquidAt, misses, fails: 0 };
+      if (activePrints === 0 && liquid) diagTrace('probe', bucket.id + ' kept liquidity memory (0/' + quotes.length + ' sampled prints active, miss ' + misses + '/3)');
+      saveBooks(); saveObs();
+      return true;
+    } catch (e) {
+      diagError('probe', e);
+      return probeFail(bucket, 'exception: ' + String(e && e.message || e).slice(0, 100), false);
     }
-    if (!quotes.length) return fail();
-    const tops = quotes.map((q) => Number(q.topBuy) || 0).sort((a, b) => a - b);
-    const top = tops[tops.length - 1];
-    // Live check Dec 22 2026: the item payload's sales/sold only count sales at/above the last listing price.
-    // Completed sales (including quick-sells and sales into buy orders) show up in volume, recent and week.sales.
-    const soldEvidence = (q) => (Number(q.volume) || 0) >= 1 || (Number(q.recentN) || 0) >= 1 || (Number(q.weekSales) || 0) >= 1
-      || (Number(q.sales) || 0) >= 1 || (Number(q.sold) || 0) > 0;
-    const activePrints = quotes.filter(soldEvidence).length;
-    const browseActive = scan.col >= 0 ? scan.active : 0;
-    // Sparse generic buckets: bucket-wide buy orders fill regularly while any single print sells rarely.
-    // Live Dec 22 2026 (browse, whole bucket): em-leg-holo 31/323 prints active (9.6%), em-leg-fa 39/323 (12%),
-    // so a 6-print probe sees zero active prints ~55% / ~46% of the time. Remember real sales evidence for 24 h,
-    // and only drop it after 3 consecutive probes with no evidence (truly dead buckets never gain evidence).
-    const prev = S.books[bucket.id] && typeof S.books[bucket.id] === 'object' ? S.books[bucket.id] : {};
-    const nowMs = Date.now();
-    let liquidAt = Number(prev.liquidAt) || 0;
-    let misses = Number(prev.misses) || 0;
-    let liquid;
-    if (activePrints >= 1 || browseActive >= 1) { liquid = true; liquidAt = nowMs; misses = 0; }
-    else {
-      misses++;
-      liquid = liquidAt > 0 && (nowMs - liquidAt) <= LIQUID_MEMORY_MS && misses < 3;
-      if (!liquid) liquidAt = 0;
-    }
-    const saleCeil = Math.max(0, ...quotes.map((q) => Math.max(Number(q.recentMax) || 0, Number(q.sold) || 0)));
-    S.obs.bookOk++;
-    diagCount('probe', 'quotes', quotes.length);
-    S.books[bucket.id] = { top, at: Date.now(), liquid, n: quotes.length, active: activePrints, browseRows: scan.rows, browseActive, sortedBySales, saleCeil, liquidAt, misses };
-    if (activePrints === 0 && liquid) diagTrace('probe', bucket.id + ' kept liquidity memory (0/' + quotes.length + ' sampled prints active, miss ' + misses + '/3)');
-    saveBooks(); saveObs();
-    return true;
   }
 
   // Live UI Executor 2: Place Buy Order (Generic skipOwned OR Targeted print order), fail-closed at every step
@@ -1839,7 +2199,7 @@
   }
   // ── Phase 2b: v14.6.15-verified flows for SBO, auction listing and auction sniping ──
   const sboNetFromGross = (gross) => { const g = Math.floor(Number(gross) || 0); return g > 0 ? Math.max(0, g - Math.max(1, Math.floor(g * 0.02))) : 0; };
-  const flatText = (el) => String((el && (el.innerText || el.textContent)) || '').replace(/\s+/g, ' ').trim();
+  const flatText = (el) => String((el && (el.textContent || el.innerText)) || '').replace(/\s+/g, ' ').trim();
   const confirmBox = () => $$('[role="alertdialog"]').find((d) => !d.closest('#' + HUD_ID) && byText(d, 'button', /^Cancel$/)) || null;
 
   async function closeMktDialogs() {
@@ -2309,6 +2669,7 @@
       else if (plan.action === 'cap_guard') await executeCapGuard();
       else if (plan.action === 'place_order' && plan.opp) await executePlaceOrder(plan.opp);
       else if (plan.action === 'probe_book' && plan.bucket) await executeBookProbe(plan.bucket);
+      else if (plan.action === 'hydrate_holdings') await executeHydrateHoldings();
       else if (plan.action === 'auc_list' && plan.cand) await executeAuctionList(plan.cand);
       else if (plan.action === 'sbo_sell' && plan.cand) await executeSboSell(plan.cand);
       else if (plan.action === 'dqs_sell' && plan.cands) await executeDqsBatch(plan.cands);
@@ -2399,7 +2760,7 @@
       if (b.generic) modes.push('G');
       if (b.targeted) modes.push('T');
       let state = 'no-book';
-      if (bk && bk.failAt && (!bk.at || bk.failAt > bk.at)) state = 'probe-failed ' + diagAge(bk.failAt, now);
+      if (bk && bk.failAt && (!bk.at || bk.failAt > bk.at)) state = 'probe-failed ' + diagAge(bk.failAt, now) + (bk.failWhy ? ' (' + bk.failWhy + ')' : '');
       else if (bk && bk.at) state = fresh ? 'fresh' : 'stale';
       if (bk && bk.at && bk.liquid === false) state += '/illiquid';
       const cool = '';
@@ -2446,7 +2807,7 @@
       L.push('Locks: Paid packs OFF=' + paidPacksOff() + ' | Zorin lock ' + AUC_NEVER_KEY + '/' + AUC_NEVER_UID + ' | last-copy DQS ' + (ALLOW_LAST_COPY_DQS ? 'ON (<= ' + DQS_LAST_COPY_MAX_LOSS + '/o)' : 'OFF') +
         ' | auction listings ' + (S.day.aucListed || 0) + '/' + AUC_DAY_CAP + ' | active quarantines ' + quar.length + (quar.length ? ' [' + quar.slice(0, 8).map(([k, t]) => k + ' ' + diagDur(Number(t) - now)).join(', ') + (quar.length > 8 ? ', ...' : '') + ']' : ''));
       L.push('Arms: sell=' + !!S.sellArm + ' sellNow=' + !!S.sellNowArm + ' order=' + !!S.orderArm + ' aucList=' + !!S.aucListArm + ' aucBid=' + !!S.aucBidArm + ' | Interlock blocks ' + S.interlockBlocked + ' | banned controls refused ' + S.tradeInRefused + ' | Rules/TOS gate ' + (agreeGate() ? 'OPEN' : 'closed'));
-      L.push('Data: holdings ' + (S.colPartial ? 'PARTIAL' : S.holdings.length + ' stacks') + ' (read ' + diagAge(S.colAt, now) + ') | orders synced ' + diagAge(S.ordersAt, now) + ' | bids ' + diagAge(S.bidsAt, now) + ' | auctions ' + diagAge(S.auctionsAt, now) + ' | catalog packs ' + Object.keys(S.catalog || {}).length + ' | sellable ' + (S.sellable ? 'yes' : 'no') + ' | update available ' + (S.updateAvail || 'no'));
+      L.push('Data: holdings ' + (S.colPartial ? 'PARTIAL' : S.holdings.length + ' stacks') + ' (read ' + diagAge(S.colAt, now) + ')' + (S.colPartial && S.holdMissing ? ', ' + S.holdMissing + ' rows missing versions' : '') + (S.colPartial && S.obs.lastHoldingsSyncFail ? ', last sync: ' + S.obs.lastHoldingsSyncFail : '') + ' | orders synced ' + diagAge(S.ordersAt, now) + ' | bids ' + diagAge(S.bidsAt, now) + ' | auctions ' + diagAge(S.auctionsAt, now) + ' | catalog packs ' + Object.keys(S.catalog || {}).length + ' | sellable ' + (S.sellable ? 'yes' : 'no') + ' | update available ' + (S.updateAvail || 'no'));
     });
 
     L.push('');
@@ -2466,6 +2827,7 @@
     safe('BookProbe', () => {
       const bookPct = S.obs.bookChecks ? Math.round((100 * S.obs.bookOk) / S.obs.bookChecks) : 0;
       L.push('[Book Probe] runs ' + S.obs.bookChecks + ' | ok ' + S.obs.bookOk + ' (' + bookPct + '%) | failed ' + (S.obs.bookChecks - S.obs.bookOk) + ' | live quotes captured ' + diagC('probe', 'quotes') + ' | TTL ' + Math.round(cfg.bookTtlMs / 60000) + 'm');
+      L.push('   last failure: ' + (S.obs.lastProbeFail ? S.obs.lastProbeFail.bucket + ' — ' + S.obs.lastProbeFail.why + ' (' + diagAge(S.obs.lastProbeFail.at, now) + ')' : 'none') + ' | retry backoff 90s/3m/10m');
     });
     safe('Targeted', () => {
       L.push('[Targeted Sweeper] placed ' + diagC('targeted', 'placedTargeted') + ' | attempts ' + diagC('targeted', 'attempts') + ' | skips: ' + diagMap(DIAG.skips.targeted));
@@ -2611,7 +2973,7 @@
       AUC_NEVER_KEY, AUC_NEVER_UID, AUC_DAY_CAP, FISH_MAX_OPEN, REGEN_CAP, OVF_HARD_MIN_PPO,
       paidPacksOff, apiGet, cardBasePts, quickSellOrbs, marginalCopyPts,
       computeTotalScore, printGroupKey, decodeMods, protectReason, isZorin,
-      hydrateHoldings, forgetSoldCopies, updateWallet, ingestPassiveJson,
+      hydrateHoldings, holdingsComplete, isOpenBuyOrder, orderFillPtsEach, forgetSoldCopies, updateWallet, ingestPassiveJson,
       checkOutboundInterlock, etDayKey, etHour, rollDayIfNeeded, aucDayListFull,
       activeReinvestRate, dynNormalFloor, capGuardActive, orderAffordable,
       cashSpendable, bucketPoolStats, computeBucketBid, rankBuyOpportunities,
@@ -2620,7 +2982,7 @@
       agreeGate, isTradeInControl, hpress, setInputVal, mktSetFilters, findPagerNextBtn,
       rowHasBuyOrderBadge, readActionBarBuyOrderCount, dqsStepRowSafely,
       executeBookProbe, executePlaceOrder, executeDqsBatch, executeSboSell, executeAuctionList, executeAuctionSnipe, executeCapGuard,
-      quarantine, isQuarantined, copyDiagText, buildHud, renderHud, dqsConfirmVerify, nightRestBounds, microBreakActive, maybeStartMicroBreak, micro, humanPointerSequence, DIAG, diagCount, diagSkip, diagSelMiss, diagError, diagTrace, schedulerTick, quoteMatchesBucket,
+      quarantine, isQuarantined, copyDiagText, buildHud, renderHud, dqsConfirmVerify, nightRestBounds, microBreakActive, maybeStartMicroBreak, micro, humanPointerSequence, DIAG, diagCount, diagSkip, diagSelMiss, diagError, diagTrace, schedulerTick, quoteMatchesBucket, executeHydrateHoldings, idleStatusText, browseEntries,
     };
   }
 
