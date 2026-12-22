@@ -1,7 +1,8 @@
 // ==UserScript==
 // @name         GD Gacha - Auto Opener (Points + Signed)
 // @namespace    http://tampermonkey.net/
-// @version      15.0.4
+// @version      15.0.5
+// v15.0.5: Live 16:17-16:38 ET v15.0.4 fixes (Dec 22 2026) - (1) duplicate cleanup cancelled 0 of 11 leg-icon orders because the Orders list "Buy orders" control is a [role="tab"] TabItem (not a <button>) and the BOUGHT cell reads "0 of 1" (not "0/1"); the matcher now finds the tab, accepts both filled formats, checks the Open status, and reads the row rarity from text when no data-rarity marker exists. (2) at 5,000 regen orbs cap_guard ran before sync/cancel/probe and returned false when books were stale or 4+ orders were open, so no book probe ran for 21+ min; cap_guard now syncs Orders, cancels duplicates, places only with a free slot and an affordable real-sale bid, and otherwise runs the next stale book probe.
 // v15.0.4: Buy-order open-list sync + placement verification (Dec 22 2026) - live 15:27-15:29 ET v15.0.3 logged "Placed generic order leg-icon" 5 times with "orders synced never" and open 0/4: S.openOrders only fills from the site's Orders-tab read GET /api/market/mine, which v15 never visited, and a click on the confirm button was counted as placed without checking the site's POST /api/market/orders answer. Now decide() reads the top-level Market "Orders" tab (cold start, every 5 min, and right after each placement) before any order is placed, fails closed with backoff if that read does not arrive, and a placement counts only when the site's own POST /api/market/orders reply is HTTP 2xx without an error; a verified placement is added to S.openOrders at once and confirmed by the next Orders read; server rejections are logged with the real error and quarantine the bucket (or force a re-read on limit / duplicate errors); bucket matching reads string / top-level specs. Bid pricing: buy-order bids now come from the lowest real recent sale (the site's /api/market/item recent list, 7 days) that clears quick-sell after the 2% seller fee, never top standing bid + 1 / QS + 1 / the regen>=4,400 ceiling jump; buckets with no such sale are not bid on; a placement whose seller net does not clear QS is refused. Duplicate open orders of the same spec are cancelled through the Orders tab Cancel button down to 1.
 // v15.0.3: By-rarity buy-order quantity fix (Dec 22 2026) - the live By rarity form starts "How many" at 20, and v15.0.0-15.0.2 only filled the price, so the site asked "Buy order for 20 ... cards" and the confirm check cancelled every generic order. Both forms now find the price and "How many" inputs by their labels, set price and quantity 1, and verify both before pressing Place buy order; booting a newer version clears stale orderfail:* quarantines; confirmOrderDialog is exported for tests; DQS-v2 confirm accepts the site's "Sell N" label used for batches over 50 copies or 10,000 orbs.
 // @description  Ground-up v15.0.0 rebuild for maximum leaderboard pts/day: unified non-escrow capital allocator, 11-bucket dynamic Generic + Targeted buy orders, DQS-v2 difficulty-arbitrage liquidation, live SBO arbitrage, Auction Flip Seller (<=4/day), Auction/Whale Sniper, and zero-burn cap guard.
@@ -20,7 +21,7 @@
   if (window.__gdOpenerRunning) return;
   window.__gdOpenerRunning = true;
 
-  const VERSION = '15.0.4';
+  const VERSION = '15.0.5';
   const HUD_ID = 'gdao-v15-hud';
   const SOURCE_URL = 'https://raw.githubusercontent.com/8htysix/k7q2-notes/main/main.user.js';
 
@@ -378,7 +379,7 @@
     busy: false,
     lastAction: 'init',
     lastError: '',
-    statusLine: 'Booting v15.0.4...',
+    statusLine: 'Booting v15.0.5...',
     navLock: false,
     lastPressAt: 0,
     tradeInRefused: 0,
@@ -1582,6 +1583,18 @@
     return parts.join(' · ');
   }
 
+  // Next tier-1 bucket whose book is missing / stale and not cooling down after a failed probe (null = every T1 book fresh).
+  function nextBucketToProbe(now) {
+    for (let i = 0; i < BUY_BUCKETS.length; i++) {
+      const b = BUY_BUCKETS[i];
+      if (b.tier !== 1) continue;
+      const bk = S.books[b.id];
+      const cooling = bk && bk.failAt && (!bk.at || bk.failAt > bk.at) && (now - bk.failAt) < probeBackoffMs(bk);
+      if (!cooling && (!bk || (now - (bk.at || 0)) > cfg.bookTtlMs)) return b;
+    }
+    return null;
+  }
+
   function decideNextAction(now) {
     sanitizeBooks();
     if (!cfg.running) return { action: 'idle', why: 'paused' };
@@ -1623,15 +1636,8 @@
       }
     }
     if (cfg.buyOrdersOn) {
-      for (let i = 0; i < BUY_BUCKETS.length; i++) {
-        const b = BUY_BUCKETS[i];
-        if (b.tier !== 1) continue;
-        const bk = S.books[b.id];
-        const cooling = bk && bk.failAt && (!bk.at || bk.failAt > bk.at) && (now - bk.failAt) < probeBackoffMs(bk);
-        if (!cooling && (!bk || (now - (bk.at || 0)) > cfg.bookTtlMs)) {
-          return { action: 'probe_book', bucket: b, why: 'refresh stale book for ' + b.id };
-        }
-      }
+      const pb = nextBucketToProbe(now);
+      if (pb) return { action: 'probe_book', bucket: pb, why: 'refresh stale book for ' + pb.id };
     }
     if (!S.colPartial && (S.wallet.regen || 0) < 4200) {
       const aucCands = selectAuctionListCandidates(now);
@@ -2444,21 +2450,27 @@
     try { res.clone().json().then(done).catch(() => done(null)); } catch (_) { done(null); }
   }
   const rowCells = (tr) => [...tr.children].map((td) => txt(td).replace(/\s+/g, ' ').trim());
+  // v15.0.5: rows as the live Orders -> Buy orders table renders them (l86s dump, Dec 22 2026):
+  //   CARD "Legendary Icon cards Any set · New levels only" | PRICE EACH "up to Orbs 2,351" | BOUGHT "0 of 1" | STATUS "Open" | [Cancel]
+  const ORDERS_SITE_VER = { '': 'Standard', foil: 'Holo', 'full-art': 'Full art', icon: 'Icon', golden: 'Gold', 'foil+full-art': 'Holo + Full art' };
   function dupRowMatches(tr, plan) {
     const c = rowCells(tr);
     if (c.length < 5) return false;
     const v = plan.victim, b = plan.bucket;
-    const sp = orderSpecOf(v) || v;
-    const rar = tr.querySelector('[data-rarity]');
-    if (!rar || rar.getAttribute('data-rarity') !== sp.rarity) return false;
     if (!b) return false;
-    if (b.combo && !c[0].includes(b.verLbl + ' cards')) return false;
-    if (!b.combo && /\b(Icon|Holo|Full art|Gold) cards\b/.test(c[0])) return false;
-    if (b.set !== 'any' && !c[0].includes(b.setLbl)) return false;
-    const pr = numOf((c[1] || '').replace(/up to/i, ''));
-    if (pr !== (Number(v.price) || 0)) return false;
-    const q = /^(\d+)\s*\/\s*(\d+)$/.exec(c[2] || '');
+    const sp = orderSpecOf(v) || v;
+    const card = c[0] || '';
+    const rar = tr.querySelector('[data-rarity]');
+    if (rar) { if (rar.getAttribute('data-rarity') !== sp.rarity) return false; }
+    else if (!new RegExp('\\b' + String(sp.rarity || '').replace(/[^a-z]/gi, '') + '\\b', 'i').test(card)) return false;
+    const verLbl = ORDERS_SITE_VER[b.combo] !== undefined ? ORDERS_SITE_VER[b.combo] : b.verLbl;
+    if (b.combo && !card.toLowerCase().includes((verLbl + ' cards').toLowerCase())) return false;
+    if (!b.combo && /\b(Icon|Holo|Full art|Gold) cards\b/i.test(card)) return false;
+    if (b.set !== 'any' && !card.includes(b.setLbl)) return false;
+    if (numOf((c[1] || '').replace(/up to/i, '')) !== (Number(v.price) || 0)) return false;
+    const q = /^(\d+)\s*(?:\/|\bof\b)\s*(\d+)$/i.exec((c[2] || '').trim());
     if (!q || Number(q[1]) !== (Number(v.filled) || 0) || Number(q[2]) !== (Number(v.qty) || 1)) return false;
+    if (!/^open$/i.test((c[3] || '').trim())) return false;
     return true;
   }
   async function executeCancelDuplicate(plan) {
@@ -2474,9 +2486,10 @@
     };
     try {
       if (!(await goOrdersTab(0))) return fail('Orders tab not reachable');
-      const bo = $$('main button').find((x) => !x.closest('#' + HUD_ID) && shown(x) && /^Buy orders\b/.test(txt(x).trim()));
-      if (!bo) return fail('no "Buy orders" list button');
-      if (!pressed(bo)) { await pace(400, 900); await hpress(bo); await pace(900, 1600); }
+      // v15.0.5: the live list switch is a [role="tab"] TabItem ("Buy orders · 11"), marked active with aria-selected.
+      const bo = $$('main [role="tab"], main button').find((x) => !x.closest('#' + HUD_ID) && shown(x) && /^Buy orders\b/i.test(txt(x).trim()));
+      if (!bo) return fail('no "Buy orders" list tab');
+      if (!(bo.getAttribute('aria-selected') === 'true' || pressed(bo))) { await pace(400, 900); await hpress(bo); await pace(900, 1600); }
       await waitFor(() => $$('main table tbody tr').some((tr) => dupRowMatches(tr, plan)), 5000);
       // Re-check against the freshest list: never cancel unless more than one open order of this exact spec is still listed.
       const live = S.openOrders.filter((o) => genericSpecKey(o) === plan.key && realOrderId(o));
@@ -2966,17 +2979,26 @@
   }
 
   // Live UI Executor 7: Zero-Burn Cap Guard (best real-sale-priced buy order -> 1.67-2.27/o Easy/Med micro-overflow)
+  // v15.0.5: live 16:17-16:38 ET at 5,000/5,000 regen, cap_guard owned every tick and returned false while books were stale
+  // (nothing ranked) or 11 duplicates filled the slots, so the stale-book probe below it never ran. Order of work now:
+  // sync Orders -> cancel duplicate / underpriced -> place (free slot + affordable real-sale bid) -> refresh a stale T1 book.
   async function executeCapGuard() {
     S.day.capHits++;
     saveDay();
     if (!cfg.buyOrdersOn) return false;
-    // v15.0.4: cap guard decides before the normal Orders gate, so it reads Orders / cleans duplicates itself first.
-    if (!ordersFresh(Date.now())) return Date.now() >= (S.ordersSyncNextAt || 0) ? await executeSyncOrders() : false;
-    if (Date.now() >= (S.dupCancelNextAt || 0)) { const dup = duplicateCancelPlan(Date.now()); if (dup) return await executeCancelDuplicate(dup); }
-    if (S.openOrders.length >= FISH_MAX_OPEN) return false;
-    const ranked = rankBuyOpportunities(Date.now()).filter((x) => x.affordable);
-    if (!ranked.length) return false;
-    return await executePlaceOrder(ranked[0]);
+    const now = Date.now();
+    if (!ordersFresh(now)) {
+      if (now >= (S.ordersSyncNextAt || 0)) return await executeSyncOrders();
+    } else {
+      if (now >= (S.dupCancelNextAt || 0)) { const dup = duplicateCancelPlan(now); if (dup) return await executeCancelDuplicate(dup); }
+      if (S.openOrders.length < FISH_MAX_OPEN) {
+        const ranked = rankBuyOpportunities(now).filter((x) => x.affordable);
+        if (ranked.length) return await executePlaceOrder(ranked[0]);
+      }
+    }
+    const pb = nextBucketToProbe(Date.now());
+    if (pb) return await executeBookProbe(pb);
+    return false;
   }
 
 
