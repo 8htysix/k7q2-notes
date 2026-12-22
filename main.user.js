@@ -1,7 +1,8 @@
 // ==UserScript==
 // @name         GD Gacha - Auto Opener (Points + Signed)
 // @namespace    http://tampermonkey.net/
-// @version      15.0.3
+// @version      15.0.4
+// v15.0.4: Buy-order open-list sync + placement verification (Dec 22 2026) - live 15:27-15:29 ET v15.0.3 logged "Placed generic order leg-icon" 5 times with "orders synced never" and open 0/4: S.openOrders only fills from the site's Orders-tab read GET /api/market/mine, which v15 never visited, and a click on the confirm button was counted as placed without checking the site's POST /api/market/orders answer. Now decide() reads the top-level Market "Orders" tab (cold start, every 5 min, and right after each placement) before any order is placed, fails closed with backoff if that read does not arrive, and a placement counts only when the site's own POST /api/market/orders reply is HTTP 2xx without an error; a verified placement is added to S.openOrders at once and confirmed by the next Orders read; server rejections are logged with the real error and quarantine the bucket (or force a re-read on limit / duplicate errors); bucket matching reads string / top-level specs. Bid pricing: buy-order bids now come from the lowest real recent sale (the site's /api/market/item recent list, 7 days) that clears quick-sell after the 2% seller fee, never top standing bid + 1 / QS + 1 / the regen>=4,400 ceiling jump; buckets with no such sale are not bid on; a placement whose seller net does not clear QS is refused. Duplicate open orders of the same spec are cancelled through the Orders tab Cancel button down to 1.
 // v15.0.3: By-rarity buy-order quantity fix (Dec 22 2026) - the live By rarity form starts "How many" at 20, and v15.0.0-15.0.2 only filled the price, so the site asked "Buy order for 20 ... cards" and the confirm check cancelled every generic order. Both forms now find the price and "How many" inputs by their labels, set price and quantity 1, and verify both before pressing Place buy order; booting a newer version clears stale orderfail:* quarantines; confirmOrderDialog is exported for tests; DQS-v2 confirm accepts the site's "Sell N" label used for batches over 50 copies or 10,000 orbs.
 // @description  Ground-up v15.0.0 rebuild for maximum leaderboard pts/day: unified non-escrow capital allocator, 11-bucket dynamic Generic + Targeted buy orders, DQS-v2 difficulty-arbitrage liquidation, live SBO arbitrage, Auction Flip Seller (<=4/day), Auction/Whale Sniper, and zero-burn cap guard.
 // @match        https://gachagd.com/*
@@ -19,7 +20,7 @@
   if (window.__gdOpenerRunning) return;
   window.__gdOpenerRunning = true;
 
-  const VERSION = '15.0.3';
+  const VERSION = '15.0.4';
   const HUD_ID = 'gdao-v15-hud';
   const SOURCE_URL = 'https://raw.githubusercontent.com/8htysix/k7q2-notes/main/main.user.js';
 
@@ -31,6 +32,12 @@
   const PAID_PACKS_OFF = true;
   const AUC_DAY_CAP = 4;
   const FISH_MAX_OPEN = 4;
+  // v15.0.4 buy-order pricing constants (declared before the boot-time sanitizeBooks() that uses them)
+  const SELLER_FEE = 0.02;
+  const FILL_WINDOW_MS = 7 * 24 * 3600000; // the site's recent-sales / week window
+  const FILL_KEEP_MAX = 40;
+  const sellerNet = (p) => Math.floor((Math.round(p) * Math.round((1 - SELLER_FEE) * 100)) / 100); // integer math: floor(p * 0.98)
+  const clearsQsAfterFee = (bucket, p) => Number(p) > 0 && sellerNet(Number(p)) > bucket.qs;
   const REGEN_CAP = 5000;
   const OVF_HARD_MIN_PPO = 0.65;
   const DQS_LAST_COPY_MAX_LOSS = 0.65;
@@ -350,6 +357,11 @@
     catalog: {},
     openOrders: [],
     ordersAt: 0,
+    ordersNeedSync: false,
+    ordersSyncTries: 0,
+    ordersSyncNextAt: 0,
+    pendingOrders: [],
+    lastOrderPost: null,
     marketBids: null,
     bidsAt: 0,
     liveAuctions: [],
@@ -359,12 +371,14 @@
     sellArm: null,
     sellNowArm: null,
     orderArm: null,
+    cancelArm: null,
+    lastCancel: null,
     aucListArm: null,
     aucBidArm: null,
     busy: false,
     lastAction: 'init',
     lastError: '',
-    statusLine: 'Booting v15.0.3...',
+    statusLine: 'Booting v15.0.4...',
     navLock: false,
     lastPressAt: 0,
     tradeInRefused: 0,
@@ -878,8 +892,9 @@
     if (path === '/api/market/mine' && method === 'GET') {
       const open = Array.isArray(data.open) ? data.open : null;
       if (open) {
-        S.openOrders = open.filter(isOpenBuyOrder);
+        S.openOrders = mergePendingOrders(open.filter(isOpenBuyOrder), data, now);
         S.ordersAt = now;
+        S.ordersNeedSync = false;
         S.obs.lastOrderSyncAt = now;
         S.ordersShape = { open: open.length, buy: S.openOrders.length, closed: Array.isArray(data.closed) ? data.closed.length : -1 };
       } else {
@@ -919,7 +934,8 @@
         sales: Number(data.sales) || 0,
         volume: Number(data.volume) || 0,
         recentN: Array.isArray(data.recent) ? data.recent.length : 0,
-        recentMax: Array.isArray(data.recent) && data.recent.length ? Math.max(...data.recent.map((x) => Number(x && x.price) || 0)) : 0,
+        // v15.0.4: every completed sale the site lists for this print (price + time), not just the count / max.
+        recent: Array.isArray(data.recent) ? data.recent.map((x) => ({ p: Number(x && x.price) || 0, at: Date.parse((x && x.at) || '') || 0 })).filter((x) => x.p > 0) : [],
         weekSales: data.week && Number(data.week.sales) || 0,
         buys: Array.isArray(data.buys) ? data.buys.slice(0, 6) : [],
         at: now,
@@ -991,6 +1007,10 @@
         return 'blocked by GD Opener: unverified sell-now item';
       }
     }
+    { const cm = method === 'POST' && /^\/api\/market\/orders\/([^/]+)\/cancel$/.exec(path);
+      if (cm && S.cancelArm && !(Date.now() < S.cancelArm.until && S.cancelArm.ids.has(decodeURIComponent(cm[1])))) {
+        return 'blocked by GD Opener: cancel of an order that is not the verified duplicate';
+      } }
     if (path === '/api/market/orders' && S.orderArm) {
       const a = S.orderArm;
       if (Date.now() > a.until || !body) return 'blocked by GD Opener: expired or invalid order arm';
@@ -1030,10 +1050,14 @@
         warn(blockWhy);
         return Promise.reject(new TypeError(blockWhy));
       }
+      let reqBody = '';
+      try { reqBody = typeof init?.body === 'string' ? init.body : ''; } catch (_) { reqBody = ''; }
       const p = origFetch(input, init);
       if (p && typeof p.then === 'function' && path.startsWith('/api/')) {
         p.then((res) => {
           try {
+            if (path === '/api/market/orders' && method === 'POST') noteOrderPost(res, reqBody);
+            if (method === 'POST' && /^\/api\/market\/orders\/[^/]+\/cancel$/.test(path)) noteOrderCancel(path, res);
             if (!res || !res.ok || typeof res.clone !== 'function') return;
             res.clone().json().then((j) => ingestPassiveJson(path, method, j, url)).catch(() => {});
           } catch (_) {}
@@ -1168,11 +1192,9 @@
     return { total: pool.length, unownedExact, unownedLevel, targetedKeys };
   }
 
-  // Buckets with proven live fills in David's v14 history. Every other bucket must EARN a slot with a
-  // fresh live book read that shows seller liquidity; no bucket is ever ranked on theoretical pts/QS.
-  const PROVEN_BUCKETS = new Set(['leg-icon', 'em-leg-fa', 'em-leg-holo']); // informational only: liquidity is required for every bucket
   const LIVE_FLOOR_PPO = 1.35;
   const LIQUID_MEMORY_MS = 24 * 3600000;
+
 
   function sanitizeBooks() {
     if (!S.books || typeof S.books !== 'object' || Array.isArray(S.books)) { S.books = {}; return; }
@@ -1187,6 +1209,8 @@
       b.liquid = b.liquid === true;
       if (b.liquidAt !== undefined) { const l = Number(b.liquidAt); if (Number.isFinite(l) && l > 0) b.liquidAt = l; else delete b.liquidAt; }
       if (b.misses !== undefined) { const m = Number(b.misses); if (Number.isFinite(m) && m >= 0) b.misses = Math.floor(m); else delete b.misses; }
+      b.recentFills = Array.isArray(b.recentFills) ? b.recentFills.filter((f) => f && Number(f.p) > 0 && Number.isFinite(Number(f.at))).map((f) => ({ p: Number(f.p), at: Number(f.at), item: String(f.item || '') })).slice(0, FILL_KEEP_MAX) : [];
+      delete b.saleCeil;
     }
   }
 
@@ -1200,42 +1224,45 @@
     return { top: Number.isFinite(top) && top > 0 ? top : 0, at, liquid: b.liquid === true, n: b.n };
   }
 
-  // Price a seller will actually accept: at least QS + 1 (below QS they quick-sell) and top bid + 1.
-  function liveClearingPrice(bucket, book) {
-    const top = book ? Math.max(0, Number(book.top) || 0) : 0;
-    return Math.max(bucket.qs + 1, top + 1);
+  // v15.0.4 bid pricing: the bid is the LOWEST REAL RECENT SALE of this bucket's prints that still clears quick-sell
+  // after the site's 2% seller fee (floor(p * 0.98) > QS), taken from the site's own /api/market/item "recent" list.
+  // Never the top standing bid + 1, never QS + 1, never a guessed margin, never a step-up over time.
+  // Live Dec 22 2026 (v15.0.3): leg-icon 2,351o (top 2,350 + 1), em-leg-fa 451o (seller nets 442 < QS 450),
+  // em-leg-holo 376o (nets 369 < QS 375) - none of them fill.
+  function qualifyingFills(bucket, book, now) {
+    const arr = book && Array.isArray(book.recentFills) ? book.recentFills : [];
+    return arr.filter((f) => f && clearsQsAfterFee(bucket, f.p) && Number(f.at) > 0 && (now - Number(f.at)) <= FILL_WINDOW_MS);
   }
 
   function computeBucketBid(bucket, now) {
     const hardCeil = Math.floor(bucket.pts / LIVE_FLOOR_PPO);
     const book = bookFreshFor(bucket, now);
-    const lrn = S.learn[bucket.id] || { fills: 0, misses: 0, lastBid: 0 };
-    const proven = PROVEN_BUCKETS.has(bucket.id) || (Number(lrn.fills) || 0) >= 2;
-    if (!book) return { bid: 0, ppo: 0, eligible: false, why: 'no fresh live book — probe before pricing (never price from QS alone)' };
-    const livePrice = liveClearingPrice(bucket, book);
-    // Live sample Dec 22 2026: em-leg-fa / em-leg-holo show standing bids but 0 sales across sampled prints.
-    // Every bucket (proven included) must show real seller-side sales evidence before it can take a slot.
-    if (book && book.liquid !== true && (Number(lrn.fills) || 0) < 2) {
-      return { bid: 0, ppo: bucket.pts / livePrice, eligible: false, why: 'no live seller liquidity evidence', livePrice };
+    if (!book) return { bid: 0, ppo: 0, eligible: false, why: 'no fresh live book - probe before pricing' };
+    const fills = qualifyingFills(bucket, S.books[bucket.id], now);
+    if (!fills.length) {
+      return { bid: 0, ppo: 0, eligible: false, why: 'no recent real sale above QS ' + bucket.qs + 'o after 2% fee - not guessing a bid', hardCeil };
     }
-    // Below-QS bid wall: buyers are parked under quick-sell, so sellers quick-sell or list instead of filling buy orders.
-    // Live Dec 22 2026: em-myth-foil top 1500 < QS 1875 and em-myth-gold top 900 < QS 1125, with sales only at 2000-7500.
+    const minFill = Math.min(...fills.map((f) => f.p));
     const topBid = Number(book.top) || 0;
-    if (topBid > 0 && topBid < bucket.qs && (Number(lrn.fills) || 0) < 2) {
-      return { bid: 0, ppo: bucket.pts / livePrice, eligible: false, why: 'top bid ' + topBid + 'o below quick-sell ' + bucket.qs + 'o (sellers will not fill)', livePrice };
+    // A standing bid above the lowest real sale is filled first, so never bid under it (equal, never +1).
+    const bid = Math.max(minFill, topBid);
+    const base = { minFill, fillN: fills.length, bookTop: topBid, livePrice: bid, hardCeil, bookFresh: true };
+    if (!clearsQsAfterFee(bucket, bid)) return Object.assign(base, { bid: 0, ppo: bucket.pts / bid, eligible: false, why: bid + 'o does not clear QS after 2% fee' });
+    if (bucket.pts / bid < LIVE_FLOOR_PPO - 1e-9) {
+      return Object.assign(base, { bid: 0, ppo: bucket.pts / bid, eligible: false, why: 'lowest real sale ' + bid + 'o = ' + (bucket.pts / bid).toFixed(2) + '/o < floor ' + LIVE_FLOOR_PPO });
     }
-    if (bucket.pts / livePrice < LIVE_FLOOR_PPO) {
-      return { bid: 0, ppo: bucket.pts / livePrice, eligible: false, why: 'live ' + livePrice + 'o = ' + (bucket.pts / livePrice).toFixed(2) + '/o < floor', livePrice };
-    }
-    let target = livePrice;
-    if (target > hardCeil) target = hardCeil;
-    if ((S.wallet.regen || 0) >= 4400) target = hardCeil; // cap-guard escalation stays at the floor price
-    return { bid: target, ppo: bucket.pts / target, hardCeil, eligible: true, bookFresh: Boolean(book), bookTop: book ? Number(book.top) || 0 : 0, livePrice };
+    return Object.assign(base, { bid, ppo: bucket.pts / bid, eligible: true });
   }
 
   function orderMatchesBucket(o, bucket) {
     if (!o) return false;
-    if (o.spec) return o.spec.rarity === bucket.rarity && (o.spec.combo || '') === bucket.combo && (o.spec.set || 'any') === bucket.set;
+    const sp = orderSpecOf(o) || (!o.item && typeof o.rarity === 'string' ? o : null);
+    if (sp) {
+      const combo = Array.isArray(sp.combo) ? sp.combo.map((x) => (x === 'holo' ? 'foil' : x)).join('+') : String(sp.combo || '');
+      if (sp.rarity !== bucket.rarity || combo !== bucket.combo) return false;
+      // A spec that does not say its set matches every bucket with the same rarity + version (never a duplicate).
+      return sp.set == null || sp.set === '' || String(sp.set) === bucket.set;
+    }
     if (o.item) {
       const p = String(o.item).split('|');
       if (p[0] !== 'plain' || (p[2] || '') !== bucket.combo) return false;
@@ -1577,9 +1604,19 @@
       if (bestSnipe) return { action: 'auc_snipe', cand: bestSnipe, why: 'snipe ' + bestSnipe.auc.card.name + ' @ ' + bestSnipe.minBid + 'o (' + bestSnipe.ppo.toFixed(2) + '/o)' };
     }
     if (capGuardActive(now)) {
-      return { action: 'cap_guard', why: 'regen ' + S.wallet.regen + '/5000 — escalate T1 bids / micro-overflow' };
+      return { action: 'cap_guard', why: 'regen ' + S.wallet.regen + '/5000 — place best real-sale-priced order / micro-overflow' };
     }
-    if (cfg.buyOrdersOn && S.openOrders.length < FISH_MAX_OPEN) {
+    // v15.0.4: know the real open buy orders before placing / counting slots (cold start read "orders synced never", open 0/4).
+    if (cfg.buyOrdersOn && !ordersFresh(now) && now >= (S.ordersSyncNextAt || 0)) {
+      return { action: 'sync_orders', why: !S.ordersAt ? 'open buy orders never synced - reading Orders tab' : S.ordersNeedSync ? 'confirming open buy orders after a placement - reading Orders tab' : 'open buy orders read is stale - reading Orders tab' };
+    }
+    if (cfg.buyOrdersOn && ordersFresh(now) && now >= (S.dupCancelNextAt || 0)) {
+      const dup = duplicateCancelPlan(now);
+      if (dup) return { action: 'cancel_duplicate', plan: dup, why: dup.kind === 'underpriced'
+        ? 'cancel underpriced ' + dup.key + ' @ ' + dup.victim.price + 'o (real-sale bid now ' + dup.target + 'o)'
+        : 'cancel duplicate ' + dup.key + ' @ ' + dup.victim.price + 'o (' + dup.count + ' open of this spec, keeping 1' + (S.openOrders.length > FISH_MAX_OPEN ? '; ' + S.openOrders.length + ' open > ' + FISH_MAX_OPEN + ' slots' : '') + ')' };
+    }
+    if (cfg.buyOrdersOn && ordersFresh(now) && S.openOrders.length < FISH_MAX_OPEN) {
       const ranked = rankBuyOpportunities(now).filter((x) => x.affordable);
       if (ranked.length) {
         return { action: 'place_order', opp: ranked[0], why: 'slot ' + (S.openOrders.length + 1) + '/4 -> ' + ranked[0].mode + ' ' + ranked[0].bucket.id + ' @ ' + ranked[0].bid + 'o' };
@@ -2171,10 +2208,25 @@
         liquid = liquidAt > 0 && (nowMs - liquidAt) <= LIQUID_MEMORY_MS && misses < 3;
         if (!liquid) liquidAt = 0;
       }
-      const saleCeil = Math.max(0, ...quotes.map((q) => Math.max(Number(q.recentMax) || 0, Number(q.sold) || 0)));
+      // v15.0.4: keep every real recent sale of the sampled prints (merged with earlier probes, deduped, 7-day window).
+      const fillSeen = new Set();
+      const recentFills = [];
+      const addFill = (f, item) => {
+        const pz = Number(f && f.p) || 0, at = Number(f && f.at) || 0;
+        if (!(pz > 0) || !(at > 0) || nowMs - at > FILL_WINDOW_MS) return;
+        const k = item + '|' + at + '|' + pz;
+        if (fillSeen.has(k)) return;
+        fillSeen.add(k); recentFills.push({ p: pz, at, item });
+      };
+      for (const q of quotes) for (const f of (Array.isArray(q.recent) ? q.recent : [])) addFill(f, String(q.item || ''));
+      for (const f of (Array.isArray(prev.recentFills) ? prev.recentFills : [])) addFill(f, String(f.item || ''));
+      recentFills.sort((a, b) => b.at - a.at);
+      if (recentFills.length > FILL_KEEP_MAX) recentFills.length = FILL_KEEP_MAX;
+      const qual = recentFills.filter((f) => clearsQsAfterFee(bucket, f.p));
+      const minFill = qual.length ? Math.min(...qual.map((f) => f.p)) : 0;
       S.obs.bookOk++;
       diagCount('probe', 'quotes', quotes.length);
-      S.books[bucket.id] = { top, at: Date.now(), liquid, n: quotes.length, active: activePrints, browseRows: scan.rows, browseActive, sortedBySales, saleCeil, liquidAt, misses, fails: 0 };
+      S.books[bucket.id] = { top, at: Date.now(), liquid, n: quotes.length, active: activePrints, browseRows: scan.rows, browseActive, sortedBySales, recentFills, minFill, liquidAt, misses, fails: 0 };
       if (activePrints === 0 && liquid) diagTrace('probe', bucket.id + ' kept liquidity memory (0/' + quotes.length + ' sampled prints active, miss ' + misses + '/3)');
       saveBooks(); saveObs();
       return true;
@@ -2230,11 +2282,250 @@
     return '';
   }
 
+  // ── v15.0.4: open buy-order sync + placement verification ──
+  const ORDERS_SYNC_TTL = 5 * 60000;
+  const PENDING_ORDER_TTL = 10 * 60000;
+  function ordersFresh(now) {
+    return S.ordersAt > 0 && !S.ordersNeedSync && (now - S.ordersAt) <= ORDERS_SYNC_TTL;
+  }
+  function sameOrderSlot(a, b) {
+    if (!a || !b) return false;
+    if (a.id && b.id && !String(a.id).startsWith('local-') && !String(b.id).startsWith('local-')) return String(a.id) === String(b.id);
+    if (a.item || b.item) return !!a.item && !!b.item && String(a.item) === String(b.item);
+    const sa = orderSpecOf(a) || (typeof a.rarity === 'string' ? a : null);
+    const sb = orderSpecOf(b) || (typeof b.rarity === 'string' ? b : null);
+    if (!sa || !sb) return false;
+    const cb = (x) => Array.isArray(x.combo) ? x.combo.join('+') : String(x.combo || '');
+    return sa.rarity === sb.rarity && cb(sa) === cb(sb) && String(sa.set || 'any') === String(sb.set || 'any');
+  }
+  // A fresh /api/market/mine read replaces the list; a just-placed order the read does not show yet (and that is not closed) stays listed.
+  function mergePendingOrders(server, data, now) {
+    const closed = Array.isArray(data && data.closed) ? data.closed : [];
+    const keep = [];
+    for (const p of S.pendingOrders || []) {
+      if (!p || !p.order || now - p.at > PENDING_ORDER_TTL) continue;
+      if (server.some((o) => sameOrderSlot(o, p.order)) || closed.some((o) => sameOrderSlot(o, p.order))) continue;
+      keep.push(p);
+    }
+    S.pendingOrders = keep;
+    return server.concat(keep.map((p) => p.order));
+  }
+  // Passive record of the site's own reply to POST /api/market/orders (buy side only), success or error. No extra request.
+  function noteOrderPost(res, reqBody) {
+    let req = null;
+    try { req = reqBody ? JSON.parse(reqBody) : null; } catch (_) { req = null; }
+    if (req && String(req.side || 'buy').toLowerCase() !== 'buy') return;
+    const at = Date.now();
+    const status = res ? Number(res.status) || 0 : 0;
+    const done = (j) => {
+      const err = j && typeof j === 'object' ? (j.error || j.message || null) : null;
+      const ok = !!(res && res.ok) && !err;
+      S.lastOrderPost = { at, ok, status, data: j && typeof j === 'object' ? j : null, error: ok ? null : String(err || ('HTTP ' + status)), req };
+    };
+    if (!res || typeof res.clone !== 'function') { done(null); return; }
+    try { res.clone().json().then(done).catch(() => done(null)); } catch (_) { done(null); }
+  }
+  async function waitForOrderPost(since, timeoutMs) {
+    await waitFor(() => S.lastOrderPost && S.lastOrderPost.at >= since, timeoutMs);
+    return S.lastOrderPost && S.lastOrderPost.at >= since ? S.lastOrderPost : null;
+  }
+  function optimisticOrder(opp, price, post) {
+    const d = post && post.data;
+    const cand = d && typeof d === 'object' ? (d.order && typeof d.order === 'object' ? d.order : (Array.isArray(d.orders) && d.orders[0] && typeof d.orders[0] === 'object' ? d.orders[0] : (d.id ? d : null))) : null;
+    const o = cand ? Object.assign({}, cand) : {};
+    o.side = 'buy';
+    if (o.status == null) o.status = 'open';
+    o.price = Number(o.price) || price;
+    o.qty = Number(o.qty) || 1;
+    o.filled = Number(o.filled) || 0;
+    if (opp.mode === 'generic') {
+      const sp = orderSpecOf(o) || {};
+      o.spec = Object.assign({}, sp, { rarity: sp.rarity || opp.bucket.rarity, combo: sp.combo != null && sp.combo !== '' ? sp.combo : (sp.rarity ? (sp.combo || '') : opp.bucket.combo), set: sp.set || opp.bucket.set });
+      delete o.item;
+    } else {
+      o.item = o.item || ('plain|' + opp.targetKey + '|' + opp.bucket.combo + '|1');
+    }
+    if (!o.id) o.id = 'local-' + opp.mode + '-' + opp.bucket.id + '-' + Date.now();
+    o.localPending = true;
+    return o;
+  }
+  // Decides whether a confirmed click really placed the order. Returns true only on a verified HTTP 2xx reply.
+  function settleOrderPost(opp, price, post) {
+    const tag = opp.mode + ' ' + opp.bucket.id;
+    const qkey = 'orderfail:' + opp.mode + ':' + opp.bucket.id;
+    if (!post) {
+      S.lastError = 'order ' + tag + ': no reply from POST /api/market/orders within 5 s - not counted as placed';
+      warn(S.lastError); diagSkip(opp.mode === 'targeted' ? 'targeted' : 'orders', 'no server reply after confirm'); diagTrace('orders', 'unverified ' + tag + ': no POST reply - re-reading Orders');
+      S.ordersNeedSync = true;
+      quarantine(qkey, 10 * 60000);
+      return false;
+    }
+    if (!post.ok) {
+      const err = String(post.error || ('HTTP ' + post.status));
+      S.lastError = 'order ' + tag + ': server rejected POST /api/market/orders (HTTP ' + post.status + '): ' + err;
+      warn(S.lastError); diagSkip(opp.mode === 'targeted' ? 'targeted' : 'orders', 'server rejected HTTP ' + post.status); diagTrace('orders', 'rejected ' + tag + ' HTTP ' + post.status + ': ' + err.slice(0, 120));
+      if (/limit|maximum|max\b|too many|already|exist|duplicate|open orders/i.test(err) || post.status === 409) {
+        S.ordersAt = 0; S.ordersNeedSync = true;
+        quarantine(qkey, 5 * 60000);
+      } else {
+        quarantine(qkey, 30 * 60000);
+      }
+      return false;
+    }
+    const o = optimisticOrder(opp, price, post);
+    if (!S.openOrders.some((x) => sameOrderSlot(x, o))) S.openOrders.push(o);
+    S.pendingOrders = (S.pendingOrders || []).filter((p) => !sameOrderSlot(p.order, o)).concat([{ at: Date.now(), order: o }]);
+    S.ordersNeedSync = true;
+    return true;
+  }
+
+  // ── v15.0.4: duplicate open buy-order cleanup ──
+  // Live Dec 22 2026: v15.0.3 placed 11 generic leg-icon orders @ 2,351o because it never read its open orders.
+  // After a fresh Orders read, extras of the exact same generic spec (same rarity + version + set) are cancelled one per tick
+  // through the Orders -> "Buy orders" list row Cancel button (the site cancels immediately, no confirm box), keeping one.
+  function genericSpecKey(o) {
+    if (!o || o.item) return null;
+    const sp = orderSpecOf(o) || (typeof o.rarity === 'string' ? o : null);
+    if (!sp || typeof sp.rarity !== 'string') return null;
+    const combo = Array.isArray(sp.combo) ? sp.combo.map((x) => (x === 'holo' ? 'foil' : x)).join('+') : String(sp.combo || '');
+    return sp.rarity + '|' + combo + '|' + String(sp.set || 'any');
+  }
+  const realOrderId = (o) => !!o && o.id != null && !String(o.id).startsWith('local-') && !o.localPending;
+  function duplicateOrderGroups() {
+    const groups = new Map();
+    for (const o of S.openOrders) {
+      const k = genericSpecKey(o);
+      if (!k || !realOrderId(o)) continue;
+      if (!groups.has(k)) groups.set(k, []);
+      groups.get(k).push(o);
+    }
+    return [...groups.entries()].filter(([, arr]) => arr.length > 1).map(([key, arr]) => ({ key, orders: arr }));
+  }
+  // An open generic order priced under the bucket's current real-sale bid (e.g. the v15.0.3 leg-icon 2,351o orders) holds the
+  // bucket's only slot and does not fill: cancel it so the next tick places at the real-sale price. Exact-set matches only.
+  function underpricedCancelPlan(now) {
+    for (const o of S.openOrders) {
+      const k = genericSpecKey(o);
+      if (!k || !realOrderId(o) || (Number(o.filled) || 0) > 0) continue;
+      const sp = orderSpecOf(o) || o;
+      const bucket = BUY_BUCKETS.find((b) => b.generic && orderMatchesBucket(o, b) && String(sp.set || 'any') === b.set);
+      if (!bucket) continue;
+      const pr = computeBucketBid(bucket, now);
+      const price = Number(o.price) || 0;
+      if (pr.eligible && price > 0 && price < pr.bid) return { kind: 'underpriced', key: k, keep: null, victim: o, bucket, count: 1, target: pr.bid, groupIds: [String(o.id)] };
+    }
+    return null;
+  }
+  function duplicateCancelPlan(now) {
+    const gs = duplicateOrderGroups();
+    if (!gs.length) return underpricedCancelPlan(now || Date.now());
+    gs.sort((a, b) => b.orders.length - a.orders.length);
+    const g = gs[0];
+    const price = (o) => Number(o.price) || 0;
+    const created = (o) => { const t = Date.parse(o.createdAt || o.created_at || ''); return Number.isFinite(t) ? t : Infinity; };
+    // Keep the highest-priced copy (ties: the oldest); cancel one of the others, lowest price first.
+    const sorted = g.orders.slice().sort((a, b) => price(b) - price(a) || created(a) - created(b));
+    const keep = sorted[0];
+    const victims = sorted.slice(1).sort((a, b) => price(a) - price(b));
+    const victim = victims[0];
+    const bucket = BUY_BUCKETS.find((b) => orderMatchesBucket(victim, b)) || null;
+    return { kind: 'duplicate', key: g.key, keep, victim, bucket, count: g.orders.length, groupIds: g.orders.map((o) => String(o.id)) };
+  }
+  function noteOrderCancel(path, res) {
+    const id = decodeURIComponent((/^\/api\/market\/orders\/([^/]+)\/cancel$/.exec(path) || [])[1] || '');
+    const at = Date.now();
+    const status = res ? Number(res.status) || 0 : 0;
+    const done = (j) => {
+      const err = j && typeof j === 'object' ? (j.error || j.message || null) : null;
+      S.lastCancel = { at, id, ok: !!(res && res.ok) && !err, status, error: err ? String(err) : null };
+      S.cancelSeq = (S.cancelSeq || 0) + 1;
+    };
+    if (!res || typeof res.clone !== 'function') { done(null); return; }
+    try { res.clone().json().then(done).catch(() => done(null)); } catch (_) { done(null); }
+  }
+  const rowCells = (tr) => [...tr.children].map((td) => txt(td).replace(/\s+/g, ' ').trim());
+  function dupRowMatches(tr, plan) {
+    const c = rowCells(tr);
+    if (c.length < 5) return false;
+    const v = plan.victim, b = plan.bucket;
+    const sp = orderSpecOf(v) || v;
+    const rar = tr.querySelector('[data-rarity]');
+    if (!rar || rar.getAttribute('data-rarity') !== sp.rarity) return false;
+    if (!b) return false;
+    if (b.combo && !c[0].includes(b.verLbl + ' cards')) return false;
+    if (!b.combo && /\b(Icon|Holo|Full art|Gold) cards\b/.test(c[0])) return false;
+    if (b.set !== 'any' && !c[0].includes(b.setLbl)) return false;
+    const pr = numOf((c[1] || '').replace(/up to/i, ''));
+    if (pr !== (Number(v.price) || 0)) return false;
+    const q = /^(\d+)\s*\/\s*(\d+)$/.exec(c[2] || '');
+    if (!q || Number(q[1]) !== (Number(v.filled) || 0) || Number(q[2]) !== (Number(v.qty) || 1)) return false;
+    return true;
+  }
+  async function executeCancelDuplicate(plan) {
+    if (!plan || !plan.victim || !realOrderId(plan.victim)) return false;
+    if (!ordersFresh(Date.now())) { S.ordersNeedSync = true; return false; }
+    const fail = (why) => {
+      S.lastError = 'cancel duplicate ' + plan.key + ': ' + why;
+      warn(S.lastError); diagSkip('orders', 'dup cancel: ' + why); diagTrace('orders', 'duplicate cleanup failed: ' + why);
+      if (DIAG_SEL_MISS_RE.test(why)) diagSelMiss('orders', why);
+      S.dupCancelFails = (S.dupCancelFails || 0) + 1;
+      S.dupCancelNextAt = Date.now() + (S.dupCancelFails <= 1 ? 60000 : S.dupCancelFails === 2 ? 3 * 60000 : 15 * 60000);
+      return false;
+    };
+    try {
+      if (!(await goOrdersTab(0))) return fail('Orders tab not reachable');
+      const bo = $$('main button').find((x) => !x.closest('#' + HUD_ID) && shown(x) && /^Buy orders\b/.test(txt(x).trim()));
+      if (!bo) return fail('no "Buy orders" list button');
+      if (!pressed(bo)) { await pace(400, 900); await hpress(bo); await pace(900, 1600); }
+      await waitFor(() => $$('main table tbody tr').some((tr) => dupRowMatches(tr, plan)), 5000);
+      // Re-check against the freshest list: never cancel unless more than one open order of this exact spec is still listed.
+      const live = S.openOrders.filter((o) => genericSpecKey(o) === plan.key && realOrderId(o));
+      if (plan.kind === 'underpriced') {
+        const still = live.some((o) => String(o.id) === String(plan.victim.id)) && plan.bucket && (Number(plan.victim.price) || 0) < (computeBucketBid(plan.bucket, Date.now()).bid || 0);
+        if (!still) { diagTrace('orders', 'underpriced cleanup: ' + plan.key + ' no longer underpriced / open'); return false; }
+      } else if (live.length < 2) { diagTrace('orders', 'duplicate cleanup: ' + plan.key + ' no longer duplicated (' + live.length + ')'); return false; }
+      const rows = $$('main table tbody tr').filter((tr) => shown(tr) && dupRowMatches(tr, plan));
+      const samePrice = live.filter((o) => (Number(o.price) || 0) === (Number(plan.victim.price) || 0) && (Number(o.filled) || 0) === (Number(plan.victim.filled) || 0) && (Number(o.qty) || 1) === (Number(plan.victim.qty) || 1));
+      if (!rows.length) return fail('duplicate row not found (' + plan.key + ' @ ' + plan.victim.price + 'o)');
+      if (rows.length !== samePrice.length) return fail('could not match rows to orders (' + rows.length + ' rows, ' + samePrice.length + ' orders)');
+      const btn = $$('button', rows[rows.length - 1]).find((x) => /^Cancel$/.test(txt(x).trim()) && !x.disabled && shown(x));
+      if (!btn) return fail('no Cancel button on the duplicate row');
+      const allowed = new Set(samePrice.map((o) => String(o.id)));
+      // If the kept order shares this price, its id is allowed too: any one of identical rows may go, one copy always remains.
+      const seq = S.cancelSeq || 0;
+      S.cancelArm = { ids: allowed, until: Date.now() + 25000 };
+      try {
+        await pace(600, 1200);
+        if (!(await hpress(btn))) return fail('Cancel button not pressed');
+        await waitFor(() => (S.cancelSeq || 0) > seq, 8000);
+      } finally { S.cancelArm = null; }
+      const r = S.lastCancel;
+      if (!((S.cancelSeq || 0) > seq && r && r.ok && allowed.has(String(r.id)))) {
+        S.ordersNeedSync = true;
+        return fail(r && (S.cancelSeq || 0) > seq ? 'cancel refused (' + (r.error || ('HTTP ' + r.status)) + (allowed.has(String(r.id)) ? '' : ', unexpected id ' + r.id) + ')' : 'no answer from the cancel');
+      }
+      S.openOrders = S.openOrders.filter((o) => String(o && o.id) !== String(r.id));
+      S.pendingOrders = (S.pendingOrders || []).filter((p) => String(p.order && p.order.id) !== String(r.id));
+      S.ordersNeedSync = true;
+      S.dupCancelFails = 0; S.dupCancelNextAt = 0;
+      diagCount('orders', 'cancelled');
+      log('Cancelled ' + (plan.kind === 'underpriced' ? 'underpriced (real-sale bid ' + plan.target + 'o) ' : 'duplicate ') + plan.key + ' order ' + r.id + ' @ ' + plan.victim.price + 'o (' + (live.length - 1) + ' left of this spec)');
+      diagTrace('orders', 'cancelled duplicate ' + plan.key + ' ' + r.id + ' (' + (live.length - 1) + ' left)');
+      return true;
+    } catch (e) { diagError('dup-cancel', e); return fail(String(e && e.message || e)); }
+  }
+
   // Live UI Executor 2: Place Buy Order (Generic skipOwned OR Targeted print order), fail-closed at every step
   async function executePlaceOrder(opp) {
     if (!opp || !orderAffordable(opp.bid)) return false;
+    // v15.0.4: never place while the real open-order list is unknown or stale, when 4 are open, or on a bucket already open.
+    if (!ordersFresh(Date.now())) { S.ordersNeedSync = true; diagSkip('orders', 'open orders not synced'); diagTrace('orders', 'placement held: open buy orders not synced yet'); return false; }
+    if (S.openOrders.length >= FISH_MAX_OPEN) { diagSkip('orders', 'all 4 slots open'); return false; }
+    if (opp.mode === 'generic' && hasOpenOrderFor('generic', opp.bucket)) { diagSkip('orders', 'bucket already has an open order'); return false; }
+    if (opp.mode === 'targeted' && opp.targetKey && S.openOrders.some((o) => o && String(o.item || '') === 'plain|' + opp.targetKey + '|' + opp.bucket.combo + '|1')) { diagSkip('targeted', 'print already has an open order'); return false; }
     const price = Math.round(opp.bid);
     if (!(price > 0) || opp.bucket.pts / price < LIVE_FLOOR_PPO - 1e-9) return false;
+    if (!clearsQsAfterFee(opp.bucket, price)) { diagSkip('orders', 'bid does not clear QS after 2% fee'); return false; }
     const note = (why) => { S.lastError = 'order ' + opp.mode + ' ' + opp.bucket.id + ': ' + why; warn(S.lastError); diagSkip(opp.mode === 'targeted' ? 'targeted' : 'orders', why); diagTrace('orders', 'fail ' + opp.mode + ' ' + opp.bucket.id + ': ' + why); if (DIAG_SEL_MISS_RE.test(why)) diagSelMiss('orders', why); quarantine('orderfail:' + opp.mode + ':' + opp.bucket.id, 30 * 60000); };
     if (opp.mode === 'generic') {
       if (!(await goExchangeBuy('By rarity'))) { note('By rarity form not reachable'); return false; }
@@ -2250,8 +2541,10 @@
       S.orderArm = { until: Date.now() + 25000, maxPrice: price, mode: 'generic', bucket: opp.bucket.id, rarity: opp.bucket.rarity, combo: opp.bucket.combo, set: opp.bucket.set };
       try {
         if (!(await hpress(placeBtn))) return false;
+        const beforeConfirm = Date.now();
         const res = await confirmOrderDialog(1, price);
         if (!res.ok) { note(res.why); return false; }
+        if (!settleOrderPost(opp, price, await waitForOrderPost(beforeConfirm, 5000))) return false;
         S.learn[opp.bucket.id] = Object.assign({ fills: 0, misses: 0, avgWaitMin: 60 }, S.learn[opp.bucket.id], { lastBid: price, lastAt: Date.now() });
         saveLearn();
         log('Placed generic order ' + opp.bucket.id + ' @ ' + price + 'o'); diagCount('orders', 'placedGeneric');
@@ -2305,8 +2598,10 @@
       S.orderArm = { until: Date.now() + 25000, maxPrice: price, mode: 'targeted', bucket: opp.bucket.id, item };
       try {
         if (!(await hpress(placeBtn))) return false;
+        const beforeConfirmT = Date.now();
         const res = await confirmOrderDialog(1, price);
         if (!res.ok) { note(res.why); return false; }
+        if (!settleOrderPost(opp, price, await waitForOrderPost(beforeConfirmT, 5000))) return false;
         S.learn[opp.bucket.id] = Object.assign({ fills: 0, misses: 0, avgWaitMin: 60 }, S.learn[opp.bucket.id], { lastBid: price, lastAt: Date.now() });
         saveLearn();
         log('Placed targeted order ' + opp.bucket.id + ' (' + name + ') @ ' + price + 'o'); diagCount('targeted', 'placedTargeted');
@@ -2332,6 +2627,53 @@
       if (cl) await hpress(cl);
       await pace(400, 800);
     }
+  }
+
+  // v15.0.4: the site reads GET /api/market/mine only on the top-level Market "Orders" section
+  // (Market bundle: sections Auctions / Exchange / ... / Orders; ?tab=mine -> Orders). It is NOT an Exchange sub-tab.
+  const ordersTabBtn = () => byText(document, 'main button[aria-pressed], button[aria-pressed]', /^Orders$/);
+  async function goOrdersTab(since) {
+    if (!(await goMarket(null))) return false;
+    let tab = ordersTabBtn();
+    if (!tab) return false;
+    if (!pressed(tab)) { await pace(400, 900); await hpress(tab); await pace(700, 1300); return true; }
+    // Already on Orders: if no read arrived since the sync started, leave to another section and come back so the site re-reads.
+    if (since && !(S.ordersAt >= since)) {
+      await sleep(cfg.humanPace ? 800 : 20);
+      if (S.ordersAt >= since) return true;
+      const other = byText(document, 'main button[aria-pressed], button[aria-pressed]', /^(Auctions|Exchange)$/);
+      if (!other) return true;
+      await hpress(other); await pace(700, 1300);
+      tab = ordersTabBtn();
+      if (!tab) return false;
+      if (!pressed(tab)) { await hpress(tab); await pace(700, 1300); }
+    }
+    return true;
+  }
+
+  async function executeSyncOrders() {
+    const t0 = Date.now();
+    S.ordersSyncTries = (S.ordersSyncTries || 0) + 1;
+    let ok = false, why = '';
+    try {
+      if (!(await goOrdersTab(t0))) why = ordersTabBtn() ? 'Market page not reachable' : 'Orders tab button missing';
+      else {
+        await waitFor(() => S.ordersAt >= t0, 6000);
+        ok = S.ordersAt >= t0;
+        if (!ok) why = 'Orders tab did not deliver /api/market/mine' + (S.ordersShape && S.ordersShape.bad ? ' (unexpected shape: ' + S.ordersShape.bad + ')' : '');
+      }
+    } catch (e) { diagError('orders-sync', e); why = String(e && e.message || e); }
+    if (ok) {
+      S.ordersSyncTries = 0; S.ordersSyncNextAt = 0; S.ordersNeedSync = false; S.obs.lastOrdersSyncFail = '';
+      diagTrace('orders', 'Orders tab read: ' + S.openOrders.length + '/' + FISH_MAX_OPEN + ' open buy orders');
+    } else {
+      const wait = S.ordersSyncTries <= 1 ? 60 * 1000 : S.ordersSyncTries === 2 ? 3 * 60000 : 10 * 60000;
+      S.ordersSyncNextAt = Date.now() + wait;
+      S.obs.lastOrdersSyncFail = why;
+      if (/missing|not reachable/.test(why)) diagSelMiss('orders', why, location.pathname);
+      diagTrace('orders', 'Orders sync failed: ' + why + ' - buy orders held, retry in ' + Math.round(wait / 1000) + 's');
+    }
+    return ok;
   }
 
   async function goExchangeSeg(label) {
@@ -2623,11 +2965,15 @@
     }
   }
 
-  // Live UI Executor 7: Zero-Burn Cap Guard (escalate T1 bids -> 1.67-2.27/o Easy/Med micro-overflow)
+  // Live UI Executor 7: Zero-Burn Cap Guard (best real-sale-priced buy order -> 1.67-2.27/o Easy/Med micro-overflow)
   async function executeCapGuard() {
     S.day.capHits++;
     saveDay();
-    if (!cfg.buyOrdersOn || S.openOrders.length >= FISH_MAX_OPEN) return false;
+    if (!cfg.buyOrdersOn) return false;
+    // v15.0.4: cap guard decides before the normal Orders gate, so it reads Orders / cleans duplicates itself first.
+    if (!ordersFresh(Date.now())) return Date.now() >= (S.ordersSyncNextAt || 0) ? await executeSyncOrders() : false;
+    if (Date.now() >= (S.dupCancelNextAt || 0)) { const dup = duplicateCancelPlan(Date.now()); if (dup) return await executeCancelDuplicate(dup); }
+    if (S.openOrders.length >= FISH_MAX_OPEN) return false;
     const ranked = rankBuyOpportunities(Date.now()).filter((x) => x.affordable);
     if (!ranked.length) return false;
     return await executePlaceOrder(ranked[0]);
@@ -2788,6 +3134,8 @@
       if (plan.action === 'auc_snipe' && plan.cand) await executeAuctionSnipe(plan.cand);
       else if (plan.action === 'cap_guard') await executeCapGuard();
       else if (plan.action === 'place_order' && plan.opp) await executePlaceOrder(plan.opp);
+      else if (plan.action === 'sync_orders') await executeSyncOrders();
+      else if (plan.action === 'cancel_duplicate' && plan.plan) await executeCancelDuplicate(plan.plan);
       else if (plan.action === 'probe_book' && plan.bucket) await executeBookProbe(plan.bucket);
       else if (plan.action === 'hydrate_holdings') await executeHydrateHoldings();
       else if (plan.action === 'auc_list' && plan.cand) await executeAuctionList(plan.cand);
@@ -2893,7 +3241,7 @@
       lines.push('  ' + b.id.padEnd(13) + ' T' + b.tier + ' ' + modes.join('+').padEnd(3) +
         ' QS=' + b.qs + ' pts=' + diagFix(b.pts, 0) +
         ' liveTop=' + (liveTop === null ? '-' : liveTop) +
-        ' liveClear=' + (calc && Number.isFinite(calc.livePrice) ? calc.livePrice : '-') +
+        ' minFill=' + (calc && calc.minFill ? calc.minFill + ' (' + calc.fillN + ' real sales > QS after fee)' : '-') +
         ' bid=' + bid + ' livePPO=' + (calc && Number.isFinite(calc.livePrice) ? ppo : '-') + ' theoPPO=' + theo.toFixed(2) +
         ' book=' + state + ' n=' + (bk && bk.n !== undefined ? bk.n : '-') +
         ' age=' + (bk && bk.at ? diagAge(bk.at, now) : '-') +
@@ -2927,7 +3275,7 @@
       L.push('Locks: Paid packs OFF=' + paidPacksOff() + ' | Zorin lock ' + AUC_NEVER_KEY + '/' + AUC_NEVER_UID + ' | last-copy DQS ' + (ALLOW_LAST_COPY_DQS ? 'ON (<= ' + DQS_LAST_COPY_MAX_LOSS + '/o)' : 'OFF') +
         ' | auction listings ' + (S.day.aucListed || 0) + '/' + AUC_DAY_CAP + ' | active quarantines ' + quar.length + (quar.length ? ' [' + quar.slice(0, 8).map(([k, t]) => k + ' ' + diagDur(Number(t) - now)).join(', ') + (quar.length > 8 ? ', ...' : '') + ']' : ''));
       L.push('Arms: sell=' + !!S.sellArm + ' sellNow=' + !!S.sellNowArm + ' order=' + !!S.orderArm + ' aucList=' + !!S.aucListArm + ' aucBid=' + !!S.aucBidArm + ' | Interlock blocks ' + S.interlockBlocked + ' | banned controls refused ' + S.tradeInRefused + ' | Rules/TOS gate ' + (agreeGate() ? 'OPEN' : 'closed'));
-      L.push('Data: holdings ' + (S.colPartial ? 'PARTIAL' : S.holdings.length + ' stacks') + ' (read ' + diagAge(S.colAt, now) + ')' + (S.colPartial && S.holdMissing ? ', ' + S.holdMissing + ' rows missing versions' : '') + (S.colPartial && S.obs.lastHoldingsSyncFail ? ', last sync: ' + S.obs.lastHoldingsSyncFail : '') + ' | orders synced ' + diagAge(S.ordersAt, now) + ' | bids ' + diagAge(S.bidsAt, now) + ' | auctions ' + diagAge(S.auctionsAt, now) + ' | catalog packs ' + Object.keys(S.catalog || {}).length + ' | sellable ' + (S.sellable ? 'yes' : 'no') + ' | update available ' + (S.updateAvail || 'no'));
+      L.push('Data: holdings ' + (S.colPartial ? 'PARTIAL' : S.holdings.length + ' stacks') + ' (read ' + diagAge(S.colAt, now) + ')' + (S.colPartial && S.holdMissing ? ', ' + S.holdMissing + ' rows missing versions' : '') + (S.colPartial && S.obs.lastHoldingsSyncFail ? ', last sync: ' + S.obs.lastHoldingsSyncFail : '') + ' | orders synced ' + diagAge(S.ordersAt, now) + (S.ordersNeedSync ? ' (re-read pending)' : '') + (S.obs.lastOrdersSyncFail && !ordersFresh(now) ? ' (last sync failed: ' + S.obs.lastOrdersSyncFail + ')' : '') + ' | bids ' + diagAge(S.bidsAt, now) + ' | auctions ' + diagAge(S.auctionsAt, now) + ' | catalog packs ' + Object.keys(S.catalog || {}).length + ' | sellable ' + (S.sellable ? 'yes' : 'no') + ' | update available ' + (S.updateAvail || 'no'));
     });
 
     L.push('');
@@ -3242,7 +3590,8 @@
       evaluateAuctionSnipe, inRestWindow, decideNextAction,
       agreeGate, isTradeInControl, hpress, setInputVal, mktSetFilters, findPagerNextBtn,
       rowHasBuyOrderBadge, readActionBarBuyOrderCount, dqsStepRowSafely,
-      executeBookProbe, executePlaceOrder, executeDqsBatch, executeSboSell, executeAuctionList, executeAuctionSnipe, executeCapGuard,
+      qualifyingFills, clearsQsAfterFee, sellerNet, SELLER_FEE,
+      executeBookProbe, executePlaceOrder, executeSyncOrders, executeCancelDuplicate, duplicateCancelPlan, duplicateOrderGroups, ordersFresh, goOrdersTab, noteOrderPost, orderMatchesBucket, hasOpenOrderFor, executeDqsBatch, executeSboSell, executeAuctionList, executeAuctionSnipe, executeCapGuard,
       quarantine, isQuarantined, clearOrderFailOnVersionChange, confirmOrderDialog, findOrderInputs, copyDiagText, buildHud, renderHud, dqsConfirmVerify, nightRestBounds, microBreakActive, maybeStartMicroBreak, micro, humanPointerSequence, DIAG, diagCount, diagSkip, diagSelMiss, diagError, diagTrace, schedulerTick, quoteMatchesBucket, executeHydrateHoldings, idleStatusText, browseEntries,
     };
   }
