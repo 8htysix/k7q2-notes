@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         GD Gacha - Auto Opener (Points + Signed)
 // @namespace    http://tampermonkey.net/
-// @version      15.0.1
+// @version      15.0.2
 // @description  Ground-up v15.0.0 rebuild for maximum leaderboard pts/day: unified non-escrow capital allocator, 11-bucket dynamic Generic + Targeted buy orders, DQS-v2 difficulty-arbitrage liquidation, live SBO arbitrage, Auction Flip Seller (<=4/day), Auction/Whale Sniper, and zero-burn cap guard.
 // @match        https://gachagd.com/*
 // @run-at       document-start
@@ -9,6 +9,7 @@
 // @updateURL    https://raw.githubusercontent.com/8htysix/k7q2-notes/main/main.user.js
 // @downloadURL  https://raw.githubusercontent.com/8htysix/k7q2-notes/main/main.user.js
 // ==/UserScript==
+// v15.0.2: Buy-order fixes (Dec 22 2026) - Zorin network lock scoped to card-disposal POSTs (a read-only /api/market/quote or sale-quote referencing Zorin no longer trips it) and the generic "Skip levels I have" toggle is found/read/ticked for native checkbox, role=checkbox and role=switch; compact HUD is draggable by its header (position saved in gdao:hudpos) with plain-English readouts.
 // v15.0.1: Live day-1 fixes (Dec 22 2026) - book probe reads the default Cards-view Browse grid (v15.0.0 only read List-view table rows) + probe failure reasons in Copy Diag; open buy orders parsed from /api/market/mine with v14 status rule; fill pts attributed per order; holdings completed from the site's IndexedDB version cache (payload without ?versions=1 scored every card as common); day-start anchored only on a complete holdings read; cold-start Collection hydration visit; honest slot status.
 // v15.0.0: Ground-up clean rebuild (Dec 22 2026) — replaces 13,641-line v14.6.15 with a 5-module, single-scheduler, 8-key architecture verified to 0.000% scoring error against live gachagd.com. Zero extra API calls; all standing safety invariants enforced at both UI and fetch-interlock layers.
 
@@ -925,6 +926,27 @@
     }
   }
 
+  // v15.0.2: Zorin network lock. v15.0.0/15.0.1 blocked EVERY POST whose JSON body mentioned Zorin's key/uid,
+  // including read-only price quotes. Live 14:53:57 ET: 1 s into the first generic buy-order placement the site's own
+  // read-only quote POST referenced Zorin and was rejected -> "blocked by GD Opener: Zorin protection lock".
+  // v14.6.15 only guarded disposal endpoints. Now: any POST that can move a card out of the account (sell, quick-sell,
+  // sell-now / SBO, auction listing, trade-in, trades, sell-side orders, and any unknown POST) is blocked when it
+  // references Zorin by key, uid or item string. Only requests that cannot dispose of a card pass:
+  //   - read-only quotes: /api/market/quote, spec-quote, sale-quote, fill-quote, prices
+  //   - buy-side order placement / buy-now (/api/market/orders with side "buy", /api/market/buy)
+  //   - auction bids (/api/market/auctions/<id>/bid)
+  const ZORIN_READONLY_POST_RE = /^\/api\/market\/(quote|spec-quote|sale-quote|fill-quote|prices)(\/|$)/;
+  function zorinBodyDisposal(path, body) {
+    let raw = '';
+    try { raw = JSON.stringify(body); } catch (_) { return true; }
+    if (!raw || (!raw.includes(AUC_NEVER_KEY) && !raw.includes(AUC_NEVER_UID))) return false;
+    if (ZORIN_READONLY_POST_RE.test(path)) return false;
+    if (/^\/api\/market\/auctions\/[^/]+\/bid$/.test(path)) return false;
+    if (path === '/api/market/buy' && !(body && (body.uid || body.uids))) return false;
+    if (path === '/api/market/orders' && body && String(body.side || '').toLowerCase() === 'buy' && !(body.uid || body.uids || body.groups)) return false;
+    return true;
+  }
+
   function checkOutboundInterlock(path, method, init) {
     if (method !== 'POST') return null;
     let body = null;
@@ -938,11 +960,8 @@
         return 'blocked by GD Opener: paid packs are hard OFF';
       }
     }
-    if (body && typeof body === 'object') {
-      const raw = JSON.stringify(body);
-      if (raw.includes(AUC_NEVER_KEY) || raw.includes(AUC_NEVER_UID)) {
-        return 'blocked by GD Opener: Zorin protection lock';
-      }
+    if (body && typeof body === 'object' && zorinBodyDisposal(path, body)) {
+      return 'blocked by GD Opener: Zorin protection lock';
     }
     if (path === '/api/cards/sell' && S.sellArm) {
       const a = S.sellArm;
@@ -1886,10 +1905,73 @@
     return null;
   }
 
-  function specSkipBox() {
+  // v15.0.2: "Skip levels I have" toggle (rewritten). The live site renders it as
+  //   <label class="toggle"><input type="checkbox"><i></i>Skip levels I have</label>
+  // (Market bundle, Dec 22 2026). The helper also accepts a Radix/custom [role="checkbox"] or [role="switch"].
+  // Search scope is the By-rarity form itself (never the page behind it), and the state is read back from the
+  // live element after every press: input.checked for native inputs, aria-checked / data-state for custom ones.
+  const SKIP_LEVELS_RE = /Skip levels I (already )?have/i;
+  function skipToggleScope() {
     const panel = buyPanel();
     if (!panel) return null;
-    return $$('input[type="checkbox"]', panel).find((i) => /Skip levels I have/.test(txt(i.closest('label') || i.parentElement))) || null;
+    // Prefer the spec form block (rarity/version/set + toggle) so a stray checkbox elsewhere in the panel is ignored.
+    const blocks = $$('[class*="bo-spec"]', panel);
+    return blocks.find((b) => SKIP_LEVELS_RE.test(txt(b))) || panel;
+  }
+  function skipToggleLabelText(el) {
+    const parts = [];
+    const lab = el.closest('label');
+    if (lab) parts.push(txt(lab));
+    const id = el.getAttribute('id');
+    if (id) { try { const lf = document.querySelector('label[for="' + String(id).replace(/[^\w-]/g, (c) => '\\' + c) + '"]'); if (lf) parts.push(txt(lf)); } catch (_) {} }
+    const by = el.getAttribute('aria-labelledby');
+    if (by) for (const i of by.split(/\s+/)) { const n = document.getElementById(i); if (n) parts.push(txt(n)); }
+    parts.push(String(el.getAttribute('aria-label') || ''));
+    if (el.parentElement) parts.push(txt(el.parentElement));
+    if (el.nextElementSibling && !el.nextElementSibling.matches('input, button')) parts.push(txt(el.nextElementSibling));
+    return parts.join(' ');
+  }
+  function specSkipBox() {
+    const scope = skipToggleScope();
+    if (!scope) return null;
+    const cands = $$('input[type="checkbox"], [role="checkbox"], [role="switch"]', scope)
+      .filter((el) => !el.closest('#' + HUD_ID) && SKIP_LEVELS_RE.test(skipToggleLabelText(el)));
+    // A custom widget may wrap a native input; prefer the element that carries the accessible state.
+    return cands.find((el) => el.matches('input[type="checkbox"]')) || cands[0] || null;
+  }
+  function skipBoxOn(el) {
+    if (!el || !el.isConnected) return false;
+    if (el.matches('input[type="checkbox"]')) return el.checked === true;
+    const aria = el.getAttribute('aria-checked');
+    if (aria === 'true') return true;
+    if (aria === 'false') return false;
+    const ds = String(el.getAttribute('data-state') || '').toLowerCase();
+    if (ds === 'checked' || ds === 'on') return true;
+    if (ds === 'unchecked' || ds === 'off') return false;
+    const inner = el.querySelector && el.querySelector('input[type="checkbox"]');
+    return !!inner && inner.checked === true;
+  }
+  // Ticks the toggle if it is off and verifies it. Presses the control itself first (native label activation /
+  // custom click handler), then its label, re-finding the live element before each attempt. Never unticks.
+  async function ensureSkipLevelsOn() {
+    let cb = specSkipBox();
+    if (!cb) return 'Skip levels I have checkbox missing';
+    if (skipBoxOn(cb)) return null;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      cb = specSkipBox();
+      if (!cb) return 'Skip levels I have checkbox missing';
+      if (skipBoxOn(cb)) return null;
+      const lab = cb.closest('label');
+      const target = attempt === 1 && lab ? lab : cb;
+      if (cb.disabled || cb.getAttribute('aria-disabled') === 'true') return 'Skip levels I have toggle disabled';
+      await hpress(target);
+      const t0 = Date.now();
+      while (Date.now() - t0 < 2500) {
+        await sleep(cfg.humanPace ? 120 : 10);
+        if (skipBoxOn(specSkipBox())) return null;
+      }
+    }
+    return skipBoxOn(specSkipBox()) ? null : 'Skip levels I have not ticked';
   }
 
   function findOrderConfirm() {
@@ -2111,10 +2193,8 @@
       if (!(await goExchangeBuy('By rarity'))) { note('By rarity form not reachable'); return false; }
       const bad = await setSpecForm(opp.bucket);
       if (bad) { note(bad); return false; }
-      let cb = specSkipBox();
-      if (!cb) { note('Skip levels I have checkbox missing'); return false; }
-      if (!cb.checked) { await hpress(cb.closest('label') || cb); await pace(300, 600); cb = specSkipBox(); }
-      if (!cb || cb.checked !== true) { note('Skip levels I have not ticked'); return false; }
+      const skipWhy = await ensureSkipLevelsOn();
+      if (skipWhy) { note(skipWhy); return false; }
       const panel = buyPanel();
       const priceInp = panel && $('input[inputmode="numeric"], input[type="number"]', panel);
       if (!priceInp) { note('price input missing'); return false; }
@@ -2881,13 +2961,88 @@
   }
 
   let _hudEl = null;
+  // v15.0.2: compact HUD rewritten - draggable by its header (position saved in gdao:hudpos, clamped to the
+  // viewport, restored on reload) and plain-English readouts.
+  const HUD_EDGE = 4;
+  function hudClampPos(left, top) {
+    const w = (_hudEl && _hudEl.offsetWidth) || 336, h = (_hudEl && _hudEl.offsetHeight) || 150;
+    const vw = window.innerWidth || 1280, vh = window.innerHeight || 800;
+    const l = Math.max(HUD_EDGE, Math.min(Number(left) || 0, vw - Math.min(w, vw - 2 * HUD_EDGE) - HUD_EDGE));
+    const tp = Math.max(HUD_EDGE, Math.min(Number(top) || 0, vh - Math.min(h, vh - 2 * HUD_EDGE) - HUD_EDGE));
+    return { left: Math.round(l), top: Math.round(tp) };
+  }
+  function hudApplyPos(left, top) {
+    if (!_hudEl) return;
+    const p = hudClampPos(left, top);
+    _hudEl.style.left = p.left + 'px';
+    _hudEl.style.top = p.top + 'px';
+    _hudEl.style.right = 'auto';
+    _hudEl.style.bottom = 'auto';
+  }
+  function hudSavePos() {
+    if (!_hudEl || !_hudEl.style.left) return;
+    try { localStorage.setItem(LS.HUD, JSON.stringify({ left: Math.round(parseFloat(_hudEl.style.left) || 0), top: Math.round(parseFloat(_hudEl.style.top) || 0) })); } catch (_) {}
+  }
+  function hudRestorePos() {
+    let p = null;
+    try { p = JSON.parse(localStorage.getItem(LS.HUD) || 'null'); } catch (_) { p = null; }
+    if (!p || typeof p !== 'object') return;
+    const l = Number(p.left), tp = Number(p.top);
+    if (p.left === null || p.top === null || p.left === undefined || p.top === undefined || !Number.isFinite(l) || !Number.isFinite(tp)) return;
+    hudApplyPos(l, tp);
+  }
+  function hudInstallDrag(hdr) {
+    if (!hdr || !_hudEl) return;
+    let drag = null;
+    const point = (e) => ({ x: Number(e.clientX) || 0, y: Number(e.clientY) || 0 });
+    const onMove = (e) => {
+      if (!drag) return;
+      const pt = point(e);
+      hudApplyPos(drag.left + pt.x - drag.x, drag.top + pt.y - drag.y);
+      if (e.cancelable) e.preventDefault();
+    };
+    const onUp = () => {
+      if (!drag) return;
+      drag = null;
+      document.removeEventListener('pointermove', onMove, true);
+      document.removeEventListener('pointerup', onUp, true);
+      document.removeEventListener('pointercancel', onUp, true);
+      document.removeEventListener('mousemove', onMove, true);
+      document.removeEventListener('mouseup', onUp, true);
+      hdr.classList.remove('drag');
+      hudSavePos();
+    };
+    const onDown = (e) => {
+      if (e.button !== undefined && e.button !== 0) return;
+      if (e.target && e.target.closest && e.target.closest('button')) return;
+      const r = _hudEl.getBoundingClientRect();
+      const pt = point(e);
+      drag = { x: pt.x, y: pt.y, left: r.left, top: r.top };
+      hdr.classList.add('drag');
+      const usePointer = typeof window.PointerEvent === 'function' && e.type === 'pointerdown';
+      document.addEventListener(usePointer ? 'pointermove' : 'mousemove', onMove, true);
+      document.addEventListener(usePointer ? 'pointerup' : 'mouseup', onUp, true);
+      if (usePointer) document.addEventListener('pointercancel', onUp, true);
+      if (e.cancelable) e.preventDefault();
+    };
+    if (typeof window.PointerEvent === 'function') hdr.addEventListener('pointerdown', onDown);
+    else hdr.addEventListener('mousedown', onDown);
+    window.addEventListener('resize', () => {
+      if (_hudEl && _hudEl.style.left) { hudApplyPos(parseFloat(_hudEl.style.left), parseFloat(_hudEl.style.top)); hudSavePos(); }
+    });
+  }
+
   function buildHud() {
     if (_hudEl || !document.body) return;
     const style = document.createElement('style');
     style.textContent =
       '#' + HUD_ID + '{position:fixed;left:14px;bottom:14px;z-index:2147483646;width:336px;background:#11131a;color:#e8ecf5;border:1px solid #2b3245;border-radius:12px;font:12px/1.4 system-ui,-apple-system,sans-serif;box-shadow:0 16px 40px rgba(0,0,0,.55);padding:10px 12px;user-select:none}' +
-      '#' + HUD_ID + ' .hdr{display:flex;justify-content:space-between;align-items:center;font-weight:700;margin-bottom:6px;color:#7cc4ff}' +
-      '#' + HUD_ID + ' .row{display:flex;justify-content:space-between;font-size:11px;color:#b8c2d8;margin:2px 0}' +
+      '#' + HUD_ID + ' .hdr{display:flex;justify-content:space-between;align-items:center;font-weight:700;margin:-4px -6px 6px;padding:4px 6px;border-radius:8px;color:#7cc4ff;cursor:grab;touch-action:none}' +
+      '#' + HUD_ID + ' .hdr.drag{cursor:grabbing;background:#182033}' +
+      '#' + HUD_ID + ' .row{display:flex;justify-content:space-between;gap:8px;font-size:11px;color:#b8c2d8;margin:2px 0}' +
+      '#' + HUD_ID + ' .row>span:first-child{color:#8b96ad;white-space:nowrap}' +
+      '#' + HUD_ID + ' .row>span:last-child{text-align:right;font-variant-numeric:tabular-nums}' +
+      '#' + HUD_ID + ' .row.st>span:last-child{color:#d6dcea}' +
       '#' + HUD_ID + ' .btns{display:flex;gap:6px;margin-top:8px}' +
       '#' + HUD_ID + ' button{flex:1;background:#1f2636;color:#e8ecf5;border:1px solid #354059;border-radius:7px;padding:5px 8px;font-size:11px;cursor:pointer}' +
       '#' + HUD_ID + ' button:hover{background:#2a344a}';
@@ -2896,17 +3051,20 @@
     const el = document.createElement('div');
     el.id = HUD_ID;
     el.innerHTML =
-      '<div class="hdr"><span>GD Gacha v' + VERSION + '</span><span id="' + HUD_ID + '-st"></span></div>' +
-      '<div class="row"><span>Wallet / Regen</span><span id="' + HUD_ID + '-w"></span></div>' +
-      '<div class="row"><span>Orders / DQS-v2</span><span id="' + HUD_ID + '-o"></span></div>' +
-      '<div class="row"><span>Status</span><span id="' + HUD_ID + '-act"></span></div>' +
+      '<div class="hdr" title="Drag to move"><span>GD Gacha v' + VERSION + '</span><span id="' + HUD_ID + '-st"></span></div>' +
+      '<div class="row"><span>Wallet</span><span id="' + HUD_ID + '-w"></span></div>' +
       '<div class="row"><span>Today</span><span id="' + HUD_ID + '-today"></span></div>' +
+      '<div class="row"><span>Buy orders</span><span id="' + HUD_ID + '-o"></span></div>' +
+      '<div class="row"><span>Sales today</span><span id="' + HUD_ID + '-sales"></span></div>' +
+      '<div class="row st"><span>Status</span><span id="' + HUD_ID + '-act"></span></div>' +
       '<div class="btns">' +
       '<button id="' + HUD_ID + '-tog">' + (cfg.running ? 'Pause' : 'Resume') + '</button>' +
       '<button id="' + HUD_ID + '-diag" data-act="copydiag">Copy Diag</button>' +
       '</div>';
     document.body.appendChild(el);
     _hudEl = el;
+    hudRestorePos();
+    hudInstallDrag(el.querySelector('.hdr'));
 
     const tog = $('#' + HUD_ID + '-tog');
     if (tog) tog.addEventListener('click', () => { cfg.running = !cfg.running; saveCfg(); tog.textContent = cfg.running ? 'Pause' : 'Resume'; renderHud(); });
@@ -2920,26 +3078,70 @@
     renderHud();
   }
 
+  function hudSet(id, text) {
+    const el = $('#' + HUD_ID + '-' + id);
+    if (el && el.textContent !== text) el.textContent = text;
+  }
+  function hudCapEta() {
+    const regen = Math.floor(Number(S.wallet.regen) || 0);
+    if (regen >= REGEN_CAP) return 'cap full';
+    const rate = Number(S.wallet.perHour) || 0;
+    if (!(rate > 0)) return 'cap ETA ?';
+    const mins = Math.ceil(((REGEN_CAP - regen) / rate) * 60);
+    return 'cap ~' + (mins >= 60 ? Math.floor(mins / 60) + 'h' + String(mins % 60).padStart(2, '0') + 'm' : mins + 'm');
+  }
+  const HUD_BUCKET_NAMES = { 'leg-icon': 'Legendary Icon', 'em-leg-fa': 'Easy/Medium Legendary Full art', 'em-leg-holo': 'Easy/Medium Legendary Holo', 'em-myth-std': 'Easy/Medium Mythic', 'em-myth-foil': 'Easy/Medium Mythic Holo', 'em-myth-fa': 'Easy/Medium Mythic Full art', 'em-leg-ff': 'Easy/Medium Legendary Holo + Full art', 'em-leg-gold': 'Easy/Medium Legendary Gold', 'em-leg-std': 'Easy/Medium Legendary' };
+  function hudBucketName(id) {
+    if (HUD_BUCKET_NAMES[id]) return HUD_BUCKET_NAMES[id];
+    const b = BUY_BUCKETS.find((x) => x.id === id);
+    return b ? (b.setLbl + ' ' + (RAR_LABEL[b.rarity] || b.rarity) + ' ' + b.verLbl) : String(id || '');
+  }
+  // Plain-English "what is it doing right now" line for the compact HUD.
+  function hudStatusText() {
+    const a = String(S.lastAction || 'idle');
+    const why = String(S.statusLine || '');
+    if (!cfg.running || why === 'paused') return 'Paused';
+    if (/Rules\/TOS/.test(why)) return 'Waiting: please accept the Rules/TOS popup';
+    if (a === 'rest') return /micro-break/.test(why) ? 'Taking a short break' : 'Resting (night rest window)';
+    if (a === 'hydrate_holdings') return 'Reading your Collection';
+    if (a === 'place_order') {
+      const m = /slot (\d)\/4 -> (generic|targeted) (\S+) @ (\d+)o/.exec(why);
+      if (m) return 'Placing buy order ' + m[1] + '/4: ' + hudBucketName(m[3]) + ' at ' + Number(m[4]).toLocaleString('en-US') + ' orbs';
+      return 'Placing a buy order';
+    }
+    if (a === 'probe_book') { const m = /for (\S+)/.exec(why); return 'Checking market prices' + (m ? ': ' + hudBucketName(m[1]) : ''); }
+    if (a === 'auc_snipe') { const m = /^snipe (.+) @ (\d+)o/.exec(why); return 'Bidding on auction' + (m ? ': ' + m[1] + ' at ' + Number(m[2]).toLocaleString('en-US') + ' orbs' : ''); }
+    if (a === 'auc_list') { const m = /^auction flip (.+) \(/.exec(why); return 'Listing an auction' + (m ? ': ' + m[1] : ''); }
+    if (a === 'sbo_sell') { const m = /^SBO (.+) \(/.exec(why); return 'Selling to a buy order' + (m ? ': ' + m[1] : ''); }
+    if (a === 'dqs_sell') { const m = /(\d+) cands/.exec(why); return 'Quick-selling spare duplicates' + (m ? ' (' + m[1] + ' candidates)' : ''); }
+    if (a === 'cap_guard') return 'Near the 5,000 orb cap: spending before overflow';
+    if (a === 'wait' || a === 'idle' || a === 'init') {
+      const open = S.openOrders.length;
+      if (open >= FISH_MAX_OPEN) return 'Watching: all 4 buy orders open';
+      if (/book probes failed/.test(why)) return 'Waiting: market price checks are failing';
+      if (/not read yet/.test(why)) return 'Waiting: reading market prices';
+      return 'Watching for good buy orders (' + open + '/4 open)';
+    }
+    return why || a;
+  }
+
   function renderHud() {
     if (!_hudEl) return;
-    const st = $('#' + HUD_ID + '-st');
-    const w = $('#' + HUD_ID + '-w');
-    const o = $('#' + HUD_ID + '-o');
-    const act = $('#' + HUD_ID + '-act');
-    if (st) st.textContent = cfg.running ? 'ON' : 'PAUSED';
-    if (w) w.textContent = Math.floor(S.wallet.balance).toLocaleString() + ' (' + Math.floor(S.wallet.regen).toLocaleString() + '/5k)';
-    if (o) o.textContent = S.openOrders.length + '/4 · +' + S.day.dqsOrbs + 'o';
-    if (act) act.textContent = String(S.lastAction || 'idle');
-    const today = $('#' + HUD_ID + '-today');
-    if (today) {
-      try {
-        rollDayIfNeeded();
-        const pts = dayNetPts();
-        const spent = dayOrbsSpent();
-        const ptsTxt = (pts > 0 ? '+' : pts < 0 ? '-' : '') + Math.round(Math.abs(pts)).toLocaleString('en-US') + ' pts';
-        today.textContent = ptsTxt + ' · ' + (spent > 0 ? (pts / spent).toFixed(2) + '/o' : '—');
-      } catch (_) { today.textContent = '—'; }
-    }
+    try { rollDayIfNeeded(); } catch (_) {}
+    hudSet('st', cfg.running ? 'ON' : 'PAUSED');
+    const fmt = (n) => Math.floor(Number(n) || 0).toLocaleString('en-US');
+    hudSet('w', fmt(S.wallet.regen) + ' / 5,000 · ' + hudCapEta());
+    try {
+      const pts = dayNetPts();
+      const spent = dayOrbsSpent();
+      const ptsTxt = (pts > 0 ? '+' : pts < 0 ? '-' : '') + Math.round(Math.abs(pts)).toLocaleString('en-US') + ' pts';
+      hudSet('today', ptsTxt + ' · ' + (spent > 0 ? (pts / spent).toFixed(2) + ' pts/orb' : '—'));
+    } catch (_) { hudSet('today', '—'); }
+    hudSet('o', 'Open ' + S.openOrders.length + '/4 · Fills today: ' + (Math.floor(Number(S.day.orderFills) || 0)));
+    hudSet('sales', 'QS: ' + fmt(S.day.dqsCopies) + ' copies · Auctions: ' + (Math.floor(Number(S.day.aucListed) || 0)) + '/' + AUC_DAY_CAP);
+    let st = '';
+    try { st = hudStatusText(); } catch (_) { st = String(S.lastAction || 'idle'); }
+    hudSet('act', st);
   }
 
   function installDiagErrorHooks() {
