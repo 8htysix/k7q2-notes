@@ -1,7 +1,8 @@
 // ==UserScript==
 // @name         GD Gacha - Auto Opener (Points + Signed)
 // @namespace    http://tampermonkey.net/
-// @version      14.6.14
+// @version      14.6.15
+// v14.6.15: Thin-tier Exchange book probe Set filter + real Pager Next selector fix (Dec 22 2026) - (1) mktSetFilters() now scopes Version lookup to the Version filter group and accepts an optional Set filter label (scoped to the Set group so "Any" never collides with Version's "Any"); (2) ordBookProbe() passes the tier's Set filter (e.g. Easy & Medium for em-leg-fa/em-leg-holo, Any for leg-icon), ensures Exchange Browse sub-tab is active, waits for the stale Exchange grid to settle after filter/page clicks, and matches the site's real Pager-DpgDLjYw Next button (aria-label="Next page", text "›" — v14.6.14's /^Next$/i never matched). Zero extra API calls; all safety guards unchanged.
 // v14.6.14: Core buy-order fill velocity, non-escrow wake & thin-tier book probe fix (Dec 22 2026) - (1) ordWakeOnFunds() now wakes promptly (45-120s) when dqsCoreOrdersPending() sees a missing affordable core order and checks non-escrow ordOrderFreeBal(top.sp) instead of strict escrow ordFreeBal() (was -976 live, delaying leg-icon/em-leg-fa re-place by 27-84m and keeping 3-slot uptime at 24%); (2) maybeOrders() aligns post-cancel follow-up with core cancel cooldown (no 3-6m wake-into-cooldown -> 14-55m sleep trap), skips the 25% delayCancel on core tiers, and caps finally backoff when a core slot is pending or cooling down <=15m; (3) ordTlAnchorCeil() widens from 1.015x to min(ordAdaptCeil, 1.12x) (~1.39/O ceiling, still >1.35/O floor) and ordLine/ordLineAdj/ordDryStale/ordFillTimed now honor fresh ordBookSingleTop() so em-leg-fa & em-leg-holo can step up above competing bids instead of staying frozen at Dec 18 Tier Learning prices; (4) mktSetFilters() matches version labels case-insensitively (fixes Full Art vs Full art), ordBookProbe() walks up to 2 Exchange pages (human-paced) when page 1 has no in-set tiles, and obsDiagLines() computes outbid % and bookTTL recommendations over successful book reads instead of 0-read misses. Zero extra API calls; all safety guards unchanged.
 // v14.6.13: Deep Quick-Sell synthetic-UID log attribution & forgetCopy/actualLoss fix (Dec 21 2026) - (1) qsLogDeep() indexes realUids alongside uids and attributes unmapped server-returned sold UUIDs (from /api/holdings synthetic h:... spare copies) back to selectedRows with remaining capacity (prioritizing rows with synthetic h:... UIDs) so DQS logs accurate card names, kept counts, orbs, and pts lost instead of uid-only +0 orb rows; (2) dqsReconcileForget() reconciles sold real UUIDs against synthetic h:... copies in S.ownedCards (and forgets synthetic copies on count-only sales too) so actualLoss and S.ownedCards/S.verCount stay accurate immediately without altering the sell interlock (allowedUids still excludes h:). Zero extra API calls; all safety guards unchanged.
 // v14.6.12: Deep Quick-Sell buy-order skip & rollback + 60m bookTTL (Dec 21 2026) - (1) DQS skips any matched Sell custom row carrying the site "Buy order" tag before stepping + and quarantines it for 6h so DQS stops aborting on active buy orders and tripping the 45m circuit breaker; (2) belt-and-suspenders post-step live split check reads the action-bar "N to buy orders" count after stepping and rolls back via Fewer (or aborts fail-closed if rollback stalls) + quarantines the row if buy-order routing increased; (3) when every matched row in a batch is deferred for buy orders, cools down 3-6m without incrementing S.dqsFails so the next batch plans fresh spares; (4) relax ORD_BOOK_TTL 45m->60m per Observer 24h telemetry (0% outbid rate across 50 checks; leg-icon 15m pre-cap TTL unchanged) and make Observer bookTTL recommendation threshold dynamic. Zero extra API calls; all safety guards unchanged.
@@ -262,7 +263,7 @@
       if (typeof window !== 'undefined' && window.__gdOpenerVersion) return String(window.__gdOpenerVersion);
       if (typeof GM_info !== 'undefined' && GM_info.script && GM_info.script.version) return String(GM_info.script.version);
     } catch (e) {}
-    return '14.6.14';
+    return '14.6.15';
   })();
   function fmtCheckTime(ts) {
     try { return new Date(ts).toLocaleTimeString('en-US', { timeZone: 'America/New_York', hour: 'numeric', minute: '2-digit' }); } catch (e) { return ''; }
@@ -7155,14 +7156,24 @@
   }
   // filter views to look through (the site's own filter buttons): legendary/mythic icon first, then any version
   const MKT_VIEWS = [['legendary', 'Icon'], ['mythic', 'Icon'], ['legendary', 'Any'], ['mythic', 'Any'], ['epic', 'Any']];   // v14.2.0: + mythic Any
-  async function mktSetFilters(rar, ver) {
+  async function mktSetFilters(rar, ver, setLbl = 'Any') {   // default resets a Set filter left by a book probe
     const rarOf = (b) => b.querySelector('[data-rarity]')?.getAttribute('data-rarity');
+    const groupOf = (label) => {
+      const sm = $$('small').find((s) => !s.closest('#' + HUD_ID) && !s.closest('[role="dialog"]') && new RegExp('^' + label + '$', 'i').test(txt(s)));
+      return sm ? sm.parentElement : null;
+    };
     // rarity chips can be multi-select: make sure only the wanted one is on
     for (const b of $$('button[aria-pressed]').filter((b) => rarOf(b) && b.getAttribute('aria-pressed') === 'true' && rarOf(b) !== rar)) { await pause(300, 800); await hpress(b); await sleep(rnd(500, 1000)); }
     const chip = $$('button[aria-pressed]').find((b) => rarOf(b) === rar);
     if (chip && chip.getAttribute('aria-pressed') !== 'true') { await pause(400, 900); await hpress(chip); await sleep(rnd(600, 1200)); }
-    const vb = byText(document, 'button[aria-pressed]', new RegExp('^' + ver + '$', 'i'));   // v14.6.14: case-insensitive (Full art vs Full Art)
+    const verScope = groupOf('Version') || document;
+    const vb = byText(verScope, 'button[aria-pressed]', new RegExp('^' + ver + '$', 'i'));   // v14.6.15: scoped to Version group, case-insensitive (Full art vs Full Art)
     if (vb && vb.getAttribute('aria-pressed') !== 'true') { await pause(400, 900); await hpress(vb); await sleep(rnd(700, 1300)); }
+    if (setLbl) {   // v14.6.15: apply Exchange Set filter scoped to Set group (so "Any" never collides with Version's "Any")
+      const setScope = groupOf('Set');
+      const sb = setScope ? byText(setScope, 'button[aria-pressed]', new RegExp('^' + String(setLbl).replace(/[.*+?^$()|[\]\\]/g, '\\$&') + '$', 'i')) : null;
+      if (sb && sb.getAttribute('aria-pressed') !== 'true') { await pause(400, 900); await hpress(sb); await sleep(rnd(700, 1300)); }
+    }
     return !!chip;
   }
   const mktFindTile = (c) => $$('button article[data-key]').find((a) => a.dataset.key === c.key && a.dataset.rarity === c.rarity && mktSameMods(mktTileMods(a), c.mods));
@@ -9577,6 +9588,13 @@
             await pause(400, 900); await hpress(exSeg);
             await waitFor(() => pressed(exSeg) && $$('main button article[data-key]').length > 0, 6000);
             await sleep(rnd(600, 1200));
+          } else if (exSeg && pressed(exSeg)) {   // v14.6.15: ensure Exchange Browse sub-tab is active (not Buy/Sell)
+            const brSeg = byText(document, 'button[aria-pressed]', /^Browse$/);
+            if (brSeg && !pressed(brSeg)) {
+              await pause(350, 750); await hpress(brSeg);
+              await waitFor(() => pressed(brSeg) && $$('main button article[data-key]').length > 0, 6000);
+              await sleep(rnd(500, 1000));
+            }
           }
         } catch (_) {}
         const spMods = sp.combo ? sp.combo.split('+') : [];
@@ -9587,22 +9605,29 @@
           .filter((a) => ordBookTileInSet(sp, a, spCands))   // v14.6.10: set-filtered tiers only read tiles of their own set (ingest ignores the others)
           .slice(0, 3);   // v14.6.10: up to 3 in-set tiles so a tier top can get 2 witnesses
         let matched = scanMatched();
-        if (!matched.length && typeof mktSetFilters === 'function') {   // v14.6.4: apply /market UI rarity/version filters (zero extra API calls)
+        if (!matched.length && typeof mktSetFilters === 'function') {   // v14.6.4/v14.6.15: apply /market UI rarity/version/set filters (zero extra API calls)
           try {
             const verLab = sp.ver === 'Full art' ? 'Full Art' : (sp.ver || 'Any');
-            await mktSetFilters(sp.rarity, verLab);
-            await sleep(rnd(400, 800));
+            const setVal = ordSpecSet(sp);
+            const setLbl = setVal !== 'any' ? ordSetLabel(setVal) : 'Any';
+            const isStale = () => !!document.querySelector('main section[class*="stale"]');
+            const findNextBtn = () => $$('main button').find((b) => (/^Next(\s+page)?$/i.test(b.getAttribute('aria-label') || '') || /^Next$/i.test(txt(b))) && !b.disabled && usable(b));
+            await mktSetFilters(sp.rarity, verLab, setLbl);
+            await waitFor(() => !isStale() && scanMatched().length > 0, 3500);
+            await sleep(rnd(300, 600));
             matched = scanMatched();
-            for (let pg = 0; !matched.length && pg < 2; pg++) {   // v14.6.14: walk up to 2 Exchange pages for set-filtered tiers (e.g. em-leg-fa/holo)
-              const nxt = $$('main button').find((b) => /^Next$/i.test(txt(b)) && usable(b));
+            for (let pg = 0; !matched.length && pg < 2; pg++) {   // v14.6.15: walk up to 2 Exchange pages using real Pager-DpgDLjYw Next button (aria-label="Next page", text "›")
+              const nxt = findNextBtn();
               if (!nxt) break;
               await pause(350, 750); await hpress(nxt);
-              await sleep(rnd(700, 1200));
+              await waitFor(() => !isStale() && scanMatched().length > 0, 3500);
+              await sleep(rnd(400, 800));
               matched = scanMatched();
             }
             if (!matched.length && verLab !== 'Any') {
-              await mktSetFilters(sp.rarity, 'Any');
-              await sleep(rnd(400, 800));
+              await mktSetFilters(sp.rarity, 'Any', setLbl);
+              await waitFor(() => !isStale() && scanMatched().length > 0, 3500);
+              await sleep(rnd(300, 600));
               matched = scanMatched();
             }
           } catch (_) {}
