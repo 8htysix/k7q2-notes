@@ -1,7 +1,8 @@
 // ==UserScript==
 // @name         GD Gacha - Auto Opener (Points + Signed)
 // @namespace    http://tampermonkey.net/
-// @version      14.6.12
+// @version      14.6.13
+// v14.6.13: Deep Quick-Sell synthetic-UID log attribution & forgetCopy/actualLoss fix (Dec 21 2026) - (1) qsLogDeep() indexes realUids alongside uids and attributes unmapped server-returned sold UUIDs (from /api/holdings synthetic h:... spare copies) back to selectedRows with remaining capacity (prioritizing rows with synthetic h:... UIDs) so DQS logs accurate card names, kept counts, orbs, and pts lost instead of uid-only +0 orb rows; (2) dqsReconcileForget() reconciles sold real UUIDs against synthetic h:... copies in S.ownedCards (and forgets synthetic copies on count-only sales too) so actualLoss and S.ownedCards/S.verCount stay accurate immediately without altering the sell interlock (allowedUids still excludes h:). Zero extra API calls; all safety guards unchanged.
 // v14.6.12: Deep Quick-Sell buy-order skip & rollback + 60m bookTTL (Dec 21 2026) - (1) DQS skips any matched Sell custom row carrying the site "Buy order" tag before stepping + and quarantines it for 6h so DQS stops aborting on active buy orders and tripping the 45m circuit breaker; (2) belt-and-suspenders post-step live split check reads the action-bar "N to buy orders" count after stepping and rolls back via Fewer (or aborts fail-closed if rollback stalls) + quarantines the row if buy-order routing increased; (3) when every matched row in a batch is deferred for buy orders, cools down 3-6m without incrementing S.dqsFails so the next batch plans fresh spares; (4) relax ORD_BOOK_TTL 45m->60m per Observer 24h telemetry (0% outbid rate across 50 checks; leg-icon 15m pre-cap TTL unchanged) and make Observer bookTTL recommendation threshold dynamic. Zero extra API calls; all safety guards unchanged.
 // v14.6.11: main-thread freeze / lag & Deep Quick-Sell settle fix (Dec 21 2026) - (1) memoize ptsNow() (was scanning all 65k+ copies and sorting 17k+ print groups every 1 s in paint()), trophyAlerts() (65k+ scan every 3 s), tboOwnershipSets() (65k+ scan every 3 s via tboStatusShort()), and ordLegCatalog()/ordLegIconLeft()/ordSetSpecLeft()/ordSpecLeft() (was rescanning 328 KB S.contents dozens of times and calling localStorage.setItem(LEG_CAT_LS) every 3 s); (2) move paint()'s tboPlanCandidates() call off the synchronous 3 s UI timer via async cached uiTboTop(now), bucket dqsEligSummary() need/TTL (60 s), reuse ranked in paint(), and skip heavy paint() blocks while S.dqsBusy is active; (3) prune gdao:aucdemand:v1 (drops sales=0 and <2-bid UUID bloat: ~512 KB -> ~109 KB, -78%), debounce aucDemSave() (15 s dirty flush + pagehide flush instead of synchronous 512 KB localStorage.setItem on every market fetch), and remove dead legacy v1 keys (gdao:contents:v1, gdao:pullhist:v1) on boot; (4) Deep Quick-Sell search loop short-circuits !rows.length before reading document.body text, tracks pre-search row signature with a 6.5 s settle window + single mid-wait input/Enter retrigger if stale, and avoids quarantining a card when the search table never updated from the prior row. Zero extra API calls; all safety guards unchanged.
 // v14.6.10: set-aware order-book probe + single-witness book pricing (Dec 21 2026) - (1) ordBookProbe picked the first <= 2 Exchange tiles matching only rarity + version, so for the set-filtered tiers em-leg-holo / em-leg-fa it opened Legendary Holo / Full art tiles from other sets; ordBookIngest rightly ignores items outside the tier set, so those tiers kept books last written at 8:31 / 10:08 AM while the probe still counted the read as a book (Observer books=1) and outbid detection stayed blind (outbid recovered 0); the probe now keeps only tiles whose item is in ordBookCands(sp) (the same set test ingest uses), tries the rarity/version filter when no in-set tile is visible, opens up to 3 in-set tiles (was 2), and counts a read only when it updated this tier book; (2) ordFillPrice now also anchors to a fresh single-witness top (ordBookSingleTop, same source ordStalePick already trusts for thin tiers) within the tier adaptive ceiling, so new em-leg-holo / em-leg-fa orders are placed above a lone competing tier bid instead of under it (live: holo bids 606 vs single-witness 609, fa 670 vs 703), and a tier whose fresh single-witness top+1 is over the ceiling is treated as overbid by ordOverbid. Tier floors, ceilings, gates, FISH_MAX_OPEN 4, em-leg-std block, Safety guards (protected card, Paid Packs OFF, auction cap) and zero extra API calls unchanged.
@@ -3662,6 +3663,68 @@
         kept: Math.max(0, n - 1), orbs: o, ptsLost: qsRound(lost, 3), costPerOrb: o > 0 ? qsRound(lost / o, 4) : null }]);
     } catch (_) {}
   }
+  // v14.6.13: reconcile sold real UUIDs against synthetic h:... holdings copies in S.ownedCards so actualLoss and S.verCount stay accurate immediately.
+  function dqsReconcileForget(selectedRows, soldUids, soldCount, selectedLoss, selectedCopies) {
+    let actualLoss = 0;
+    const rows = Array.isArray(selectedRows) ? selectedRows : [];
+    const owned = Array.isArray(S.ownedCards) ? S.ownedCards : [];
+    const rowKeyOf = (c) => { let mk = ''; try { mk = dqsModKey(c.modifiers); } catch (_) {} return String(c.key) + '|' + c.rarity + '|' + mk + '|' + (c.series ?? 1); };
+    const takeCard = (c) => {
+      if (!c) return false;
+      const g = versionKey(c), n = S.verCount.get(g) || 1;
+      actualLoss += copyScore(c) / Math.sqrt(Math.max(1, n));
+      forgetCopy(c.uid);
+      return true;
+    };
+    if (Array.isArray(soldUids) && soldUids.length) {
+      const matched = new Map();
+      const unmapped = [];
+      for (const u of soldUids) {
+        const c = owned.find((x) => x && x.uid === u);
+        if (c) {
+          const rk = rowKeyOf(c);
+          const sr = rows.find((r) => r && r.item && (r.item.rowKey === rk || (Array.isArray(r.item.uids) && r.item.uids.includes(u)) || (Array.isArray(r.item.realUids) && r.item.realUids.includes(u))));
+          if (sr) matched.set(sr, (matched.get(sr) || 0) + 1);
+          takeCard(c);
+        } else {
+          markGone(u);
+          unmapped.push(u);
+        }
+      }
+      if (unmapped.length) {
+        const synthFirst = [...rows].sort((a, b) => {
+          const as = (a && a.item && Array.isArray(a.item.uids) && a.item.uids.some((x) => typeof x === 'string' && x.startsWith('h:'))) ? 0 : 1;
+          const bs = (b && b.item && Array.isArray(b.item.uids) && b.item.uids.some((x) => typeof x === 'string' && x.startsWith('h:'))) ? 0 : 1;
+          return as - bs;
+        });
+        for (let i = 0; i < unmapped.length; i++) {
+          const sr = synthFirst.find((r) => r && r.item && (matched.get(r) || 0) < (Number(r.qty) || 0));
+          if (!sr) break;
+          matched.set(sr, (matched.get(sr) || 0) + 1);
+          const candUids = Array.isArray(sr.item.uids) ? sr.item.uids : [];
+          const synthCard = owned.find((x) => x && typeof x.uid === 'string' && x.uid.startsWith('h:') && candUids.includes(x.uid))
+            || owned.find((x) => x && typeof x.uid === 'string' && x.uid.startsWith('h:') && rowKeyOf(x) === sr.item.rowKey)
+            || owned.find((x) => x && candUids.includes(x.uid));
+          if (!takeCard(synthCard)) {
+            const pq = Math.max(1, sr.item.qty || sr.qty || 1);
+            actualLoss += (Number(sr.item.loss) || 0) / pq;
+          }
+        }
+      }
+    } else {
+      actualLoss = (Number(selectedLoss) || 0) * Math.min(1, (Number(soldCount) || 0) / Math.max(1, Number(selectedCopies) || 1));
+      let rem = Math.max(0, Number(soldCount) || 0);
+      for (const sr of rows) {
+        if (rem <= 0) break;
+        if (!sr || !sr.item) continue;
+        const takeN = Math.min(rem, Math.max(0, Number(sr.qty) || 0));
+        const uids = Array.isArray(sr.item.uids) ? sr.item.uids.slice(0, takeN) : [];
+        for (const u of uids) { forgetCopy(u); rem--; if (rem <= 0) break; }
+      }
+    }
+    if (actualLoss <= 0) actualLoss = Number(selectedLoss) || 0;
+    return actualLoss;
+  }
   // Deep-spare Sell custom batch: one entry per sold card group, reconciled against the uids the site says it sold.
   function qsLogDeep(plan, selectedRows, soldUids, soldCount, amount, selectedCopies) {
     try {
@@ -3680,21 +3743,43 @@
         const g = { item: sr.item, selQty: sr.qty, uids: [], qty: 0 };
         groups.push(g);
         for (const u of (sr.item.uids || []).slice(0, sr.qty)) idx.set(u, g);
+        for (const u of (sr.item.realUids || [])) if (!idx.has(u)) idx.set(u, g);
       }
       if (Array.isArray(soldUids) && soldUids.length) {
         const extra = new Map();
+        const unmapped = [];
         for (const u of soldUids) {
           let g = idx.get(u);
-          if (!g) {   // sold uid not among the selected uids: attribute by the card's row, else its own group
+          if (!g) {   // sold uid not among the selected uids: attribute by the card's row, else defer for synthetic-UID reconciliation
             const c = byUid.get(u);
-            if (c) g = groups.find((x) => x.item.rowKey === rowKeyOf(c));
-            if (!g) {
-              const k = c ? rowKeyOf(c) : 'uid:' + u;
-              g = extra.get(k);
-              if (!g) { g = { item: c ? { name: c.name, rarity: c.rarity, mods: dqsModKey(c.modifiers), series: c.series ?? 1, rowKey: k, totalOwned: null, qty: 0, orbs: 0, loss: 0 } : { name: 'uid ' + u, rarity: '?', mods: '', series: 1, rowKey: k, totalOwned: null }, selQty: 0, uids: [], qty: 0, extra: true }; extra.set(k, g); groups.push(g); }
+            if (c) {
+              g = groups.find((x) => x.item.rowKey === rowKeyOf(c));
+              if (!g) {
+                const k = rowKeyOf(c);
+                g = extra.get(k);
+                if (!g) { g = { item: { name: c.name, rarity: c.rarity, mods: dqsModKey(c.modifiers), series: c.series ?? 1, rowKey: k, totalOwned: null, qty: 0, orbs: 0, loss: 0 }, selQty: 0, uids: [], qty: 0, extra: true }; extra.set(k, g); groups.push(g); }
+              }
+            } else {
+              unmapped.push(u);
+              continue;
             }
           }
           g.uids.push(u);
+        }
+        if (unmapped.length) {   // v14.6.13: reconcile real server UUIDs back to synthetic h:... holdings rows
+          const synthFirst = [...groups].sort((a, b) => {
+            const as = (a.item && Array.isArray(a.item.uids) && a.item.uids.some((x) => typeof x === 'string' && x.startsWith('h:'))) ? 0 : 1;
+            const bs = (b.item && Array.isArray(b.item.uids) && b.item.uids.some((x) => typeof x === 'string' && x.startsWith('h:'))) ? 0 : 1;
+            return as - bs;
+          });
+          for (const u of unmapped) {
+            const g = synthFirst.find((x) => !x.extra && x.uids.length < x.selQty);
+            if (g) { g.uids.push(u); continue; }
+            const k = 'uid:' + u;
+            let ex = extra.get(k);
+            if (!ex) { ex = { item: { name: 'uid ' + u, rarity: '?', mods: '', series: 1, rowKey: k, totalOwned: null }, selQty: 0, uids: [], qty: 0, extra: true }; extra.set(k, ex); groups.push(ex); }
+            ex.uids.push(u);
+          }
         }
         for (const g of groups) g.qty = g.uids.length;
       } else {
@@ -4785,20 +4870,8 @@
         return { ok: false, why: (ls && ls.error) || 'sale did not confirm', sold: 0, amount: 0 };
       }
 
-      const toForget = soldUids.length ? soldUids : [...allowedUids].slice(0, soldCount);
       qsLogDeep(plan, selectedRows, soldUids, soldCount, amount, selectedCopies);   // v13.1.1 audit (before forgetCopy)
-      let actualLoss = 0;
-      if (soldUids.length) {
-        for (const u of soldUids) {
-          const c = Array.isArray(S.ownedCards) ? S.ownedCards.find((x) => x && x.uid === u) : null;
-          if (c) { const g = versionKey(c), n = S.verCount.get(g) || 1; actualLoss += copyScore(c) / Math.sqrt(Math.max(1, n)); }
-          forgetCopy(u);
-        }
-      } else {
-        actualLoss = selectedLoss * Math.min(1, soldCount / Math.max(1, selectedCopies));
-        for (const u of toForget) forgetCopy(u);
-      }
-      if (actualLoss <= 0) actualLoss = selectedLoss;
+      const actualLoss = dqsReconcileForget(selectedRows, soldUids, soldCount, selectedLoss, selectedCopies);
 
       try { ledSale(amount, actualLoss, 'deep quick-sell'); } catch (_) {}
       liqRecord('qs', amount, actualLoss, soldCount);
@@ -13501,7 +13574,7 @@
     Object.assign(window.__gdao, { claimPressure, dealHold, dealBuf, dealExcess, ordPendingNeed, sellDest, sellRate, mktReqMatches, onMarketOrder, tgtBlocksOpen, sleep, passGuard, passResume, PASS_ABORT, hpress, apiGet, tgtOnChange, tgtSaneWhy, tgtLoad, tgtSave, tgtArm, tgtDisarm, tgtCheck, tgtNeed, tgtFunded, tgtInit, markGone, goneFromRequest, batchEnd, sellGainOk, protectReason, batchGate, claimMayProceed, ordSizing, ordGatePrice, pullsMissingFrom, onOpenedCards, forgetCopy, wdDecide, wdTick, WD_STUCK_RE, MKT_MIN_PPO, MKT_EDGE, MKT_RESERVE, MKT_PER_BUY_MAX, versionKey, ordKeep, packInfo, dupMarginal, SELL_MIN_GAIN, SELL_MIN_EDGE, loop });
   }
   if (typeof window !== 'undefined' && window.__GDAO_TEST__) Object.assign(window.__gdao, { ledTick, ledHold, ledOrderPlaced, ledOrdersSeen, onMine, ordPendAdd, ledPendOrderFillMatch, dqsShouldRun, ordReserveStrict, dayRestActive, dayRestSummary, dayRestGate, dayRestBidBlock, dayRestOrdersGate, dayRestOpenBuys, dayRestSchedule, dayRestGenerate, ordOrderFreeBal, ordEmStdBlocked, ordBookSingleTop, ordTlAnchorCeil, ordCoreOpenCount, runV1464Migration, dqsCoreOrdersPending, wdDecide, observe, obsMem, obsNoteBookCheck, obsNoteOutbidRecov, obsNoteSlotSample, obsNoteOrderPlaced, obsNoteOrderFill, obsNoteDqs, obsNoteMech, obsDiagLines, ordEmStdCap, mktParseVintage, aucPlain, sboEvalItem, sboCanRun, sboReadSellOpt, sboFindTile, sboItemFailActive, sboItemFailNote, sboItemFailClear, sboNetFromGross, trophyAlerts, trophyDiagLine, sboDiagLine, aucSnipeDiagLine, orbPressure, dynNormalFloor, ordAdaptiveStaleMs, aucSnipeImminent, aucSnipeReturnPending, coordDiagLine, consistencyDiagLine, ordSpecGraduated, dayRestActive, dayRestSummary, tboLearnMaxBid, ORD_BOOK_TTL, DAY_REST_CAP_WAKE, DAY_REST_CAP_SLEEP, DAY_REST_WIN_MIN, DAY_REST_WIN_MAX, MKT_VIEWS, DYN_FLOOR_LO, DYN_FLOOR_HI, ORD_CANCEL_DAY_MAX, AUC_NEVER_UID, OVF_NONREG_ALLOW, legIconReserve, tboMaxOpen, tboCorePendingWhy, exLegIconSkip, aucBuyLegIconSkip, ordTouch, ordStalePick, marketOnlyStep, TBO_LEARN_LS, tboLearnMem, tboLearnBucket, tboLearnOnStale, tboLearnOnFill, tboLearnDiagLine, TBO_STALE_MS, EX_NORMAL_FLOOR_PPO, OVF_FLOOR_PPO, OVF_WAKE, OVF_SLEEP, OVF_HARD_MIN_PPO, OVF_STAGES, overflowRelaxActive, overflowRelaxBudget, overflowRelaxOk, ovfDynamicFloor, ovfDiagLine, TBO_MIN_PPO, tboCandPpo, tboPilotOpenOrders, tboOtherPlainOpen, tboIsSweeperOrder, tlAdoptProbe, ORD_RETIRED_IDS, TBO_SIDE_MAX_OPEN, TBO_MAX_OPEN, TBO_PROOF_LS, TBO_TARGET_BIDS, tboPrintKey, tboOwnershipSets, tboPlanCandidates, tboMixPick, tboCoreActive, tboMaxOpen, tboCorePendingWhy, tboCoreReserve, tboSurplusBal, tboCanPlace, tboOpenOrders, tboOpenPrintSet, tboProofMem, tboProofOnPlaced, tboSyncMine, tboProofStats, tboDiagLines, tboStatusShort, maybeTargetedOrders, ordSpecOf, ordSpecNormSet, ordOrderSet, ordNormCombo, tlAskMem, tlAskNoteMarket, tlExchangeAsk, tlAnchorPrice, tlSpecBusy, TL_WHITELIST, ordOpenSpecNames, ordSpecOpenAnywhere, ordMineLists, TL_ASK_LS, AUC_HARD_DAY_LISTS, aucListedToday, aucDayListFull, aucNoteCreated, aucMyOpenCount, aucLiveRows, aucLiveHtml, aucDay, aucDaySave, aucSellMem, onAucMine, aucListDue, copyDiagText, tierLearnOn, TIER_LEARN_LS, TL_START_PPO, TL_FLOOR_PPO, TL_GRAD_MIN_FILLS, TL_GRAD_MAX_MED_MS, TL_GRAD_MIN_MED_PPO, TL_FAST_MS, TL_STEADY_MAX_MS, TL_STEP_UP, TL_STEP_DN, TL_DEAD_COOLDOWN_MS, TL_FLOOR_MISS_MAX, TL_PROBE_STALE_MIN_MS, TL_PROBE_STALE_MAX_MS, TL_DEFAULT_PRICE_CAP, tlMem, tlSave, tlTier, ordEvPts, tlRoundPrice, tlCeilPrice, tlStartPrice, tlProbePrice, tlMaxOpenProbes, tlOpenProbes, ordLiScaleBase, ordLiQmax, ordLiExtraQty, ordLiWantsMore, ordMoreWaiting, ordCancelLookalikes, ordStalePick, tlIsProbeOrder, tlFreeAfterLegIcon, tlEvalProbe, tlPickProbe, tlOnProbePlaced, tlRecordFill, tlOnProbeCancelled, tlSyncMine, tlDiagLines, tlPickProbe, tlEvalProbe, ORD_SPECS, overflowRelaxActive, overflowRelaxBudget, overflowRelaxOk, OVF_FLOOR_PPO, OVF_WAKE, OVF_SLEEP, OVF_HARD_MIN_PPO, OVF_STAGES, OVF_DEPTH_LS, ovfDepthMem, ovfDepthNote, ovfDepthScanExchange, ovfDepthScanAuction, ovfDepthNoteBuy, ovfLearnedLine, ovfStuckMs, ovfStage, ovfDynamicFloor, ovfDiagLine, ovfEtHour, ovfHourLine, ovfHourStats, ovfHoursDiagLine, ovfHourNoteSample, ovfHourNoteFill, OVF_HOUR_WIN, OVF_HOUR_MIN, onMarketList, onAucList, marketCandidates, aucBnScan, ordCancelOne, tboCancelOne, legIconOnlyOn, ordCommitOf, ordReserveStrict, fishStats, fishOrbCap, legIconReserve, fishBlockWhy, ordOpenIsLegIcon, FISH_MAX_OPEN, ordReserveOverflow, ovfSpendBal, ordSpendFree, tboOrderIsLegIcon, ORD_SET_LABELS, ORD_SET_DIFFS, ORD_HIGH_EV_PPO, ordSpecSet, ordSpecMatch, ordSetLabel, ordSetDiffs, ordSetSpecLeft, ordEmStdBlocked, ordMixProfile, ordMixPick, ordReadForm, ordFormOk, ordQuoteOk, TBO_MAX_OPEN, TBO_DAY_MAX, TBO_GAP_MS, TBO_STALE_MS, tboDay, tboPrintKey, tboItemKey, tboOpenOrders, tboOwnershipSets, tboPlanCandidates, tboMixPick, tboStalePick, tboReadForm, tboFormOk, tboCanPlace, tboPlaceOne, maybeTargetedOrders, tboStatusShort, AUC_SNIPE_MIN_PPO, AUC_SNIPE_HIGH_PPO, AUC_SNIPE_DAY_WINS, AUC_SNIPE_DAY_ORBS, aucSnipeEval, aucPlain, DAY_REST_CAP_WAKE, DAY_REST_CAP_SLEEP, dayRestEtParts, dayRestGenerate, dayRestSchedule, dayRestActive, dayRestSummary, DQS_DAILY_MAX_COPIES, DQS_SESSION_COOLDOWN_MS, sellOne, qsLogLoad, qsLogAdd, qsDiagLines, QS_LOG_MAX, dqsTargetOrbs, dqsRate, dqsQuickSellOrbs, dqsCardMarketVal, dqsProtectReason, dqsShouldRun, dqsPlanBatch, dqsMatchDomRow, dqsVintageSpare, dqsSpecFundable, dqsRowThumbId, dqsClearCollectionFilters, dqsExecuteBatch, maybeDeepQuickSell, ptsNow, dqsDay, dqsStatusShort, DQS_EV_MARGIN, DQS_AUC_VAL_FLOOR, DQS_DAILY_MAX_SESSIONS, DQS_SESSION_MAX_COPIES, onLoaderUpdated, tryReloadNow, copyDiagText, isIdle, aucInBand, aucBandNow, aucMineMatch, onAucMine, aucSellMem, aucRungLine, aucCandVal, aucCandLabel, aucCandPts, uiAucTop, buildHud, paint, sporadicPick, nonRepeatGap, sporadicOrder, aucEffScore, realRate, ordSpecLeft, ordRankSpecs, ordPrimarySpec, ordSecondarySpec, ordSpecStalled, aucListGapMs, updateTick, directUpdateCheck, applyRemoteVersion, tryReloadNow, ordLegIconStalled, ordLegIconOpenAge, ordPlan, BUY_FLOOR_PPO, buyWaitForCap, mktEval, aucCeil, mfCapImminent, ordNearCapFallback, ordCommitted, ordEval, ORD_SPECS, ordIdleSkip, aucBuyLegIconSkip, aucListDue, ordFillsStalled, ordFillsFast, exLegIconSkip, isPaidPack, paidPacksOff, capSweep, capSweepMode, capSweepNeed, capSweepMissed, mktSpendBal, packBal, marketOnlyStep, windfallWake, ordBookAt, ordBookProbe, open, maybeSell, aucPending, ordBeatsTarget, dealHoldTarget, aucOverflowNeed, aucHasOverflow, aucOrderKeep, aucSnipeKeep, ledEscrowReconcile, aucSnipeWatch, aucBnScan, aucReleasePick, aucBuyBackoff, aucScan, aucExpNet, aucPSell, AUC_PEER_K, aucDay, aucDaySave, mktOrderReserve, ordLastFill, attMarginal, attOptions, attOrderRate, attSupply, attSupplyNote, aucPx, aucPxFill, aucSellCandsQ, aucSellOne, aucWindowNext, AUC_NEVER_KEY, itemKeyOf, aucDecide, aucSellPool, aucSellCands, aucLadder, aucLadderOutcome, aucHoursFor, aucEndOk, aucQuoteMem, aucQuoteFrom, realRate, ordFillPrice, ordQuickFloor, ordStalePick, ordTouch, ordSeen, ordBookMem, ordBookCands, ordOverbid, ordAdaptCeil, ordLivePpo, ordBookTop, ordBookAt, ordNeedPpo, ordGatePrice, ordPlan, ordEval, ordSizing, windfall, windfallHeld, mktPerBuyMax, packCal, packCalAdd, packCalMem, ledWallet, ledRefund, ledCredit, mktBestPts, mktEval, regenBal, mktNeedPpo, nearCap });   // v12.1 tests
-  if (typeof window !== 'undefined' && window.__GDAO_TEST__) Object.assign(window.__gdao, { onCollection, mktEval, mktFreshCollection, ordNoteUnfunded, ordUnfunded24, onHoldings, onVersions, decodeHoldingCard, expandHoldingRow, verCacheMerge, readGdgVersionsIdb, ordFillTimed, ledPendOrderFillMatch, colFreshEvent, dqsLossCutoff, dqsMaxSessions, dqsDailyMaxCopies, dqsBatchMaxCopies, liqDay, liqRecord, liqCapHit, liqDiagLine, sboBestNetBid, sboDayMax, sboBatchMax, ordTheta, ordThetaUpdate, bookTelemetryDiagLine, fishOrbCap, ordQty, ordOrderFreeBal, dqsPlanBatch, dqsShouldRun, sboEvalItem, aucSellPool, preCapMinPpo, logNormMs, aucChooseBidAmount, ordBookIngest, isTradeInControl, paidPacksOff, aucSafeRate, realRate, aucEndOk, mktFreshCollection, visitOk, maybeGoHome, apiGet, wantsToSell, aucListedToday, aucDayListFull, tboCanPlace, tboPlaceOne, ordMixPick, overflowRelaxBudget, ordFillPrice, ordAdaptCeil, runV1440Migration, dynNormalFloor, ordEmStdCap, fishStats, aucSnipeReserve, aucSnipeEval, restSeededRng, nightRestGenerate, nightRestEtInfo, nightRestSchedule, nightRestWindowsUtc, nightRestSummary, nightRestBidBlock, restGate, restFinish, dayRestGenerate, dayRestSchedule, ordAdaptiveStaleMs, ordStalePick, tboLearnBucket, tboLearnMaxBid, TBO_TARGET_BIDS, AUC_SNIPE_RELAX_RESERVE_PPO, DYN_FLOOR_HI, DYN_FLOOR_RELAX, nlExFloor, nlEt, nlIsNight, nlNightId, nlMem, nlNight, nlMode, nlProfile, nlAdjust, nlIsolate, nlSampleRegen, nlNoteProbeFill, nlNoteOrderFill, nlNoteStaleCancel, nlNoteSupply, nlDiagLine, nlOvfWake, nlOvfSleep, nlOvfFloor, nlOvfHardMin, tlProbePriceDay, copyDiagText, TBO_MIN_PPO, TBO_TIER_A_MIN_PPO, TBO_TIER_B_MIN_PPO, AUC_SNIPE_MIN_PPO, tboMixPick, aucCeil, aucCandidates, aucSnipeWatch, aucSnipeCloseMs, aucSnipeReturnPending, aucBuyBackoff, AUC_SNIPE_CLOSE_MIN, AUC_SNIPE_CLOSE_MAX, AUC_END_WIN, AUC_BID_MIN_LEFT, ovfTodWake, ovfTodSleep, ovfTodNight, OVF_DAY_WAKE, OVF_DAY_SLEEP, OVF_NIGHT_WAKE, OVF_NIGHT_SLEEP, capPinnedActive, capPinnedFloor, capPinnedBudget, capPinnedDiag, ordReserveOverflow, ovfSpendBal, restActive, balance, regenBal });
+  if (typeof window !== 'undefined' && window.__GDAO_TEST__) Object.assign(window.__gdao, { onCollection, mktEval, mktFreshCollection, ordNoteUnfunded, ordUnfunded24, onHoldings, onVersions, decodeHoldingCard, expandHoldingRow, verCacheMerge, readGdgVersionsIdb, ordFillTimed, ledPendOrderFillMatch, colFreshEvent, dqsLossCutoff, dqsMaxSessions, dqsDailyMaxCopies, dqsBatchMaxCopies, liqDay, liqRecord, liqCapHit, liqDiagLine, sboBestNetBid, sboDayMax, sboBatchMax, ordTheta, ordThetaUpdate, bookTelemetryDiagLine, fishOrbCap, ordQty, ordOrderFreeBal, dqsPlanBatch, dqsShouldRun, sboEvalItem, aucSellPool, preCapMinPpo, logNormMs, aucChooseBidAmount, ordBookIngest, isTradeInControl, paidPacksOff, aucSafeRate, realRate, aucEndOk, mktFreshCollection, visitOk, maybeGoHome, apiGet, wantsToSell, aucListedToday, aucDayListFull, tboCanPlace, tboPlaceOne, ordMixPick, overflowRelaxBudget, ordFillPrice, ordAdaptCeil, runV1440Migration, dynNormalFloor, ordEmStdCap, fishStats, aucSnipeReserve, aucSnipeEval, restSeededRng, nightRestGenerate, nightRestEtInfo, nightRestSchedule, nightRestWindowsUtc, nightRestSummary, nightRestBidBlock, restGate, restFinish, dayRestGenerate, dayRestSchedule, ordAdaptiveStaleMs, ordStalePick, tboLearnBucket, tboLearnMaxBid, TBO_TARGET_BIDS, AUC_SNIPE_RELAX_RESERVE_PPO, DYN_FLOOR_HI, DYN_FLOOR_RELAX, nlExFloor, nlEt, nlIsNight, nlNightId, nlMem, nlNight, nlMode, nlProfile, nlAdjust, nlIsolate, nlSampleRegen, nlNoteProbeFill, nlNoteOrderFill, nlNoteStaleCancel, nlNoteSupply, nlDiagLine, nlOvfWake, nlOvfSleep, nlOvfFloor, nlOvfHardMin, tlProbePriceDay, copyDiagText, TBO_MIN_PPO, TBO_TIER_A_MIN_PPO, TBO_TIER_B_MIN_PPO, AUC_SNIPE_MIN_PPO, tboMixPick, aucCeil, aucCandidates, aucSnipeWatch, aucSnipeCloseMs, aucSnipeReturnPending, aucBuyBackoff, AUC_SNIPE_CLOSE_MIN, AUC_SNIPE_CLOSE_MAX, AUC_END_WIN, AUC_BID_MIN_LEFT, ovfTodWake, ovfTodSleep, ovfTodNight, OVF_DAY_WAKE, OVF_DAY_SLEEP, OVF_NIGHT_WAKE, OVF_NIGHT_SLEEP, capPinnedActive, capPinnedFloor, capPinnedBudget, capPinnedDiag, ordReserveOverflow, ovfSpendBal, restActive, balance, regenBal, qsLogDeep, qsLogLoad, dqsReconcileForget });
   document.addEventListener('gd-loader-updated', (e) => { if (S.booted) onLoaderUpdated(e); else S.pendingLoaderUpdate = e; });
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', boot); else boot();
 })();
