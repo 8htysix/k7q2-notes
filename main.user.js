@@ -1,7 +1,8 @@
 // ==UserScript==
 // @name         GD Gacha - Auto Opener (Points + Signed)
 // @namespace    http://tampermonkey.net/
-// @version      15.2.3
+// @version      15.2.4
+// v15.2.4: 07:12-08:13 ET Copy Diag fix bundle + 8 AM deep dive (Dec 23 2026) - (1) Regen pin: the surplus drain only spent wallet - committed - bids, and the site spends non-regen first, so the drain stopped at surplus 143o with regen pinned 5,000/5,000 for 32 min; while regen is above 4,500 the drain now spends down to one shared funding rule (open orders <= wallet - bids + 2 h of regen, never below 4,250 or bids + the largest open order). (2) Drain Buy now returns Browse to page 1 with the site's First/Previous page buttons (the Book Probe pages with Next; live 07:47 'read ... p2'). (3) 10 buy-order slots, cheap-first round-robin placement (fewest open per bucket, then lowest bid; unaffordable skipped) with a dynamic per-bucket cap ceil(10 / qualifying) held to 2-4, premium buckets (bid >= 1,500o, e.g. leg-icon) held to 2 while a cheaper bucket can still take an order. (4) Targeted sweeper names unowned levels from every passive source (bases, gdg-versions cache, Exchange listings) and counts attempts. (5) DQS / SBO only sell to fund buy orders: hard-stop when all 10 slots are listed, no qualifying slot is empty, the wallet already funds open orders + planned empty slots, or regen >= 4,200; every SBO / DQS sale is logged by card in Copy Diag.
 // v15.2.3: Hourly fix bundle from live v15.2.2 Copy Diag 05:02-05:53 ET (Dec 23 2026) - (1) Surplus drain: live 05:29-05:31 and 05:43-05:44 ET 11 Buy now tries failed "listing gone from the current Browse read", but all 11 (legendary Standard, Hard/Insane, 300-375o, 0.71/o) were still listed: the book probe read them on page 1 of the Hard & Insane set view (sort sold), the listing cache kept only page / search, and the buy always reopened the Any-set view (714 listings, 12 pages) where they sit past page 1. Each listing now keeps the full Browse view it was read on (rarity / version / set / sort, page, search), only listings whose view the buy can reopen are drain candidates, and the buy reopens that exact view (filters + Sort) and requires the listing in that view's page-1 read (a different view is a Browse view mismatch, never a 'gone' drop). (2) Header-scrape regen model keeps whole orbs (Cap Guard printed regen 4784.695666666659).
 // v15.2.2: Hourly fix bundle from live v15.2.1 Copy Diag 03:08-03:52 ET (Dec 23 2026) - (1) DQS-v2 Sell path rewritten: the Collection action-bar Sell stays disabled while the site quotes the sale plan for the current picks, and v15.2.1 looked for it once, immediately (41x "action bar Sell button missing", 0/1200 sold); it now waits for the settled plan for exactly the picked copies (count + enabled Sell on two polls), reads buy-order routing only after the plan settles (rollback per row), sets each row's How to "Sell now" (never List), refuses any buy-order / List / Duplicates-mode plan, waits for the toolbar Sell menu to enable (4x "Collection Sell menu button missing") and lowers local holdings by every sold copy. (2) SBO: the Sell-list refresh visit no longer prints "+undefinedo"; the copy's points are priced at the live owned count; the sold copy leaves the local stack; a spent Sell-list quote is not reused; Sell-list vs paid quote drift is logged (Golden Future +241o list vs +150o paid). (3) Surplus drain: only page-1 unsearched listings are tried and a listing missing from the fresh filter read is dropped instead of reported as a tile miss.
 // v15.2.1: First hourly fix bundle from live v15.2.0 Copy Diag 00:12-01:02 ET (Dec 23 2026) - (1) SBO: the site's "Sell now for N?" confirm never names the card (title + "You get N" only), so "confirm names another card" refused 19/19 sales; identity is now verified on the open item window (h2 name, version, rarity) plus the item read, and the confirm must match the live price and payout exactly; same-name Sell tiles (Nemesis x3) are narrowed by card key. (2) Daily pack: the signed-in pack list leaves the Daily pack out once it was opened that UTC day; that is no longer a failure (recheck later, never a paid pack). (3) Auction picker: series-aware item keys and a search query without leading/trailing symbols ("-sirius-"); picker misses now log tile/copy/eligible counts. (4) DQS-v2 executor rewritten: waits for the debounced Collection search to render each card's row, uses the Collection's own search box, records every exit reason, skips locked / ambiguous rows, backs off after zero-copy batches, and clears its picks on any abort. (5) Points: "since day start" and the HUD Today row use the freshest live total (Collection read + buys/fills - sold-copy points since that read); the ET-midnight roll carries the live total as the new day start; Today shows +pts, pts/h and fill pts/orb.
@@ -27,7 +28,7 @@
   if (window.__gdOpenerRunning) return;
   window.__gdOpenerRunning = true;
 
-  const VERSION = '15.2.3';
+  const VERSION = '15.2.4';
   const HUD_ID = 'gdao-v15-hud';
   const SOURCE_URL = 'https://raw.githubusercontent.com/8htysix/k7q2-notes/main/main.user.js';
 
@@ -38,8 +39,14 @@
   const AUC_NEVER_UID = '7e7d0014-8b67-4013-bde9-75add2ea0727';
   const PAID_PACKS_OFF = true;
   const AUC_DAY_CAP = 4;
-  const FISH_MAX_OPEN = 8;
-  const BUCKET_MAX_OPEN = 2;   // v15.1.0: up to 2 open buy orders per bucket (wallet-bounded)
+  const FISH_MAX_OPEN = 10;
+  // v15.2.4: dynamic per-bucket cap ceil(FISH_MAX_OPEN / qualifying buckets), held to 2..4; duplicate cleanup only above the hard ceiling.
+  const BUCKET_OPEN_MIN = 2;
+  const BUCKET_OPEN_CEIL = 4;
+  // v15.2.4: a bucket bidding >= 1,500o (leg-icon 2,351o) stays at 2 open orders while any cheaper bucket can still take one.
+  const PREMIUM_BID = 1500;
+  // v15.2.4: open orders hold no orbs until they fill, so all open orders together may commit up to wallet - live bids + 2 h of regen.
+  const FUND_HORIZON_H = 2;
   // v15.2.0 cap-guard surplus drain (David, Dec 22 2026 10:08 PM ET): on at regen >= 4,700 (night 4,650), off at <= 4,500.
   const DRAIN_ON_REGEN = 4700;
   const DRAIN_OFF_REGEN = 4500;
@@ -447,6 +454,7 @@
     daily: { orbs: null, orbsAt: 0, claimedAt: 0, claimSeenAt: 0, claimDelay: 0, orbsNextAt: 0, orbsFails: 0, packOpenedAt: 0, packNextAt: Date.now() + (90 + Math.floor(Math.random() * 150)) * 1000, packTriedDay: '', packFails: 0, lastWhy: '' },
     mkt: { list: new Map(), at: 0, n: 0 },
     drain: { nextScanAt: 0, view: 0, lastWhy: '', lastAt: 0 },
+    levelNames: new Map(),
   };
 
 
@@ -459,6 +467,7 @@
     selMiss: { total: 0, bySel: {}, last: null },
     errors: [],
     trace: [],
+    sales: [],
     lastDecision: '',
     lastDecisionAt: 0,
   };
@@ -496,6 +505,14 @@
     try {
       DIAG.trace.push({ at: Date.now(), mod: String(mod || ''), msg: String(msg || '').slice(0, 220) });
       if (DIAG.trace.length > 50) DIAG.trace.shift();
+    } catch (_) {}
+  }
+  // v15.2.4: every successful SBO / DQS sale by card, for Copy Diag (ring of 120).
+  function diagSale(mod, card, n, orbs, pts) {
+    try {
+      DIAG.sales.push({ at: Date.now(), mod: String(mod), name: String((card && (card.name || card.key)) || '?').slice(0, 60), rarity: String((card && card.rarity) || '-'),
+        ver: modComboStr((card && card.modifiers) || []) || 'standard', n: Math.max(1, Math.round(Number(n) || 1)), orbs: Math.round(Number(orbs) || 0), pts: Math.round(Number(pts) || 0) });
+      if (DIAG.sales.length > 120) DIAG.sales.splice(0, DIAG.sales.length - 120);
     } catch (_) {}
   }
   const DIAG_SEL_MISS_RE = /(missing|not reachable|not found|did not open|unavailable|no List a card|no confirm|no answer|tile not|window did not|isolated|search result count|version "|picker missing|form changed|unreadable|mismatch|item page read)/i;
@@ -712,8 +729,19 @@
   const HOLD_MODS = Object.freeze(['foil', 'full-art', 'icon', 'special', 'golden']);
   const verCache = new Map();
   function holdingsComplete() { return S.colPartial === false && S.colAt > 0; }
+  // v15.2.4: level names by base key from every passive source (holdings / versions bases, the gdg-versions cache, Exchange
+  // listings), so the targeted sweeper can name UNOWNED levels (v15.2.3 only knew owned levels, so it never placed: attempts 0).
+  function noteLevelName(key, name) {
+    const k = String(key == null ? '' : key).trim(), n = String(name == null ? '' : name).trim();
+    if (!k || !n || n === k || n.length > 120) return;
+    S.levelNames.set(k, n);
+  }
+  function levelNameOf(key) { return S.levelNames.get(String(key)) || null; }
   function verCacheMerge(versions, bases) {
-    if (bases && typeof bases === 'object') S.levelBases = Object.assign(S.levelBases || {}, bases);
+    if (bases && typeof bases === 'object') {
+      S.levelBases = Object.assign(S.levelBases || {}, bases);
+      for (const bk of Object.keys(bases)) noteLevelName(bk, bases[bk] && bases[bk].name);
+    }
     if (!versions || typeof versions !== 'object') return 0;
     let added = 0;
     for (const [vid, v] of Object.entries(versions)) {
@@ -754,7 +782,7 @@
           try {
             const obj = typeof raw === 'string' ? JSON.parse(raw) : raw;
             if (!obj || typeof obj !== 'object') continue;
-            for (const [k, v] of Object.entries(obj)) if (v && typeof v === 'object') { verCache.set(String(k), v); added++; }
+            for (const [k, v] of Object.entries(obj)) if (v && typeof v === 'object') { verCache.set(String(k), v); if (v.key != null) noteLevelName(v.key, v.name); added++; }
           } catch (_) {}
         }
         return added;
@@ -869,8 +897,7 @@
     if (!rows) return false;
     const bases = payload.bases && typeof payload.bases === 'object' ? payload.bases : {};
     const versions = payload.versions && typeof payload.versions === 'object' ? payload.versions : {};
-    if (!S.baseNames) S.baseNames = new Map();
-    for (const bk of Object.keys(bases)) { const bn = bases[bk] && bases[bk].name; if (bn) S.baseNames.set(String(bk), String(bn)); }
+    for (const bk of Object.keys(bases)) noteLevelName(bk, bases[bk] && bases[bk].name);
     verCacheMerge(payload.versions || null, payload.bases || null);
     if (!Array.isArray(payload.holdings)) {
       // /api/collection rows are full cards; a partial URL never reaches here (filtered by the fetch hook).
@@ -1011,6 +1038,7 @@
       const mods = parts[2] ? parts[2].split('+') : [];
       if (mods.some((m) => !MKT_MODS.includes(m)) || new Set(mods).size !== mods.length) continue;
       if (decodeMods(c.modifiers ?? []).slice().sort().join('+') !== mods.slice().sort().join('+')) continue;
+      noteLevelName(parts[1], c.name);
       S.mkt.list.set(String(it.item), { item: String(it.item), key: parts[1], name: String(c.name || parts[1]), rarity: String(c.rarity), difficulty: String(c.difficulty || ''), mods: MKT_MODS.filter((m) => mods.includes(m)), from: Math.floor(Number(it.from)), view, at: now });
       seen.add(String(it.item));
       n++;
@@ -1335,7 +1363,28 @@
   }
   // Cap-guard surplus: wallet minus committed open orders minus live auction bids. The drain never spends past it.
   function drainSurplus() { return Math.max(0, Math.floor(S.wallet.balance || 0) - committedOpenOrders() - auctionBidReserve()); }
-  function drainActive(now) { return cfg.drainOn !== false && capGuardActive(now) && ordersFresh(now) && drainSurplus() > 0; }
+  function largestOpenOrderLeft() {
+    let m = 0;
+    for (const o of S.openOrders) {
+      if (!o) continue;
+      const q = Math.max(1, Number(o.qty) || 1), f = Math.max(0, Number(o.filled) || 0);
+      if (q - f > 0) m = Math.max(m, Number(o.price) || 0);
+    }
+    return m;
+  }
+  // v15.2.4 regen-pin release: the site spends non-regen orbs first, so spending only the surplus over open orders drained
+  // non-regen and left regen pinned (live 07:41-08:13 ET: non-regen 11,686 -> 2,035, surplus 143o, regen 5,000/5,000 for 32 min).
+  // While regen itself is above 4,500 the drain may spend into the open-order reserve, but never below the funding rule
+  // (committed <= wallet - bids + FUND_HORIZON_H h of regen), live bids + the largest open order, or 4,250 orbs.
+  function drainReserve() {
+    return Math.max(DRAIN_OFF_REGEN - 250, auctionBidReserve() + largestOpenOrderLeft(), committedOpenOrders() + auctionBidReserve() - fundHorizonOrbs());
+  }
+  function drainBudget() {
+    const sur = drainSurplus();
+    if (!((S.wallet.regen || 0) > DRAIN_OFF_REGEN)) return sur;
+    return Math.max(sur, Math.floor(S.wallet.balance || 0) - drainReserve());
+  }
+  function drainActive(now) { return cfg.drainOn !== false && capGuardActive(now) && ordersFresh(now) && drainBudget() > 0; }
 
   function auctionBidReserve() {
     let sum = 0;
@@ -1346,15 +1395,17 @@
     return sum;
   }
 
-  function orderAffordable(bidPrice) {
-    if (!(bidPrice > 0)) return false;
-    if (!(S.wallet.balance > 0)) return false;
-    return cashSpendable() >= bidPrice && Math.floor(S.wallet.balance) - committedOpenOrders() >= bidPrice;
-  }
-
-  // v15.1.0 wallet bound for every new order (incl. a 2nd order on a bucket): committed open orders + bid <= balance.
+  // v15.2.4 funding rule (shared by order placement and the regen-pin drain): open buy orders hold no orbs until they fill
+  // (wallet is not reduced by open orders), fills arrive about one an hour and regen adds ~1,200/h, so all open orders together
+  // may commit up to wallet - live auction bids + FUND_HORIZON_H hours of regen; the next single fill must still be payable now.
+  function fundHorizonOrbs() { return Math.round(Math.max(0, Math.min(2000, Number(S.wallet.perHour) || 0)) * FUND_HORIZON_H); }
+  function fundingCapacity() { return Math.max(0, Math.floor(S.wallet.balance || 0) - auctionBidReserve() + fundHorizonOrbs()); }
   function walletCoversCommitted(bidPrice) {
-    return Math.floor(S.wallet.balance || 0) - committedOpenOrders() >= bidPrice;
+    return fundingCapacity() - committedOpenOrders() >= bidPrice;
+  }
+  function orderAffordable(bidPrice) {
+    if (!(bidPrice > 0) || !(S.wallet.balance > 0)) return false;
+    return cashSpendable() >= bidPrice && walletCoversCommitted(bidPrice);
   }
 
   function cashSpendable() {
@@ -1513,45 +1564,96 @@
     return n;
   }
 
-  // v15.1.0: true when the bucket already holds BUCKET_MAX_OPEN (2) open orders.
-  function hasOpenOrderFor(mode, bucket) {
-    return mode === 'generic' && openOrderCountFor(bucket) >= BUCKET_MAX_OPEN;
-  }
-
-  function rankBuyOpportunities(now) {
+  // v15.2.4 slot planner. Which order modes each live-qualified bucket can take now (generic skip-owned / targeted unowned print).
+  function bucketOptions(now) {
+    const listed = new Set();
+    for (const l of S.mkt.list.values()) if (l && now - l.at <= MKT_LIST_MAX_AGE) listed.add(String(l.key) + '|' + l.rarity + '|' + (l.mods || []).join('+'));
     const out = [];
     for (let i = 0; i < BUY_BUCKETS.length; i++) {
       const b = BUY_BUCKETS[i];
-      const stats = bucketPoolStats(b);
       const pricing = computeBucketBid(b, now);
       if (!pricing.eligible || !(pricing.bid > 0) || pricing.ppo < LIVE_FLOOR_PPO - 1e-9) continue;
-      const lrn = S.learn[b.id] || { fills: 0, misses: 0, avgWaitMin: 60 };
-      const fillRatePerHr = 60 / Math.max(15, Math.min(240, lrn.avgWaitMin || (b.tier === 1 ? 45 : 90)));
-      // EV is priced on LIVE pts/orb (pts / live clearing price), never theoretical pts/QS.
-      const livePpo = b.pts / pricing.livePrice;
-
-      if (b.generic && !isQuarantined('orderfail:generic:' + b.id, now) && !hasOpenOrderFor('generic', b) && (stats.total === 0 || stats.unownedLevel > 0)) {
-        const poolBonus = stats.total === 0 ? 1.0 : Math.min(1.5, 0.5 + stats.unownedLevel / 80);
-        const ev = fillRatePerHr * b.pts * (livePpo / 1.50) * poolBonus * (b.tier === 1 ? 1.25 : 0.9);
-        out.push({
-          mode: 'generic', bucket: b, bid: pricing.bid, ppo: pricing.ppo, livePpo,
-          unowned: stats.unownedLevel, ev, affordable: orderAffordable(pricing.bid),
-        });
+      const stats = bucketPoolStats(b);
+      const genericOk = !!b.generic && !isQuarantined('orderfail:generic:' + b.id, now) && (stats.total === 0 || stats.unownedLevel > 0);
+      const named = [];
+      let unnamed = 0;
+      if (cfg.targetedOn && b.targeted && !isQuarantined('orderfail:targeted:' + b.id, now) && stats.targetedKeys.length > 0
+        && !S.openOrders.some((o) => o && o.spec && orderMatchesBucket(o, b))) {
+        for (const k of stats.targetedKeys) {
+          if (S.openOrders.some((o) => o && o.item && String(o.item) === 'plain|' + k + '|' + b.combo + '|1')) continue;
+          if (levelNameOf(k)) named.push(String(k)); else unnamed++;
+        }
+        // Levels listed on the Exchange right now are trading, so they are ordered first.
+        const lk = (k) => (listed.has(k + '|' + b.rarity + '|' + b.combo) ? 1 : 0);
+        named.sort((x, y) => lk(y) - lk(x));
       }
-      if (cfg.targetedOn && b.targeted && !isQuarantined('orderfail:targeted:' + b.id, now) && stats.targetedKeys.length > 0) {
-        const namedKeys = stats.targetedKeys.filter((k) => S.baseNames && S.baseNames.has(String(k)) && !S.openOrders.some((o) => o && o.item && String(o.item) === 'plain|' + k + '|' + b.combo + '|1'));
-        if (!namedKeys.length || S.openOrders.some((o) => o && o.spec && orderMatchesBucket(o, b))) continue;
-        const poolBonus = Math.min(1.4, 0.6 + namedKeys.length / 100);
-        const ev = fillRatePerHr * b.pts * (livePpo / 1.50) * poolBonus * (b.tier === 1 ? 1.15 : 0.85);
-        out.push({
-          mode: 'targeted', bucket: b, bid: pricing.bid, ppo: pricing.ppo, livePpo,
-          unowned: namedKeys.length, targetKey: namedKeys[0], targetName: S.baseNames.get(String(namedKeys[0])),
-          ev, affordable: orderAffordable(pricing.bid),
-        });
-      }
+      out.push({ b, stats, pricing, genericOk, named, unnamed, open: openOrderCountFor(b) });
     }
-    out.sort((a, b) => b.ev - a.ev);
     return out;
+  }
+  // Dynamic per-bucket cap: the 10 slots spread across the buckets that can take an order now (2..4 each).
+  function bucketOpenCapOf(opts) {
+    const q = opts.filter((x) => x.genericOk || x.named.length > 0).length;
+    return Math.max(BUCKET_OPEN_MIN, Math.min(BUCKET_OPEN_CEIL, Math.ceil(FISH_MAX_OPEN / Math.max(1, q))));
+  }
+  function bucketOpenCap(now) { return bucketOpenCapOf(bucketOptions(now)); }
+  const isPremiumBid = (bid) => Number(bid) >= PREMIUM_BID;
+  // Cap for one bucket: premium buckets stay at 2 while any cheaper bucket still has room under its cap.
+  function bucketCapFor(x, opts, cap) {
+    if (!isPremiumBid(x.pricing.bid)) return cap;
+    const cheaperRoom = opts.some((y) => y !== x && !isPremiumBid(y.pricing.bid) && (y.genericOk || y.named.length > 0) && y.open < cap);
+    return cheaperRoom ? Math.min(cap, BUCKET_OPEN_MIN) : cap;
+  }
+  // true when the bucket already holds its share of the slots (generic and targeted orders both count).
+  function hasOpenOrderFor(mode, bucket, now) {
+    const t = now || Date.now();
+    const opts = bucketOptions(t);
+    const x = opts.find((y) => y.b === bucket);
+    const cap = bucketOpenCapOf(opts);
+    return openOrderCountFor(bucket) >= (x ? bucketCapFor(x, opts, cap) : cap);
+  }
+  function oppsOf(x, open) {
+    const b = x.b, pricing = x.pricing, out = [];
+    const lrn = S.learn[b.id] || { fills: 0, misses: 0, avgWaitMin: 60 };
+    const fillRatePerHr = 60 / Math.max(15, Math.min(240, lrn.avgWaitMin || (b.tier === 1 ? 45 : 90)));
+    const livePpo = b.pts / pricing.livePrice;
+    // ev = expected points per hour of this one order (shown in Copy Diag; ordering is cheap-first, see rankBuyOpportunities).
+    const ev = fillRatePerHr * b.pts * (livePpo / 1.50) / (1 + open);
+    if (x.genericOk) out.push({ mode: 'generic', bucket: b, bid: pricing.bid, ppo: pricing.ppo, livePpo, unowned: x.stats.unownedLevel, ev, open });
+    if (x.named.length) out.push({ mode: 'targeted', bucket: b, bid: pricing.bid, ppo: pricing.ppo, livePpo, unowned: x.named.length, targetKey: x.named[0], targetName: levelNameOf(x.named[0]), ev, open });
+    return out;
+  }
+  // v15.2.4 placement order (fill frequency first, every bid >= 1.35 pts/orb): round-robin over the qualifying buckets by fewest
+  // open orders, then lowest bid, so cheap buckets fill before a 2,351o leg-icon order can take ~2.4k of a ~7k wallet; ties:
+  // generic before targeted, then expected points per hour. Unaffordable entries stay listed (affordable:false) and are skipped.
+  function rankBuyOpportunities(now) {
+    const opts = bucketOptions(now);
+    const cap = bucketOpenCapOf(opts);
+    const out = [];
+    for (const x of opts) {
+      if (x.open >= bucketCapFor(x, opts, cap)) continue;
+      for (const o of oppsOf(x, x.open)) out.push(Object.assign(o, { affordable: orderAffordable(o.bid) }));
+    }
+    out.sort((a, b) => (a.open - b.open) || (a.bid - b.bid) || ((a.mode === 'generic' ? 0 : 1) - (b.mode === 'generic' ? 0 : 1)) || (b.ev - a.ev));
+    return out;
+  }
+  // Planned bids for the empty slots up to FISH_MAX_OPEN, simulating the same cheap-first round-robin and caps (wallet ignored).
+  function plannedEmptySlotBids(now) {
+    const opts = bucketOptions(now).map((x) => Object.assign({}, x, { named: x.named.slice() }));
+    const cap = bucketOpenCapOf(opts);
+    const bids = [];
+    for (let free = FISH_MAX_OPEN - S.openOrders.length; free > 0; free--) {
+      let best = null;
+      for (const x of opts) {
+        if (!(x.genericOk || x.named.length) || x.open >= bucketCapFor(x, opts, cap)) continue;
+        if (!best || x.open < best.open || (x.open === best.open && x.pricing.bid < best.pricing.bid)) best = x;
+      }
+      if (!best) break;
+      bids.push(Math.round(best.pricing.bid));
+      best.open++;
+      if (!best.genericOk) best.named.shift();
+    }
+    return bids;
   }
 
   // ═══════════════════════════════════════════════════════════════════════════
@@ -1567,11 +1669,28 @@
     saveQuar();
   }
 
+  // v15.2.4 (David, Dec 23 2026 8:33 AM ET): DQS and SBO exist only to make orbs for listing buy orders. They hard-stop when all
+  // FISH_MAX_OPEN slots are listed, when no qualifying bucket has an empty slot to fund, when the wallet (minus live bids) already
+  // covers the open orders plus the planned cheap-first bids of the empty slots, and at regen >= 4,200 (regen-pin safety).
+  function slotFundingNeed(now) {
+    return committedOpenOrders() + plannedEmptySlotBids(now).reduce((a, b) => a + b, 0);
+  }
+  function recycleGateReason(now) {
+    const regen = S.wallet.regen || 0;
+    if (regen >= 4200) return 'regen ' + Math.round(regen) + ' >= 4200 (orbs not needed)';
+    if (S.openOrders.length >= FISH_MAX_OPEN) return 'all ' + FISH_MAX_OPEN + ' buy-order slots listed (no slot to fund)';
+    const planned = plannedEmptySlotBids(now);
+    if (!planned.length) return 'no qualifying buy-order slot to fund';
+    const cash = Math.floor(S.wallet.balance || 0) - auctionBidReserve();
+    const need = committedOpenOrders() + planned.reduce((a, b) => a + b, 0);
+    if (cash >= need) return 'wallet ' + cash + 'o already funds open orders + ' + planned.length + ' empty slots (' + need + 'o)';
+    return '';
+  }
   function dqsGateReason(now) {
     if (!cfg.dqsOn) return 'DQS off';
     if (S.colPartial) return 'Collection read incomplete';
     if (S.day.dqsCopies >= DQS_DAY_COPY_CAP || S.day.dqsSessions >= DQS_DAY_SESS_CAP) return 'daily cap';
-    if ((S.wallet.regen || 0) >= 4200) return 'regen ' + Math.round(S.wallet.regen) + ' >= 4200 (orbs not needed)';
+    { const rg = recycleGateReason(now); if (rg) return rg; }
     if (now < (S.dqsNextAt || 0)) return 'backoff until ' + diagTs(S.dqsNextAt) + ' ET';
     return '';
   }
@@ -1579,7 +1698,7 @@
     if (!cfg.dqsOn || S.colPartial) return [];
     rollDayIfNeeded(now);
     if (S.day.dqsCopies >= DQS_DAY_COPY_CAP || S.day.dqsSessions >= DQS_DAY_SESS_CAP) return [];
-    if ((S.wallet.regen || 0) >= 4200) return [];
+    if (recycleGateReason(now)) return [];
     if (now < (S.dqsNextAt || 0)) return [];
 
     const rRate = activeReinvestRate();
@@ -1627,7 +1746,7 @@
   function selectSboCandidates(now) {
     if (!cfg.sboOn || S.colPartial) return [];
     rollDayIfNeeded(now);
-    if (S.day.sboCopies >= SBO_DAY_CAP || (S.wallet.regen || 0) >= 4200) return [];
+    if (S.day.sboCopies >= SBO_DAY_CAP || recycleGateReason(now)) return [];
     if (now < (S.sboNextAt || 0)) return [];   // v15.2.0: whole-module backoff after repeated locator misses
     const rRate = activeReinvestRate();
     const maxLossPerOrb = Math.max(0.45, rRate - 0.25);
@@ -1730,7 +1849,7 @@
     const drain = drainActive(now);
     const floor = drain ? OVF_HARD_MIN_PPO : Math.max(LIVE_FLOOR_PPO, dynNormalFloor(now));
     const maxPay = Math.floor(gainPts / floor);
-    const budget = drain ? Math.min(cashSpendable(), drainSurplus()) : cashSpendable();
+    const budget = drain ? Math.min(cashSpendable(), drainBudget()) : cashSpendable();
     if (minBid > maxPay || minBid > budget) return null;
     return { auc, minBid, maxPay, gainPts, ppo, leftMs, isWhale, floor, drain, budget };
   }
@@ -1784,6 +1903,11 @@
 
   // Daytime micro-breaks: 90-240 s pauses only when nothing productive is pending, so no orbs or points are lost.
   const micro = { until: 0, nextOkAt: 0, count: 0, totalMs: 0 };
+  // v15.2.4: the slots are settled when all 10 are open or no affordable bucket can take another order right now.
+  function slotsSettled(now) {
+    if (S.openOrders.length >= FISH_MAX_OPEN) return true;
+    try { return !rankBuyOpportunities(now).some((x) => x.affordable); } catch (_) { return false; }
+  }
   function urgentWorkPending(now) {
     try {
       if (cfg.aucSnipeOn && S.liveAuctions.some((a) => evaluateAuctionSnipe(a, now))) return true;
@@ -1799,7 +1923,7 @@
   function microBreakActive(now) {
     if (!cfg.humanPace || !cfg.restOn) return false;
     if (micro.until && now < micro.until) {
-      if (S.myAuctionBids.length > 0 || (S.wallet.regen || 0) >= 4200 || S.openOrders.length < FISH_MAX_OPEN || urgentWorkPending(now)) {
+      if (S.myAuctionBids.length > 0 || (S.wallet.regen || 0) >= 4200 || !slotsSettled(now) || urgentWorkPending(now)) {
         micro.until = 0;
         diagTrace('rest', 'micro-break ended early (work pending)');
         return false;
@@ -1813,7 +1937,7 @@
     if (!cfg.humanPace || !cfg.restOn) return false;
     if (now < micro.nextOkAt) return false;
     if (inRestWindow(now)) return false;
-    if (S.openOrders.length < FISH_MAX_OPEN) return false;
+    if (!slotsSettled(now)) return false;
     if ((S.wallet.regen || 0) >= 4200) return false;
     if (S.myAuctionBids.length > 0) return false;
     if (urgentWorkPending(now)) return false;
@@ -1824,7 +1948,7 @@
     micro.count++;
     micro.totalMs += dur;
     diagCount('rest', 'microBreaks');
-    diagTrace('rest', 'micro-break ' + Math.round(dur / 1000) + 's (' + FISH_MAX_OPEN + '/' + FISH_MAX_OPEN + ' slots, no pending work)');
+    diagTrace('rest', 'micro-break ' + Math.round(dur / 1000) + 's (' + S.openOrders.length + '/' + FISH_MAX_OPEN + ' slots settled, no pending work)');
     return true;
   }
 
@@ -1889,7 +2013,7 @@
       if (bestSnipe) return { action: 'auc_snipe', cand: bestSnipe, why: 'snipe ' + bestSnipe.auc.card.name + ' @ ' + bestSnipe.minBid + 'o (' + bestSnipe.ppo.toFixed(2) + '/o)' };
     }
     if (capGuardActive(now)) {
-      const sur = drainSurplus();
+      const sur = drainBudget();
       return { action: 'cap_guard', why: 'regen ' + S.wallet.regen + '/5000 — orders first, then surplus drain ' + sur.toLocaleString('en-US') + 'o at >= ' + OVF_HARD_MIN_PPO + '/o (off at ' + DRAIN_OFF_REGEN + ')' };
     }
     // v15.0.4: know the real open buy orders before placing / counting slots (cold start read "orders synced never", open 0/4).
@@ -1901,7 +2025,7 @@
       if (dup) return { action: 'cancel_duplicate', plan: dup, why: dup.kind === 'underpriced'
         ? 'cancel underpriced ' + dup.key + ' @ ' + dup.victim.price + 'o (real-sale bid now ' + dup.target + 'o)'
         : dup.kind === 'outbid_above_floor' ? 'cancel buried ' + dup.key + ' @ ' + dup.victim.price + 'o (competing top ' + dup.top + 'o > 1.35 cap ' + dup.ceil + 'o)'
-        : 'cancel duplicate ' + dup.key + ' @ ' + dup.victim.price + 'o (' + dup.count + ' open of this spec, keeping ' + BUCKET_MAX_OPEN + (S.openOrders.length > FISH_MAX_OPEN ? '; ' + S.openOrders.length + ' open > ' + FISH_MAX_OPEN + ' slots' : '') + ')' };
+        : 'cancel duplicate ' + dup.key + ' @ ' + dup.victim.price + 'o (' + dup.count + ' open of this spec, keeping ' + BUCKET_OPEN_CEIL + (S.openOrders.length > FISH_MAX_OPEN ? '; ' + S.openOrders.length + ' open > ' + FISH_MAX_OPEN + ' slots' : '') + ')' };
     }
     if (cfg.buyOrdersOn && ordersFresh(now) && S.openOrders.length < FISH_MAX_OPEN) {
       const ranked = rankBuyOpportunities(now).filter((x) => x.affordable);
@@ -2084,6 +2208,13 @@
 
   // v15.2.0: fails closed (returns false) when a requested Rarity / Version / Set button is missing or does not take,
   // so a probe or a drain buy never reads the page under a filter left over from an earlier view (live em-leg-ff, 22:06 ET).
+  // v15.2.4: the site's Browse Pager (live bundle Pager-*.js: "First page" / "Previous page" / "Next page" / "Last page").
+  function findPagerBackBtn(root) {
+    const btns = $$('button', root || document).filter((b) => !b.closest('#' + HUD_ID) && !b.closest('[role="dialog"]') && shown(b) && !b.disabled);
+    const lab = (b) => String(b.getAttribute('aria-label') || '').trim();
+    return btns.find((b) => /^first page$/i.test(lab(b))) || btns.find((b) => /^previous page$/i.test(lab(b))) || null;
+  }
+
   async function mktSetFilters(rar, verLbl, setLbl) {
     const rarOf = (b) => b.querySelector('[data-rarity]')?.getAttribute('data-rarity');
     const groupOf = (label) => {
@@ -2819,7 +2950,7 @@
       if (!groups.has(k)) groups.set(k, []);
       groups.get(k).push(o);
     }
-    return [...groups.entries()].filter(([, arr]) => arr.length > BUCKET_MAX_OPEN).map(([key, arr]) => ({ key, orders: arr }));
+    return [...groups.entries()].filter(([, arr]) => arr.length > BUCKET_OPEN_CEIL).map(([key, arr]) => ({ key, orders: arr }));
   }
   // An open generic order priced under the bucket's current real-sale bid (e.g. the v15.0.3 leg-icon 2,351o orders) holds the
   // bucket's only slot and does not fill: cancel it so the next tick places at the real-sale price. Exact-set matches only.
@@ -2857,10 +2988,10 @@
     const g = gs[0];
     const price = (o) => Number(o.price) || 0;
     const created = (o) => { const t = Date.parse(o.createdAt || o.created_at || ''); return Number.isFinite(t) ? t : Infinity; };
-    // v15.1.0: keep the BUCKET_MAX_OPEN (2) highest-priced orders (ties: the oldest); cancel one of the rest, lowest price first.
+    // v15.2.4: keep the BUCKET_OPEN_CEIL (4) highest-priced orders (ties: the oldest); cancel one of the rest, lowest price first.
     const sorted = g.orders.slice().sort((a, b) => price(b) - price(a) || created(a) - created(b));
     const keep = sorted[0];
-    const victims = sorted.slice(BUCKET_MAX_OPEN).sort((a, b) => price(a) - price(b));
+    const victims = sorted.slice(BUCKET_OPEN_CEIL).sort((a, b) => price(a) - price(b));
     const victim = victims[0];
     const bucket = BUY_BUCKETS.find((b) => orderMatchesBucket(victim, b)) || null;
     return { kind: 'duplicate', key: g.key, keep, victim, bucket, count: g.orders.length, groupIds: g.orders.map((o) => String(o.id)) };
@@ -2975,7 +3106,7 @@
     // v15.0.4: never place while the real open-order list is unknown or stale, when 4 are open, or on a bucket already open.
     if (!ordersFresh(Date.now())) { S.ordersNeedSync = true; diagSkip('orders', 'open orders not synced'); diagTrace('orders', 'placement held: open buy orders not synced yet'); return false; }
     if (S.openOrders.length >= FISH_MAX_OPEN) { diagSkip('orders', 'all ' + FISH_MAX_OPEN + ' slots open'); return false; }
-    if (opp.mode === 'generic' && hasOpenOrderFor('generic', opp.bucket)) { diagSkip('orders', 'bucket already has ' + BUCKET_MAX_OPEN + ' open orders'); return false; }
+    if (hasOpenOrderFor(opp.mode, opp.bucket, Date.now())) { diagSkip(opp.mode === 'targeted' ? 'targeted' : 'orders', 'bucket already holds its share of the ' + FISH_MAX_OPEN + ' slots'); return false; }
     if (opp.mode === 'targeted' && opp.targetKey && S.openOrders.some((o) => o && String(o.item || '') === 'plain|' + opp.targetKey + '|' + opp.bucket.combo + '|1')) { diagSkip('targeted', 'print already has an open order'); return false; }
     const price = Math.round(opp.bid);
     if (!(price > 0) || opp.bucket.pts / price < LIVE_FLOOR_PPO - 1e-9) return false;
@@ -3008,7 +3139,8 @@
       }
     }
     if (opp.mode === 'targeted' && opp.targetKey) {
-      const name = S.baseNames && S.baseNames.get(String(opp.targetKey));
+      diagCount('targeted', 'attempts');
+      const name = levelNameOf(opp.targetKey);
       if (!name) { note('level name unknown for ' + opp.targetKey); return false; }
       if (!(await goExchangeBuy('By card'))) { note('By card panel not reachable'); return false; }
       const panel = buyPanel();
@@ -3298,6 +3430,7 @@
           S.day.sboOrbs += amt;
           S.day.sboLoss += loss;
           saveDay();
+          diagSale('SBO', cand.card, 1, amt, loss);
           // v15.2.2: the sold copy leaves the local stack, the item's Sell-list quote is spent, and a quote that moved between
           // the Sell list and the item window is logged (live: Golden Future list +241o, live quote / paid +150o).
           S.sboSoldAt = S.sboSoldAt || {}; S.sboSoldAt[cand.itemKey] = Date.now();
@@ -3611,7 +3744,7 @@
       const endsAt = typeof a.endsAt === 'number' ? a.endsAt : Date.parse(a.endsAt || '');
       const left = endsAt - Date.now();
       if (!(left > 30000 && left <= 125000)) { note('outside close window'); return false; }
-      const budgetNow = cand.drain ? Math.min(cashSpendable(), drainSurplus()) : cashSpendable();
+      const budgetNow = cand.drain ? Math.min(cashSpendable(), drainBudget()) : cashSpendable();
       if (!(minBid > 0) || minBid > cand.maxPay || minBid > budgetNow) { note('min bid ' + minBid + ' above ceiling/budget'); return false; }
       const floorNow = cand.drain ? OVF_HARD_MIN_PPO : LIVE_FLOOR_PPO;
       if (cand.gainPts / minBid < floorNow) { note('below ' + floorNow + '/o floor'); return false; }
@@ -3821,9 +3954,10 @@
   // Spends only the surplus (wallet - open-order commitments - live auction bids) while cap guard holds, toward
   // min(surplus, regen - 4,500 + 250) orbs, on the best pts/orb of: ending auctions (sniper, 0.65 floor) and Exchange
   // Buy now listings (>= 0.65 pts/orb, new prints first on ties). Paid packs stay OFF; every read is the page's own request.
-  function drainNeed() { return Math.min(drainSurplus(), Math.max(0, (S.wallet.regen || 0) - DRAIN_OFF_REGEN + 250)); }
+  // Orbs to spend so regen falls to 4,250: the whole non-regen balance first (the site spends it first), then regen above 4,250.
+  function drainNeed() { return (S.wallet.regen || 0) > DRAIN_OFF_REGEN ? Math.min(drainBudget(), Math.max(0, Math.floor(S.wallet.balance || 0) - (DRAIN_OFF_REGEN - 250))) : 0; }
   function drainExchangeCandidates(now) {
-    const sur = drainSurplus();
+    const sur = drainBudget();
     const out = [];
     if (!(sur > 0)) return out;
     for (const l of S.mkt.list.values()) {
@@ -3852,7 +3986,8 @@
     if (!verLbl || !setLbl) return null;
     return { verLbl, setLbl, sort: v.sort };
   }
-  const sameMktView = (a, b) => !!a && !!b && a.page === b.page && a.q === b.q && a.rarity === b.rarity && a.version === b.version && a.set === b.set && a.sort === b.sort;
+  const sameMktBase = (a, b) => !!a && !!b && a.q === b.q && a.rarity === b.rarity && a.version === b.version && a.set === b.set && a.sort === b.sort;
+  const sameMktView = (a, b) => sameMktBase(a, b) && a.page === b.page;
   // Browse views the drain reads (each a normal filter change on Exchange > Browse): the buy buckets' rarity + version, Any set.
   function drainViews() {
     const seen = new Set(), out = [];
@@ -3866,10 +4001,10 @@
   }
   // Returns null when there is nothing to do (cap guard then refreshes a stale book), else the executor result.
   async function executeSurplusDrain(now) {
-    if (!drainActive(now)) { S.drain.lastWhy = !capGuardActive(now) ? 'cap guard off' : 'no surplus over open-order commitments'; return null; }
+    if (!drainActive(now)) { S.drain.lastWhy = !capGuardActive(now) ? 'cap guard off' : 'no drain budget (wallet at the open-order / regen reserve ' + drainReserve() + 'o)'; return null; }
     const best = drainExchangeCandidates(now)[0];
     if (best) return await executeDrainBuy(best);
-    if (now < (S.drain.nextScanAt || 0)) { S.drain.lastWhy = 'no listing / auction >= ' + OVF_HARD_MIN_PPO + '/o within surplus ' + drainSurplus() + 'o'; return null; }
+    if (now < (S.drain.nextScanAt || 0)) { S.drain.lastWhy = 'no listing / auction >= ' + OVF_HARD_MIN_PPO + '/o within budget ' + drainBudget() + 'o'; return null; }
     S.drain.nextScanAt = now + rnd(4, 7) * 60000;
     const v = S.drain.view = ((Number(S.drain.view) || 0) + 1) % (drainViews().length + 1);
     try {
@@ -3924,9 +4059,21 @@
       // to be the listing's own view and the listing on its page 1; one that sold or moved past page 1 is dropped.
       await waitFor(() => S.mkt.at > tf, 3000);
       for (let k = 0, a1 = -1; k < 8 && a1 !== S.mkt.at; k++) { a1 = S.mkt.at; await pace(700, 1200); }
+      // v15.2.4: the Book Probe pages Browse with "Next page", so unchanged filters can still show page 2+ and trigger no new read
+      // (live 07:47:29 ET "read legendary/standard/hard-insane/sold p2"). Go back with the site's own pager, at most 3 presses.
+      for (let k = 0; k < 3 && S.mkt.lastView && S.mkt.lastView.page > 1 && sameMktBase(S.mkt.lastView, c.view); k++) {
+        if (!onExchangeBrowse()) return fail('page left Exchange > Browse', false);
+        const back = findPagerBackBtn(document);
+        if (!back) break;
+        const tp = S.mkt.at;
+        await pace(400, 900);
+        if (!(await hpress(back))) break;
+        await waitFor(() => S.mkt.at > tp, 4000);
+        for (let j = 0, a2 = -1; j < 6 && a2 !== S.mkt.at; j++) { a2 = S.mkt.at; await pace(500, 900); }
+      }
       const lv = S.mkt.lastView, cv = c.view;
       if (!S.mkt.lastItems || !sameMktView(lv, cv)) {
-        return fail('Browse view mismatch (read ' + (lv ? lv.rarity + '/' + lv.version + '/' + lv.set + '/' + (lv.sort || '-') + ' p' + lv.page : 'none') + ', listing ' + cv.rarity + '/' + cv.version + '/' + cv.set + '/' + (cv.sort || '-') + ')');
+        return fail('Browse view mismatch (read ' + (lv ? lv.rarity + '/' + lv.version + '/' + lv.set + '/' + (lv.sort || '-') + ' p' + lv.page : 'none') + ', listing ' + cv.rarity + '/' + cv.version + '/' + cv.set + '/' + (cv.sort || '-') + ' p' + cv.page + ')');
       }
       if (!S.mkt.lastItems.has(String(c.item))) {
         S.mkt.list.delete(String(c.item));
@@ -3952,7 +4099,7 @@
       const owned = (S.holdingsByPrint.get(printGroupKey({ key: c.key, rarity: c.rarity, modifiers: c.mods }))?.n) || 0;
       const gain = marginalCopyPts({ key: c.key, rarity: c.rarity, modifiers: c.mods }, owned + 1);
       if (!(price > 0) || price > c.from) return fail('Buy now price ' + price + ' differs from listing ' + c.from);
-      if (price > drainSurplus()) return fail('price ' + price + 'o above surplus ' + drainSurplus() + 'o', false);
+      if (price > drainBudget()) return fail('price ' + price + 'o above drain budget ' + drainBudget() + 'o', false);
       if (gain / price < OVF_HARD_MIN_PPO) return fail((gain / price).toFixed(2) + '/o below ' + OVF_HARD_MIN_PPO);
       if (agreeGate()) return fail('Rules/TOS gate open', false);
       await hpress(buyBtn);
@@ -3990,7 +4137,7 @@
       S.drain.lastAt = Date.now();
       S.drain.lastWhy = 'bought ' + c.name + ' @ ' + price + 'o (' + (gain / price).toFixed(2) + '/o)';
       diagCount('drain', 'buys');
-      log('Cap-guard drain: bought ' + c.name + ' (' + verLabelOf(c.mods) + ') @ ' + price + 'o = ' + (gain / price).toFixed(2) + '/o, surplus left ' + drainSurplus() + 'o');
+      log('Cap-guard drain: bought ' + c.name + ' (' + verLabelOf(c.mods) + ') @ ' + price + 'o = ' + (gain / price).toFixed(2) + '/o, budget left ' + drainBudget() + 'o (regen ' + Math.round(S.wallet.regen || 0) + ')');
       return true;
     } catch (e) { diagError('drain-buy', e); return fail(String(e && e.message || e)); }
     finally { try { await closeMktDialogs(); } catch (_) {} }
@@ -4241,7 +4388,7 @@
         totalLoss += (item.totalLoss / item.qty) * stepRes.stepped;
         if (!String(item.card.uid || '').startsWith('h:')) allowedUids.add(item.card.uid);
         allowedKeys.add(item.card.key);
-        pickedCards.push({ card: item.card, n: stepRes.stepped });
+        pickedCards.push({ card: item.card, n: stepRes.stepped, orbs: stepRes.stepped * item.qs, pts: (item.totalLoss / item.qty) * stepRes.stepped });
       }
     }
     // A card whose row never appeared is quarantined only when other rows did appear (the page itself worked).
@@ -4294,6 +4441,7 @@
       diagCount('dqs', 'sessions'); diagCount('dqs', 'lastCopiesSold', dqsLastInBatch); diagCount('dqs', 'dupeCopiesSold', dqsDupeInBatch);
       diagCount('dqs', 'orbsRecovered', totalOrbs); diagCount('dqs', 'ptsSpent', totalLoss);
       diagTrace('dqs', 'sold ' + totalStepped + ' copies (' + dqsLastInBatch + ' last) +' + totalOrbs + 'o -' + Math.round(totalLoss) + ' pts');
+      for (const pc of pickedCards) diagSale('DQS', pc.card, pc.n, pc.orbs, pc.pts);
       // Every sold copy leaves the local holdings now (v15.2.1 removed one copy per card however many were sold).
       for (const pc of pickedCards) pc.card.n = Math.max(0, (Number(pc.card.n) || 0) - pc.n);
       for (let k = S.holdings.length - 1; k >= 0; k--) if (!(S.holdings[k].n > 0)) S.holdings.splice(k, 1);
@@ -4499,7 +4647,7 @@
       L.push('Points: fill avg ' + (dayBuyOrbs() > 0 ? diagFix(dayBuyPpo()) + '/o (' + diagNum(dayBuyPts()) + ' pts / ' + diagNum(dayBuyOrbs()) + 'o)' : '-') + ' | live total ~' + (lt === null ? '-' : diagNum(lt)) + ' (Collection read ' + (S.day.ptsNow === null ? '-' : diagNum(S.day.ptsNow)) + ') | since day start ' + (ptsDelta >= 0 ? '+' : '') + diagNum(ptsDelta) + ' (anchored ' + (S.day.ptsStartAt ? diagTs(S.day.ptsStartAt) + ' ET' : 'n/a') + ', start ' + (S.day.ptsStart === null ? '-' : diagNum(S.day.ptsStart)) + ') | orbs spent today ' + diagNum(S.day.orbsSpent) + 'o');
       L.push('Rates: reinvest r ' + diagFix(activeReinvestRate()) + '/o | normal floor ' + diagFix(dynNormalFloor(now)) + '/o | live buy floor ' + LIVE_FLOOR_PPO.toFixed(2) + '/o');
       const ovf = capGuardActive(now);
-      L.push('Cap guard: ' + (ovf ? 'ACTIVE' : 'idle') + ' (cfg ' + (cfg.capGuardOn ? 'on' : 'off') + ', on at regen >= ' + (isNightEt(now) ? DRAIN_ON_REGEN - 50 : DRAIN_ON_REGEN) + ', off at <= ' + DRAIN_OFF_REGEN + ') | cap-guard entries today ' + (S.day.capHits || 0) + ' | committed open orders ' + diagNum(committedOpenOrders()) + 'o | surplus ' + diagNum(drainSurplus()) + 'o | drain target ' + diagNum(drainNeed()) + 'o');
+      L.push('Cap guard: ' + (ovf ? 'ACTIVE' : 'idle') + ' (cfg ' + (cfg.capGuardOn ? 'on' : 'off') + ', on at regen >= ' + (isNightEt(now) ? DRAIN_ON_REGEN - 50 : DRAIN_ON_REGEN) + ', off at <= ' + DRAIN_OFF_REGEN + ') | cap-guard entries today ' + (S.day.capHits || 0) + ' | committed open orders ' + diagNum(committedOpenOrders()) + 'o | surplus ' + diagNum(drainSurplus()) + 'o | drain budget ' + diagNum(drainBudget()) + 'o (reserve ' + diagNum(drainReserve()) + 'o) | drain target ' + diagNum(drainNeed()) + 'o | funding capacity ' + diagNum(fundingCapacity()) + 'o');
       const rest = inRestWindow(now);
       L.push('Rest: ' + (rest ? 'RESTING' : 'awake') + ' (cfg ' + (cfg.restOn ? 'on' : 'off') + ', window 01-03 ET with >=3 orders, regen<4400, no live bids) | my live auction bids ' + S.myAuctionBids.length);
       L.push('Run state: ' + (cfg.running ? 'RUNNING' : 'PAUSED') + ' | last action ' + S.lastAction + ' | status: ' + S.statusLine + ' | navLock ' + S.navLock + ' | busy ' + S.busy);
@@ -4516,12 +4664,14 @@
     safe('BuyOrders', () => {
       const slotPct = S.obs.slotSamples ? Math.round((100 * S.obs.slot4Samples) / S.obs.slotSamples) : 0;
       L.push('[Buy Orders] ' + (cfg.buyOrdersOn ? 'ON' : 'OFF') + ' | open ' + S.openOrders.length + '/' + FISH_MAX_OPEN + ' | ' + FISH_MAX_OPEN + '-slot uptime ' + slotPct + '% of ' + S.obs.slotSamples + ' samples | fills today ' + (S.day.orderFills || 0) + ' (' + diagNum(S.day.orderOrbs) + 'o -> ' + diagNum(S.day.orderPts) + ' pts) | placed G/T ' + diagC('orders', 'placedGeneric') + '/' + diagC('targeted', 'placedTargeted') + ' | cancelled ' + diagC('orders', 'cancelled') + ' (above-floor ' + diagC('orders', 'cancelledAboveFloor') + ')');
-      for (const o of S.openOrders.slice(0, 8)) {
+      for (const o of S.openOrders.slice(0, FISH_MAX_OPEN + 4)) {
         try {
           L.push('   slot: ' + String(o.id || o.orderId || '?') + ' ' + String(o.item || (o.spec ? JSON.stringify(o.spec) : '')) + ' @ ' + (o.price ?? o.maxPrice ?? '?') + 'o qty ' + (o.qty ?? o.remaining ?? '?') + (o.filled !== undefined ? ' filled ' + o.filled : ''));
         } catch (_) { L.push('   slot: [unreadable]'); }
       }
-      const ranked = rankBuyOpportunities(now).slice(0, 6);
+      const pe = plannedEmptySlotBids(now);
+      L.push('   slot plan: per-bucket cap ' + bucketOpenCap(now) + ' (dynamic ' + BUCKET_OPEN_MIN + '-' + BUCKET_OPEN_CEIL + ', premium >= ' + PREMIUM_BID + 'o held at ' + BUCKET_OPEN_MIN + ') | empty-slot plan ' + (pe.length ? pe.join('+') + ' = ' + diagNum(pe.reduce((a, b) => a + b, 0)) + 'o' : 'none') + ' | funding capacity ' + diagNum(fundingCapacity()) + 'o (wallet - bids + ' + FUND_HORIZON_H + ' h regen) vs committed ' + diagNum(committedOpenOrders()) + 'o');
+      const ranked = rankBuyOpportunities(now).slice(0, 8);
       L.push('   ranked now: ' + (ranked.length ? ranked.map((r) => r.mode[0].toUpperCase() + ':' + r.bucket.id + '@' + r.bid + 'o(' + diagFix(r.ppo) + '/o,left:' + r.unowned + (r.affordable ? '' : ',unaffordable') + ')').join(' | ') : 'none (no live-qualified bucket or catalog hydrating)'));
       L.push('   skips: ' + diagMap(DIAG.skips.orders) + ' | targeted skips: ' + diagMap(DIAG.skips.targeted));
     });
@@ -4531,7 +4681,8 @@
       L.push('   last failure: ' + (S.obs.lastProbeFail ? S.obs.lastProbeFail.bucket + ' — ' + S.obs.lastProbeFail.why + ' (' + diagAge(S.obs.lastProbeFail.at, now) + ')' : 'none') + ' | retry backoff 90s/3m/10m');
     });
     safe('Targeted', () => {
-      L.push('[Targeted Sweeper] placed ' + diagC('targeted', 'placedTargeted') + ' | attempts ' + diagC('targeted', 'attempts') + ' | skips: ' + diagMap(DIAG.skips.targeted));
+      const tb = bucketOptions(now).filter((x) => x.b.targeted);
+      L.push('[Targeted Sweeper] placed ' + diagC('targeted', 'placedTargeted') + ' | attempts ' + diagC('targeted', 'attempts') + ' | level names known ' + S.levelNames.size + ' | buckets: ' + (tb.length ? tb.map((x) => x.b.id + ' named ' + x.named.length + ' unnamed ' + x.unnamed + ' open ' + x.open).join('; ') : 'none live-qualified') + ' | skips: ' + diagMap(DIAG.skips.targeted));
     });
     safe('DQS', () => {
       const sb = diagDqsSkipBreakdown(now);
@@ -4543,7 +4694,12 @@
     });
     safe('SBO', () => {
       const c = selectSboCandidates(now);
-      L.push('[SBO] ' + (cfg.sboOn ? 'ON' : 'OFF') + ' | today ' + S.day.sboCopies + '/' + SBO_DAY_CAP + ' (+' + diagNum(S.day.sboOrbs) + 'o, -' + diagNum(S.day.sboLoss) + ' pts) | live cands ' + c.length + (c.length && c[0].probe ? ' (discovery probe)' : '') + ' | sellable read ' + (S.sellable ? 'yes ' + diagAge(S.sellable.at, now) : 'no') + ' | skips: ' + diagMap(DIAG.skips.sbo));
+      L.push('[SBO] ' + (cfg.sboOn ? 'ON' : 'OFF') + ' | today ' + S.day.sboCopies + '/' + SBO_DAY_CAP + ' (+' + diagNum(S.day.sboOrbs) + 'o, -' + diagNum(S.day.sboLoss) + ' pts) | gate ' + (recycleGateReason(now) || 'open') + ' | live cands ' + c.length + (c.length && c[0].probe ? ' (discovery probe)' : '') + ' | sellable read ' + (S.sellable ? 'yes ' + diagAge(S.sellable.at, now) : 'no') + ' | skips: ' + diagMap(DIAG.skips.sbo));
+    });
+    safe('Sales', () => {
+      const ss = DIAG.sales;
+      L.push('[SBO/DQS sales] ' + ss.length + ' logged in this tab (ring 120, newest 60 shown)');
+      for (const x of ss.slice(-60)) L.push('   ' + diagTs(x.at) + ' ' + x.mod + ' ' + x.name + ' (' + x.rarity + ' ' + x.ver + ') x' + x.n + ' +' + x.orbs + 'o -' + x.pts + ' pts');
     });
     safe('AucList', () => {
       L.push('[Auction Listing] ' + (cfg.aucSellOn ? 'ON' : 'OFF') + ' | listed today ' + (S.day.aucListed || 0) + '/' + AUC_DAY_CAP + ' ET | sold orbs ' + diagNum(S.day.aucSoldOrbs) + ' | flip cands ' + selectAuctionListCandidates(now).length + ' | copies read ' + (S.aucCopies ? 'yes' : 'no') + ' | skips: ' + diagMap(DIAG.skips.aucList));
@@ -4860,7 +5016,7 @@
     } catch (_) { hudSet('daily', '—'); }
     hudSet('w', fmt(S.wallet.regen) + ' / 5,000 regen · ' + fmt(S.wallet.nonRegen) + ' other · ' + hudCapEta());
     let cap = 'OFF';
-    try { cap = capGuardActive(now) ? 'ON · surplus ' + fmt(drainSurplus()) + 'o · drained ' + fmt(S.day.drainOrbs) + 'o' : 'OFF'; } catch (_) {}
+    try { cap = capGuardActive(now) ? 'ON · budget ' + fmt(drainBudget()) + 'o · drained ' + fmt(S.day.drainOrbs) + 'o' : 'OFF'; } catch (_) {}
     hudSet('cap', cap);
     const committed = committedOpenOrders();
     hudSet('o', S.openOrders.length + ' / ' + FISH_MAX_OPEN + ' · ' + fmt(committed) + 'o committed / ' + fmt(S.wallet.balance) + 'o');
@@ -4891,6 +5047,7 @@
       const regen = Number(S.wallet.regen) || 0;
       if (!cfg.dqsOn) dqs = 'DQS off';
       else if (regen >= 4200) dqs = 'DQS waits (regen ' + fmt(regen) + ' ≥ 4,200)';
+      else if (dqsGateReason(now)) dqs = 'DQS waits (' + dqsGateReason(now) + ')';
       else dqs = 'DQS ready <4,200 regen · ' + selectDqsCandidates(now).length + ' eligible';
     } catch (_) { dqs = '—'; }
     hudSet('dqs', dqs);
@@ -4959,6 +5116,8 @@
       qualifyingFills, clearsQsAfterFee, sellerNet, SELLER_FEE,
       executeBookProbe, executePlaceOrder, executeSyncOrders, executeCancelDuplicate, duplicateCancelPlan, duplicateOrderGroups, nextBucketToProbe, bookTtlFor, openOrderCountFor, walletCoversCommitted, aucListNoteFailure, aucPickTile, ordersFresh, goOrdersTab, noteOrderPost, orderMatchesBucket, hasOpenOrderFor, executeDqsBatch, executeSboSell, executeAuctionList, executeAuctionSnipe, executeCapGuard,
       quarantine, isQuarantined, clearOrderFailOnVersionChange, confirmOrderDialog, findOrderInputs, copyDiagText, buildHud, renderHud, dqsConfirmVerify, nightRestBounds, microBreakActive, maybeStartMicroBreak, micro, humanPointerSequence, DIAG, diagCount, diagSkip, diagSelMiss, diagError, diagTrace, schedulerTick, quoteMatchesBucket, executeHydrateHoldings, idleStatusText, browseEntries,
+      drainBudget, drainReserve, largestOpenOrderLeft, fundingCapacity, fundHorizonOrbs, bucketOptions, bucketOpenCap, bucketOpenCapOf, bucketCapFor, plannedEmptySlotBids,
+      levelNameOf, noteLevelName, recycleGateReason, slotFundingNeed, findPagerBackBtn, slotsSettled, diagSale, BUCKET_OPEN_MIN, BUCKET_OPEN_CEIL, PREMIUM_BID, FUND_HORIZON_H,
       dayBuyPts, dayBuyOrbs, dayBuyPpo, liveTotalEst, anchorDayScore, regenOf, committedOpenOrders, drainSurplus, drainActive, drainNeed, drainExchangeCandidates,
       ingestMarketList, executeSurplusDrain, executeDrainBuy, underpricedCancelPlan, outbidAboveFloor, competingTopOf, onExchangeBrowse, tileMods,
       BROWSE_VER_LABEL, ENTRY_ACTION_RE, DRAIN_ON_REGEN, DRAIN_OFF_REGEN, dailyClaimBtn, dailyDecision, dailyPackEntry, maybeRestOnHome, sboTileHits, sboSearchInput, executeDailyOrbs, executeDailyPack, finishPackReveal, utcDayKey,
