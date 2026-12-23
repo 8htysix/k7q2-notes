@@ -1,7 +1,8 @@
 // ==UserScript==
 // @name         GD Gacha - Auto Opener (Points + Signed)
 // @namespace    http://tampermonkey.net/
-// @version      15.3.0
+// @version      15.3.1
+// v15.3.1: Buy-order slot cap raised 10 -> 20 (David, Dec 23 2026 11:52 AM ET) so 10 more level-specific unowned levels are carpeted at once; the funded plan no longer lets a new stream that cannot be placed right now (unaffordable under cashSpendable / committed funding, or short-blocked) take a slot or funding from cheaper placeable streams; all safety locks, the DQS/SBO hard-stop at full slots and the non-escrow funding rule unchanged; buy-order POST reply wait 5 s -> 12 s (live 12:58 ET late replies); targeted outbid cancel-and-reprice (David, Dec 23 2026 ~1:07 PM ET): an unfilled targeted order outbid by a fresh competing top is cancelled under the shared cancel budget + 10 min sell hold and re-placed at the winning bid when that stays within the 1.35/o floor, or cancelled and its slot redeployed when the competing top is above the floor; stream-cap accounting fixed (live 13:19-13:20 ET generic em-leg-holo reached 4 open against its cap 2): generic orders from /api/market/mine carry item spec|..., so every !o.item generic test missed them - generic tests now use isTargetedOrder, and every placement re-counts its stream before acting.
 // v15.3.0: Buy-order fill-rate rebuild from the Dec 23 2026 mechanics + leaderboard audit - (1) exact site fees (plain 2% min 1; auction / non-plain 5% min 1 + 1% listing fee min 10); (2) bids priced from our own 7-day fills, competitor top excludes our own orders (em-leg-holo back to 495), site listFirst escape (bulk sellers list instead of filling when sold >= 1.25 x net) priced in from the passively captured /market/bids sold map, sparse buckets bid min-clear, overpriced unfilled orders repriced after 60 min; (3) value-based 10-slot allocator (fill rate x (pts - orb shadow price x bid)), stale books stay in planning, safe rebalancing (>= 1.5x + 20 pts/h, >= 45 min old, 0 fills, 15 min cooldown, 3/h, 24/day) and a 10 min DQS/SBO hold after every cancel; (4) targeted sweeper ranked by trade velocity + listFirst escape, em-leg-std targets only levels already owned in another version, targeted and generic orders no longer block each other, dead E/M Gold buckets removed, surplus drain never burns a zero-copy generic level; (5) auction sniper: list rows without status are open until endsAt, reads merge by auction id, Auctions tab read with Ending soon sort, min bid = max(top + 1, 3-sig ceil(top x 1.05)); (6) Copy Diag: short orders + short-minutes, closed-order statuses and lifetimes, raw wallet fields; held auction bids no longer subtracted twice.
 // v15.2.4: 07:12-08:13 ET Copy Diag fix bundle + 8 AM deep dive (Dec 23 2026) - (1) Regen pin: the surplus drain only spent wallet - committed - bids, and the site spends non-regen first, so the drain stopped at surplus 143o with regen pinned 5,000/5,000 for 32 min; while regen is above 4,500 the drain now spends down to one shared funding rule (open orders <= wallet - bids + 2 h of regen, never below 4,250 or bids + the largest open order). (2) Drain Buy now returns Browse to page 1 with the site's First/Previous page buttons (the Book Probe pages with Next; live 07:47 'read ... p2'). (3) 10 buy-order slots, cheap-first round-robin placement (fewest open per bucket, then lowest bid; unaffordable skipped) with a dynamic per-bucket cap ceil(10 / qualifying) held to 2-4, premium buckets (bid >= 1,500o, e.g. leg-icon) held to 2 while a cheaper bucket can still take an order. (4) Targeted sweeper names unowned levels from every passive source (bases, gdg-versions cache, Exchange listings) and counts attempts. (5) DQS / SBO only sell to fund buy orders: hard-stop when all 10 slots are listed, no qualifying slot is empty, the wallet already funds open orders + planned empty slots, or regen >= 4,200; every SBO / DQS sale is logged by card in Copy Diag.
 // v15.2.3: Hourly fix bundle from live v15.2.2 Copy Diag 05:02-05:53 ET (Dec 23 2026) - (1) Surplus drain: live 05:29-05:31 and 05:43-05:44 ET 11 Buy now tries failed "listing gone from the current Browse read", but all 11 (legendary Standard, Hard/Insane, 300-375o, 0.71/o) were still listed: the book probe read them on page 1 of the Hard & Insane set view (sort sold), the listing cache kept only page / search, and the buy always reopened the Any-set view (714 listings, 12 pages) where they sit past page 1. Each listing now keeps the full Browse view it was read on (rarity / version / set / sort, page, search), only listings whose view the buy can reopen are drain candidates, and the buy reopens that exact view (filters + Sort) and requires the listing in that view's page-1 read (a different view is a Browse view mismatch, never a 'gone' drop). (2) Header-scrape regen model keeps whole orbs (Cap Guard printed regen 4784.695666666659).
@@ -29,7 +30,7 @@
   if (window.__gdOpenerRunning) return;
   window.__gdOpenerRunning = true;
 
-  const VERSION = '15.3.0';
+  const VERSION = '15.3.1';
   const HUD_ID = 'gdao-v15-hud';
   const SOURCE_URL = 'https://raw.githubusercontent.com/8htysix/k7q2-notes/main/main.user.js';
 
@@ -40,7 +41,11 @@
   const AUC_NEVER_UID = '7e7d0014-8b67-4013-bde9-75add2ea0727';
   const PAID_PACKS_OFF = true;
   const AUC_DAY_CAP = 4;
-  const FISH_MAX_OPEN = 10;
+  const FISH_MAX_OPEN = 20;
+  // v15.3.1: live 12:58-12:59 ET on v15.3.0 two generic placements (leg-icon 2,531o, em-leg-fa 600o) got no POST reply within 5 s although the leg-icon order did land;
+  // wait up to 12 s for the site's own POST /api/market/orders reply before calling a placement unverified (still re-reads Orders, never re-posts).
+  const ORDER_POST_WAIT_MS = 12000;
+  const TARGET_TOP_MAX_AGE_MS = 30 * 60000; // v15.3.1: a competing top for a targeted order counts only if captured within 30 min
   // v15.3.0 value-based slot allocator: a stream is one generic bucket (cap 2 for em-leg-holo, else 1) or one targeted print (cap 1).
   // Open orders are cancelled for a better stream only under these cancel-thrash limits, and every cancel holds DQS/SBO for 10 min.
   const REBAL_MIN_AGE_MS = 45 * 60000;
@@ -699,7 +704,7 @@
             const fb = BUY_BUCKETS.find((b) => orderMatchesBucket(o, b));
             day.lastFill = { at: Date.now(), price, bucket: fb ? fb.id : '', pts: Math.round(orderFillPtsEach(o)), n: k };
             // v15.3.0 (Q3): our own fills are the real clearing price of a bucket (listing-side sales alone priced holo at 575 vs our 495 fills).
-            if (fb) noteOwnFill(fb, price, !o.item, k, Date.now(), o.id);
+            if (fb) noteOwnFill(fb, price, !isTargetedOrder(o), k, Date.now(), o.id);
           } catch (_) {}
         }
         if (!known || filled !== base) { seen[id] = filled; changed = true; }
@@ -765,7 +770,7 @@
       const st = closedStatusOf(o);
       const us = ourCancels.has(id);
       const b = BUY_BUCKETS.find((x) => orderMatchesBucket(o, x));
-      if (st === 'filled' && b && (Number(o.filled) || 0) > 0) noteOwnFill(b, Number(o.price) || 0, !o.item, 1, closedAt, id, true);
+      if (st === 'filled' && b && (Number(o.filled) || 0) > 0) noteOwnFill(b, Number(o.price) || 0, !isTargetedOrder(o), 1, closedAt, id, true);
       if (now - closedAt <= FILL_WINDOW_MS) ring.push({ id, b: b ? b.id : String(o.item || ''), p: Number(o.price) || 0, st, c: created, z: closedAt, f: Number(o.filled) || 0, q: Number(o.qty) || 1, us });
       if (etDayKey(closedAt) === S.day.k) {
         const c = dayClosures();
@@ -1851,12 +1856,40 @@
     }
     return top;
   }
+  // v15.3.1: fresh competing top bid on one print, our own by-card order on it excluded; null = no fresh per-item data.
+  // Sources (passive only): the /api/market/bids items map (best buy order per item) and the captured /market/item buys ladder.
+  function targetedCompetingTop(item, now) {
+    item = String(item || '');
+    if (!item) return null;
+    const mine = S.openOrders.filter((o) => o && String(o.item || '') === item).map((o) => Number(o.price) || 0);
+    let top = null;
+    const mb = S.marketBids;
+    if (mb && mb.items && typeof mb.items === 'object' && now - (Number(S.bidsAt) || 0) <= TARGET_TOP_MAX_AGE_MS) {
+      const p = Math.floor(Number(mb.items[item]) || 0);
+      // The map holds the best bid including ours: a value equal to our own open order on this print is not a competitor.
+      top = mine.includes(p) ? 0 : p;
+    }
+    const q = S.recentItemQuotes.get(item);
+    if (q && Array.isArray(q.buys) && now - (Number(q.at) || 0) <= TARGET_TOP_MAX_AGE_MS) {
+      const left = mine.slice();
+      let qt = 0;
+      for (const b of q.buys) {
+        const p = Math.floor(Number(b && b.price) || 0);
+        const i = left.indexOf(p);
+        if (i >= 0) { left.splice(i, 1); continue; }
+        if (p > qt) qt = p;
+      }
+      top = Math.max(top || 0, qt);
+    }
+    return top;
+  }
   function targetedBidFor(bucket, key, now, pricingBook) {
     const hardCeil = Math.floor(bucket.pts / LIVE_FLOOR_PPO);
     const item = itemOf(bucket, key);
     const topEx = Number(pricingBook && pricingBook.top) || 0;
     const iTop = itemTopExMine(item, now);
-    let bid = Math.max(minClearBid(bucket.qs), topEx > 0 ? topEx + 1 : 0, iTop > 0 ? iTop + 1 : 0);
+    const cTop = targetedCompetingTop(item, now) || 0;
+    let bid = Math.max(minClearBid(bucket.qs), topEx > 0 ? topEx + 1 : 0, iTop > 0 ? iTop + 1 : 0, cTop > 0 ? cTop + 1 : 0);
     const info = soldInfoOf(item, now);
     const lb = lfEscapeBidOf(info);
     if (lb > bid) bid = lb;
@@ -1890,7 +1923,7 @@
     return n;
   }
 
-  // ── v15.3.0 value-based 10-slot allocator ──
+  // ── v15.3.0 value-based slot allocator (v15.3.1: FISH_MAX_OPEN = 20 slots) ──
   // Orb shadow price c: 0.5 when regen >= 4,200 (orbs about to be wasted), 1.35 when wallet - bids < 2 x the largest open order
   // (tight), else 0.8 (the surplus-drain alternative). Stream score = fill rate (fills/h) x (pts - c x price) = surplus pts/h.
   function orbShadowPrice() {
@@ -1901,7 +1934,7 @@
     return 0.8;
   }
   function genericOpenOrders(bucket) {
-    return S.openOrders.filter((o) => o && !o.item && orderMatchesBucket(o, bucket)).sort((a, b) => (Number(b.price) || 0) - (Number(a.price) || 0));
+    return S.openOrders.filter((o) => o && !isTargetedOrder(o) && orderMatchesBucket(o, bucket)).sort((a, b) => (Number(b.price) || 0) - (Number(a.price) || 0));
   }
   function openHours7d(bucket) {
     const bk = S.books && S.books[bucket.id];
@@ -1995,7 +2028,7 @@
     }
     for (const o of S.openOrders) {
       if (!o || placed.has(o)) continue;
-      if (o.item) {
+      if (isTargetedOrder(o)) {
         const b = BUY_BUCKETS.find((y) => orderMatchesBucket(o, y));
         const x = b && opts.find((y) => y.b === b);
         if (x) {
@@ -2021,11 +2054,22 @@
     let budget = ignoreFunding ? Infinity : fundingCapacity() - bs.unknownOpen.reduce((a, o) => a + orderLeft(o), 0);
     const D = [];
     const sorted = bs.streams.filter((s) => !s.overCap && s.score > 0).sort((a, b) => (b.score - a.score) || ((a.order ? 0 : 1) - (b.order ? 0 : 1)) || (a.bid - b.bid));
+    // v15.3.1 (20 slots): a new stream that is not orderAffordable right now (cashSpendable / committed funding / short-order block) never takes a slot or funding in the funded
+    // plan, so cheaper placeable streams fill the open slots instead of waiting behind it. Open orders are always kept.
+    const placeableNow = (s) => !!s.order || orderAffordable(s.bid);
+    const deferred = [];
     for (const s of sorted) {
       if (slots <= 0) break;
+      if (!ignoreFunding && !placeableNow(s)) { deferred.push(s); continue; }
       const cost = s.order ? orderLeft(s.order) : s.bid;
       if (cost > budget) continue;
       D.push(s); slots--; budget -= cost;
+    }
+    // Slots the placeable streams left empty still list the deferred (unaffordable) streams, best score first, so Copy Diag
+    // and rankBuyOpportunities keep showing them as affordable:false; they are never placed while unaffordable.
+    for (const s of deferred) {
+      if (slots <= 0) break;
+      D.push(s); slots--;
     }
     return Object.assign(bs, { D });
   }
@@ -2063,7 +2107,7 @@
     const dk = etDayKey(now);
     let touched = false;
     for (const o of S.openOrders) {
-      if (!o || o.item || o.short === true) continue;
+      if (!o || isTargetedOrder(o) || o.short === true) continue;
       const b = BUY_BUCKETS.find((y) => y.generic && orderMatchesBucket(o, y));
       if (!b) continue;
       const bk = S.books[b.id] && typeof S.books[b.id] === 'object' ? S.books[b.id] : (S.books[b.id] = { top: 0, at: 0 });
@@ -2093,7 +2137,7 @@
   function slotFundingNeed(now) {
     return committedOpenOrders() + plannedEmptySlotBids(now).reduce((a, b) => a + b, 0);
   }
-  // v15.3.0: also closed for 10 min after any buy-order cancel (a rebalance / reprice leaves a momentary 9/10 that must never open
+  // v15.3.0: also closed for 10 min after any buy-order cancel (a rebalance / reprice leaves a momentary free slot that must never open
   // selling). Short orders count as listed slots and never open selling.
   function recycleGateReason(now) {
     const regen = S.wallet.regen || 0;
@@ -2347,7 +2391,7 @@
 
   // Daytime micro-breaks: 90-240 s pauses only when nothing productive is pending, so no orbs or points are lost.
   const micro = { until: 0, nextOkAt: 0, count: 0, totalMs: 0 };
-  // v15.2.4: the slots are settled when all 10 are open or no affordable bucket can take another order right now.
+  // v15.2.4: the slots are settled when all FISH_MAX_OPEN are open or no affordable bucket can take another order right now.
   function slotsSettled(now) {
     if (S.openOrders.length >= FISH_MAX_OPEN) return true;
     try { return !rankBuyOpportunities(now).some((x) => x.affordable); } catch (_) { return false; }
@@ -3081,7 +3125,7 @@
     return { top, maxTop, topRaw };
   }
   function ourPricesOnPrint(bucket) {
-    const gen = S.openOrders.filter((o) => o && !o.item && orderMatchesBucket(o, bucket)).map((o) => Math.floor(Number(o.price) || 0));
+    const gen = S.openOrders.filter((o) => o && !isTargetedOrder(o) && orderMatchesBucket(o, bucket)).map((o) => Math.floor(Number(o.price) || 0));
     return (q) => gen.concat(S.openOrders.filter((o) => o && o.item && String(o.item) === String(q.item || '')).map((o) => Math.floor(Number(o.price) || 0)));
   }
   function probeFail(bucket, why, selMiss) {
@@ -3368,7 +3412,7 @@
     const tag = opp.mode + ' ' + opp.bucket.id;
     const qkey = 'orderfail:' + opp.mode + ':' + opp.bucket.id;
     if (!post) {
-      S.lastError = 'order ' + tag + ': no reply from POST /api/market/orders within 5 s - not counted as placed';
+      S.lastError = 'order ' + tag + ': no reply from POST /api/market/orders within ' + Math.round(ORDER_POST_WAIT_MS / 1000) + ' s - not counted as placed';
       warn(S.lastError); diagSkip(opp.mode === 'targeted' ? 'targeted' : 'orders', 'no server reply after confirm'); diagTrace('orders', 'unverified ' + tag + ': no POST reply - re-reading Orders');
       S.ordersNeedSync = true;
       quarantine(qkey, 10 * 60000);
@@ -3397,8 +3441,11 @@
   // Live Dec 22 2026: v15.0.3 placed 11 generic leg-icon orders @ 2,351o because it never read its open orders.
   // After a fresh Orders read, extras of the exact same generic spec (same rarity + version + set) are cancelled one per tick
   // through the Orders -> "Buy orders" list row Cancel button (the site cancels immediately, no confirm box), keeping one.
+  // v15.3.1 (live 13:19-13:20 ET): the site's /api/market/mine rows for GENERIC buy orders carry item "spec|<rarity>|<combo>|<set>"
+  // (Copy Diag slot lines), so "o.item is set" never meant "targeted". Only a plain| / special| card item is a targeted (by-card) order.
+  const isTargetedOrder = (o) => !!o && typeof o.item === 'string' && /^(plain|special)\|/.test(o.item);
   function genericSpecKey(o) {
-    if (!o || o.item) return null;
+    if (!o || isTargetedOrder(o)) return null;
     const sp = orderSpecOf(o) || (typeof o.rarity === 'string' ? o : null);
     if (!sp || typeof sp.rarity !== 'string') return null;
     const combo = Array.isArray(sp.combo) ? sp.combo.map((x) => (x === 'holo' ? 'foil' : x)).join('+') : String(sp.combo || '');
@@ -3514,13 +3561,40 @@
     const run = runawayCancelPlan(now, pl);
     if (run) return run;
     if (cancelBudgetWhy(now)) return null;
-    return underpricedCancelPlan(now) || repriceCancelPlan(now) || rebalanceCancelPlan(now, pl);
+    return underpricedCancelPlan(now) || repriceCancelPlan(now) || rebalanceCancelPlan(now, pl) || targetedOutbidCancelPlan(now);
+  }
+  // v15.3.1 targeted outbid (David, Dec 23 2026): an open, unfilled targeted order whose print has a fresh competing top above
+  // its price is cancelled under the shared cancel budget; next tick it is re-placed at the winning bid (targetedBidFor beats the
+  // competing top by +1, listFirst escape included) when that stays within floor(pts / 1.35), otherwise the slot goes to the next
+  // best stream (targetedBidFor returns 0 for a print whose competing top cannot be beaten inside the cap).
+  const TARGETED_OUTBID_KINDS = ['targeted_outbid', 'targeted_outbid_above_floor'];
+  function targetedOutbidCancelPlan(now) {
+    for (const o of S.openOrders) {
+      if (!o || !isTargetedOrder(o) || !realOrderId(o) || (Number(o.filled) || 0) > 0) continue;
+      const bucket = BUY_BUCKETS.find((b) => b.targeted && orderMatchesBucket(o, b));
+      if (!bucket) continue;
+      const item = String(o.item);
+      const top = targetedCompetingTop(item, now);
+      const price = Number(o.price) || 0;
+      if (top === null || !(price > 0) || !(top > price)) continue;
+      const ceil = Math.floor(bucket.pts / LIVE_FLOOR_PPO);
+      const key = item;
+      if (top >= ceil) return { kind: 'targeted_outbid_above_floor', key, victim: o, bucket, target: 0, top, ceil, targeted: true };
+      const key2 = item.split('|')[1];
+      const bk = S.books[bucket.id];
+      const tb = targetedBidFor(bucket, key2, now, bk && typeof bk === 'object' ? bk : null);
+      if (tb.bid > price && tb.bid <= ceil && clearsQsAfterFee(bucket, tb.bid)) return { kind: 'targeted_outbid', key, victim: o, bucket, target: tb.bid, top, ceil, targeted: true };
+      if (!(tb.bid > 0)) return { kind: 'targeted_outbid_above_floor', key, victim: o, bucket, target: 0, top, ceil, targeted: true };
+    }
+    return null;
   }
   function cancelPlanWhy(cp) {
     const at = cp.key + ' @ ' + cp.victim.price + 'o';
     if (cp.kind === 'underpriced') return 'cancel underpriced ' + at + ' (' + cp.why + '; bid now ' + cp.target + 'o)';
     if (cp.kind === 'outbid_above_floor') return 'cancel buried ' + at + ' (competing top ' + cp.top + 'o > 1.35 cap ' + cp.ceil + 'o)';
     if (cp.kind === 'reprice') return 'cancel overpriced ' + at + ' (bid now ' + cp.target + 'o, re-placed next tick)';
+    if (cp.kind === 'targeted_outbid') return 'cancel outbid targeted ' + at + ' (competing top ' + cp.top + 'o, re-placed at ' + cp.target + 'o next tick)';
+    if (cp.kind === 'targeted_outbid_above_floor') return 'cancel buried targeted ' + at + ' (competing top ' + cp.top + 'o >= 1.35 cap ' + cp.ceil + 'o, slot redeployed)';
     if (cp.kind === 'rebalance') return 'rebalance ' + at + ' (' + Math.round(cp.victimScore) + ' pts/h) -> ' + cp.best + ' (' + Math.round(cp.bestScore) + ' pts/h)';
     return 'cancel duplicate ' + at + ' (' + cp.count + ' open of this spec' + (cp.open > FISH_MAX_OPEN ? '; ' + cp.open + ' open > ' + FISH_MAX_OPEN + ' slots' : '') + ')';
   }
@@ -3568,10 +3642,36 @@
     if (!/^open$/i.test((c[3] || '').trim())) return false;
     return true;
   }
+  // v15.3.1: targeted (by-card) rows in Orders -> Buy orders render the card name plus "<Version> · <Rarity>" (site Zn()).
+  // Fail-closed: needs the level name, exact name, version and rarity, exact price, filled / qty and an Open status.
+  function targetedRowMatches(tr, plan) {
+    const c = rowCells(tr);
+    if (c.length < 5) return false;
+    const v = plan.victim, b = plan.bucket;
+    if (!b || !v || !v.item) return false;
+    const parts = String(v.item).split('|');
+    if (parts[0] !== 'plain') return false;
+    const name = String((v.card && v.card.name) || levelNameOf(parts[1]) || '').replace(/\s+/g, ' ').trim();
+    if (!name) return false;
+    const combo = parts[2] || '';
+    const verLbl = ORDERS_SITE_VER[combo] !== undefined ? ORDERS_SITE_VER[combo] : b.verLbl;
+    const rarLbl = RAR_LABEL[b.rarity] || b.rarity;
+    const card = (c[0] || '').replace(/\s+/g, ' ').trim().toLowerCase();
+    if (card !== (name + ' ' + verLbl + ' · ' + rarLbl).toLowerCase()) return false;
+    if (numOf((c[1] || '').replace(/up to/i, '')) !== (Number(v.price) || 0)) return false;
+    const q = /^(\d+)\s*(?:\/|\bof\b)\s*(\d+)$/i.exec((c[2] || '').trim());
+    if (!q || Number(q[1]) !== (Number(v.filled) || 0) || Number(q[2]) !== (Number(v.qty) || 1)) return false;
+    if (!/^open$/i.test((c[3] || '').trim())) return false;
+    return true;
+  }
   // v15.3.0: every buy-order cancel kind (duplicate / underpriced / outbid_above_floor / reprice / rebalance) runs here. After the
   // Orders tab is open (its own /market/mine read refreshes the list) the plan is recomputed and must still name the same order.
   async function executeCancelOrder(plan) {
-    if (!plan || !plan.victim || !realOrderId(plan.victim) || !genericSpecKey(plan.victim)) return false;
+    if (!plan || !plan.victim || !realOrderId(plan.victim)) return false;
+    // v15.3.1: targeted orders may be cancelled ONLY by the targeted outbid path; every other kind stays generic-only.
+    const tgt = TARGETED_OUTBID_KINDS.includes(plan.kind);
+    if (tgt ? !isTargetedOrder(plan.victim) : (!genericSpecKey(plan.victim) || isTargetedOrder(plan.victim))) return false;
+    const rowMatch = tgt ? targetedRowMatches : dupRowMatches;
     if (!ordersFresh(Date.now())) { S.ordersNeedSync = true; return false; }
     const fail = (why) => {
       S.lastError = 'cancel ' + plan.kind + ' ' + plan.key + ': ' + why;
@@ -3587,17 +3687,19 @@
       const bo = $$('main [role="tab"], main button').find((x) => !x.closest('#' + HUD_ID) && shown(x) && /^Buy orders\b/i.test(txt(x).trim()));
       if (!bo) return fail('no "Buy orders" list tab');
       if (!(bo.getAttribute('aria-selected') === 'true' || pressed(bo))) { await pace(400, 900); await hpress(bo); await pace(900, 1600); }
-      await waitFor(() => $$('main table tbody tr').some((tr) => dupRowMatches(tr, plan)), 5000);
+      await waitFor(() => $$('main table tbody tr').some((tr) => rowMatch(tr, plan)), 5000);
       // Re-check against the freshest list: the recomputed plan must still name this order with the same kind.
       const again = orderCancelPlan(Date.now());
       if (!again || again.kind !== plan.kind || String(again.victim.id) !== String(plan.victim.id)) {
         diagTrace('orders', plan.kind + ' cancel: ' + plan.key + ' @ ' + plan.victim.price + 'o no longer planned - nothing clicked'); return false;
       }
-      const live = S.openOrders.filter((o) => genericSpecKey(o) === plan.key && realOrderId(o));
-      const rows = $$('main table tbody tr').filter((tr) => shown(tr) && dupRowMatches(tr, plan));
+      const live = tgt ? S.openOrders.filter((o) => o && String(o.item || '') === String(plan.victim.item) && realOrderId(o)) : S.openOrders.filter((o) => genericSpecKey(o) === plan.key && realOrderId(o));
+      const rows = $$('main table tbody tr').filter((tr) => shown(tr) && rowMatch(tr, plan));
       // Identical rows (same spec, price, filled, qty) cannot be told apart on screen: any one of them may go (each is a valid victim).
       const samePrice = live.filter((o) => (Number(o.price) || 0) === (Number(plan.victim.price) || 0) && (Number(o.filled) || 0) === (Number(plan.victim.filled) || 0) && (Number(o.qty) || 1) === (Number(plan.victim.qty) || 1));
       if (!rows.length) return fail('order row not found (' + plan.key + ' @ ' + plan.victim.price + 'o)');
+      // Targeted rows must map 1-to-1 and uniquely (exactly one row for exactly one order); generic identical rows stay interchangeable.
+      if (tgt && (rows.length !== 1 || samePrice.length !== 1)) return fail('could not match the targeted row 1-to-1 (' + rows.length + ' rows, ' + samePrice.length + ' orders)');
       if (rows.length !== samePrice.length) return fail('could not match rows to orders (' + rows.length + ' rows, ' + samePrice.length + ' orders)');
       const btn = $$('button', rows[rows.length - 1]).find((x) => /^Cancel$/.test(txt(x).trim()) && !x.disabled && shown(x));
       if (!btn) return fail('no Cancel button on the order row');
@@ -3636,6 +3738,11 @@
   // Live UI Executor 2: Place Buy Order (Generic skipOwned OR Targeted print order), fail-closed at every step
   async function executePlaceOrder(opp) {
     if (!opp || !orderAffordable(opp.bid)) return false;
+    // v15.3.1: every placement re-counts the currently open orders of its stream right before acting (generic stream cap
+    // holo 2 / others 1; one targeted order per print), so a stale plan can never push a stream over its cap.
+    if (S.openOrders.length >= FISH_MAX_OPEN) { diagSkip('orders', 'all ' + FISH_MAX_OPEN + ' slots open'); return false; }
+    if (opp.mode === 'generic' && genericOpenOrders(opp.bucket).length >= streamCapOf(opp.bucket)) { diagSkip('orders', 'generic stream ' + opp.bucket.id + ' already at its cap ' + streamCapOf(opp.bucket) + ' (re-counted before placing)'); return false; }
+    if (opp.mode === 'targeted' && opp.targetKey && S.openOrders.some((o) => o && String(o.item || '') === 'plain|' + opp.targetKey + '|' + opp.bucket.combo + '|1')) { diagSkip('targeted', 'print already has an open order (re-counted before placing)'); return false; }
     if (!walletCoversCommitted(opp.bid)) { diagSkip('orders', 'wallet would be over-committed by this order'); return false; }
     // v15.0.4: never place while the real open-order list is unknown or stale, when 4 are open, or on a bucket already open.
     if (!ordersFresh(Date.now())) { S.ordersNeedSync = true; diagSkip('orders', 'open orders not synced'); diagTrace('orders', 'placement held: open buy orders not synced yet'); return false; }
@@ -3664,7 +3771,7 @@
         const beforeConfirm = Date.now();
         const res = await confirmOrderDialog(1, price);
         if (!res.ok) { note(res.why); return false; }
-        if (!settleOrderPost(opp, price, await waitForOrderPost(beforeConfirm, 5000))) return false;
+        if (!settleOrderPost(opp, price, await waitForOrderPost(beforeConfirm, ORDER_POST_WAIT_MS))) return false;
         S.learn[opp.bucket.id] = Object.assign({ fills: 0, misses: 0, avgWaitMin: 60 }, S.learn[opp.bucket.id], { lastBid: price, lastAt: Date.now() });
         saveLearn();
         log('Placed generic order ' + opp.bucket.id + ' @ ' + price + 'o'); diagCount('orders', 'placedGeneric');
@@ -3722,7 +3829,7 @@
         const beforeConfirmT = Date.now();
         const res = await confirmOrderDialog(1, price);
         if (!res.ok) { note(res.why); return false; }
-        if (!settleOrderPost(opp, price, await waitForOrderPost(beforeConfirmT, 5000))) return false;
+        if (!settleOrderPost(opp, price, await waitForOrderPost(beforeConfirmT, ORDER_POST_WAIT_MS))) return false;
         S.learn[opp.bucket.id] = Object.assign({ fills: 0, misses: 0, avgWaitMin: 60 }, S.learn[opp.bucket.id], { lastBid: price, lastAt: Date.now() });
         saveLearn();
         log('Placed targeted order ' + opp.bucket.id + ' (' + name + ') @ ' + price + 'o'); diagCount('targeted', 'placedTargeted');
@@ -5699,6 +5806,7 @@
 
   if (window.__GD_TEST_MODE__) {
     window.__gdV15Test = {
+      settleOrderPost,
       VERSION, S, cfg, LS, BUY_BUCKETS,
       AUC_NEVER_KEY, AUC_NEVER_UID, AUC_DAY_CAP, FISH_MAX_OPEN, REGEN_CAP, OVF_HARD_MIN_PPO,
       paidPacksOff, apiGet, cardBasePts, quickSellOrbs, marginalCopyPts,
