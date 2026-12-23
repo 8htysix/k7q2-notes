@@ -1,7 +1,9 @@
 // ==UserScript==
 // @name         GD Gacha - Auto Opener (Points + Signed)
 // @namespace    http://tampermonkey.net/
-// @version      15.0.5
+// @version      15.1.0
+// v15.1.0: Fill-rate upgrade + auction picker fix (Dec 22 2026) - (1) Auction Listing picker: v15.0.5 retried "auction flip Crescendo" every ~20 s, 275 times, with "exact tile not found in List a card picker" and 0 quarantines; the tile matcher is rewritten to tie tiles by identity (key, name, rarity, caption version, site item key) and stays fail-closed, and every failed listing quarantines that print 30 min -> 2 h -> 6 h plus a 3 min auction-list cooldown. (2) Open buy-order slots 4 -> 8. (3) Up to 2 open orders per bucket, wallet-bounded (balance must cover every committed open order plus the new one); duplicate cleanup cancels only the 3rd+ order of a spec. (4) Tier-2 buckets are probed automatically after Tier-1 books are fresh. (5) Highest-bid pricing: bid max(lowest qualifying real sale, competing standing top + 1), capped at floor(pts / 1.35); our own standing top is never outbid by us, and a 2nd order on a bucket where we hold the top matches our price. (6) Buckets with an active open order are re-probed every 10-14 min (12 min +/- jitter); inactive buckets keep 45 min.
+// v15.0.6: Auction listing picker loop fix (Dec 22 2026) - live v15.0.5 chose "auction flip Crescendo" every ~20 s and failed 275 times with "exact tile not found in List a card picker - nothing clicked": the tile matcher tied tiles to picker copies by list position and refused whenever the tile count differed from the captured copies count (stale / other-query copies answer, or a picker page that does not line up), it compared the site's item key byte-for-byte, and it never checked the tile caption (version label); and a failed listing was never quarantined or cooled down (active quarantines 0), so the same candidate was retried on the next tick forever. The matcher is rewritten to tie tiles by identity (key, name, rarity, caption version, site item key) and stays fail-closed on anything ambiguous; picker copies answers are now tagged with their q/page; every failed listing quarantines that print 30 min -> 2 h -> 6 h and sets a global auction-list cooldown, and candidate selection skips quarantined prints.
 // v15.0.5: Live 16:17-16:38 ET v15.0.4 fixes (Dec 22 2026) - (1) duplicate cleanup cancelled 0 of 11 leg-icon orders because the Orders list "Buy orders" control is a [role="tab"] TabItem (not a <button>) and the BOUGHT cell reads "0 of 1" (not "0/1"); the matcher now finds the tab, accepts both filled formats, checks the Open status, and reads the row rarity from text when no data-rarity marker exists. (2) at 5,000 regen orbs cap_guard ran before sync/cancel/probe and returned false when books were stale or 4+ orders were open, so no book probe ran for 21+ min; cap_guard now syncs Orders, cancels duplicates, places only with a free slot and an affordable real-sale bid, and otherwise runs the next stale book probe.
 // v15.0.4: Buy-order open-list sync + placement verification (Dec 22 2026) - live 15:27-15:29 ET v15.0.3 logged "Placed generic order leg-icon" 5 times with "orders synced never" and open 0/4: S.openOrders only fills from the site's Orders-tab read GET /api/market/mine, which v15 never visited, and a click on the confirm button was counted as placed without checking the site's POST /api/market/orders answer. Now decide() reads the top-level Market "Orders" tab (cold start, every 5 min, and right after each placement) before any order is placed, fails closed with backoff if that read does not arrive, and a placement counts only when the site's own POST /api/market/orders reply is HTTP 2xx without an error; a verified placement is added to S.openOrders at once and confirmed by the next Orders read; server rejections are logged with the real error and quarantine the bucket (or force a re-read on limit / duplicate errors); bucket matching reads string / top-level specs. Bid pricing: buy-order bids now come from the lowest real recent sale (the site's /api/market/item recent list, 7 days) that clears quick-sell after the 2% seller fee, never top standing bid + 1 / QS + 1 / the regen>=4,400 ceiling jump; buckets with no such sale are not bid on; a placement whose seller net does not clear QS is refused. Duplicate open orders of the same spec are cancelled through the Orders tab Cancel button down to 1.
 // v15.0.3: By-rarity buy-order quantity fix (Dec 22 2026) - the live By rarity form starts "How many" at 20, and v15.0.0-15.0.2 only filled the price, so the site asked "Buy order for 20 ... cards" and the confirm check cancelled every generic order. Both forms now find the price and "How many" inputs by their labels, set price and quantity 1, and verify both before pressing Place buy order; booting a newer version clears stale orderfail:* quarantines; confirmOrderDialog is exported for tests; DQS-v2 confirm accepts the site's "Sell N" label used for batches over 50 copies or 10,000 orbs.
@@ -21,7 +23,7 @@
   if (window.__gdOpenerRunning) return;
   window.__gdOpenerRunning = true;
 
-  const VERSION = '15.0.5';
+  const VERSION = '15.1.0';
   const HUD_ID = 'gdao-v15-hud';
   const SOURCE_URL = 'https://raw.githubusercontent.com/8htysix/k7q2-notes/main/main.user.js';
 
@@ -32,7 +34,8 @@
   const AUC_NEVER_UID = '7e7d0014-8b67-4013-bde9-75add2ea0727';
   const PAID_PACKS_OFF = true;
   const AUC_DAY_CAP = 4;
-  const FISH_MAX_OPEN = 4;
+  const FISH_MAX_OPEN = 8;
+  const BUCKET_MAX_OPEN = 2;   // v15.1.0: up to 2 open buy orders per bucket (wallet-bounded)
   // v15.0.4 buy-order pricing constants (declared before the boot-time sanitizeBooks() that uses them)
   const SELLER_FEE = 0.02;
   const FILL_WINDOW_MS = 7 * 24 * 3600000; // the site's recent-sales / week window
@@ -375,6 +378,7 @@
     cancelArm: null,
     lastCancel: null,
     aucListArm: null,
+    aucListNextAt: 0,
     aucBidArm: null,
     busy: false,
     lastAction: 'init',
@@ -564,6 +568,7 @@
           day.orderFills = (Number(day.orderFills) || 0) + k;
           day.orderPts = (Number(day.orderPts) || 0) + Math.round(k * orderFillPtsEach(o));
           changed = true;
+          try { const fb = BUY_BUCKETS.find((b) => orderMatchesBucket(o, b)); day.lastFill = { at: Date.now(), price, bucket: fb ? fb.id : '', pts: Math.round(orderFillPtsEach(o)), n: k }; } catch (_) {}
         }
         if (!known || filled !== base) { seen[id] = filled; changed = true; }
       }
@@ -916,7 +921,12 @@
       }
     }
     if (path === '/api/market/sellable' && Array.isArray(data.items)) { S.sellable = { items: data.items, at: now }; }
-    if (path === '/api/market/auctions/copies' && Array.isArray(data.copies)) { S.aucCopies = { copies: data.copies, at: now, seq: ((S.aucCopies && S.aucCopies.seq) || 0) + 1 }; }
+    if (path === '/api/market/auctions/copies' && Array.isArray(data.copies)) {
+      // v15.0.6: remember which picker query (q / page) this answer belongs to, so a stale answer for another query is never tied to the tiles on screen.
+      let cq = '', cpage = Number(data.page) || 1;
+      try { const sp = new URL(String(url || ''), 'https://gachagd.com').searchParams; cq = sp.get('q') || ''; if (sp.get('page')) cpage = Number(sp.get('page')) || cpage; } catch (_) {}
+      S.aucCopies = { copies: data.copies, at: now, seq: ((S.aucCopies && S.aucCopies.seq) || 0) + 1, q: cq, page: cpage, pages: Number(data.pages) || 1 };
+    }
     if (path === '/api/market/sell-now' && method === 'POST') {
       S.lastSellNow = { ok: !(data && data.error), amount: Number(data && data.amount) || 0, error: (data && data.error) || null };
       S.sellNowSeq = (S.sellNowSeq || 0) + 1;
@@ -1155,6 +1165,13 @@
     return cashSpendable() >= bidPrice && Math.floor(S.wallet.balance) - committed >= bidPrice;
   }
 
+  // v15.1.0 wallet bound for every new order (incl. a 2nd order on a bucket): committed open orders + bid <= balance.
+  function walletCoversCommitted(bidPrice) {
+    let committed = 0;
+    for (let i = 0; i < S.openOrders.length; i++) committed += (Number(S.openOrders[i] && S.openOrders[i].price) || 0) * Math.max(1, Number(S.openOrders[i] && S.openOrders[i].qty) || 1);
+    return Math.floor(S.wallet.balance || 0) - committed >= bidPrice;
+  }
+
   function cashSpendable() {
     const bal = Math.floor(S.wallet.balance || 0);
     const aucRes = auctionBidReserve();
@@ -1215,24 +1232,43 @@
     }
   }
 
+  // v15.1.0: a bucket where we hold an open buy order is re-probed every 10-14 min (12 min +/- up to 2 min jitter,
+  // re-rolled per probe) so an outbid is caught quickly; buckets without an open order keep the 45 min window.
+  const ACTIVE_BOOK_TTL_MS = 12 * 60000;
+  function bucketHasOpenOrder(bucket) {
+    return S.openOrders.some((o) => o && orderMatchesBucket(o, bucket));
+  }
+  function bookTtlFor(bucket) {
+    if (!bucketHasOpenOrder(bucket)) return cfg.bookTtlMs;
+    const bk = S.books && S.books[bucket.id];
+    let j = bk && Number.isFinite(Number(bk.jit)) ? Number(bk.jit) : null;
+    if (j === null) { j = Math.round((Math.random() * 4 - 2) * 60000); if (bk && typeof bk === 'object') bk.jit = j; }
+    return ACTIVE_BOOK_TTL_MS + Math.max(-2 * 60000, Math.min(2 * 60000, j));
+  }
   function bookFreshFor(bucket, now) {
     if (!S.books || typeof S.books !== 'object') S.books = {};
     const b = S.books[bucket.id];
     if (!b || typeof b !== 'object') return null;
     const at = Number(b.at);
-    if (!Number.isFinite(at) || at <= 0 || (now - at) > cfg.bookTtlMs) return null;
+    if (!Number.isFinite(at) || at <= 0 || (now - at) > bookTtlFor(bucket)) return null;
     const top = Number(b.top);
     return { top: Number.isFinite(top) && top > 0 ? top : 0, at, liquid: b.liquid === true, n: b.n };
   }
 
-  // v15.0.4 bid pricing: the bid is the LOWEST REAL RECENT SALE of this bucket's prints that still clears quick-sell
-  // after the site's 2% seller fee (floor(p * 0.98) > QS), taken from the site's own /api/market/item "recent" list.
-  // Never the top standing bid + 1, never QS + 1, never a guessed margin, never a step-up over time.
-  // Live Dec 22 2026 (v15.0.3): leg-icon 2,351o (top 2,350 + 1), em-leg-fa 451o (seller nets 442 < QS 450),
-  // em-leg-holo 376o (nets 369 < QS 375) - none of them fill.
+  // v15.1.0 bid pricing (highest-bid rule): a bucket qualifies only with >= 1 real recent sale whose seller net
+  // (floor(p * 0.98)) clears QS. The bid is the lowest such sale, raised to beat a COMPETING standing top bid by +1,
+  // capped at floor(pts / 1.35) so live pts/orb stays >= 1.35. If the standing top is our own open order, we never
+  // outbid ourselves: the target is max(lowest qualifying sale, our top). If even the lowest qualifying sale is above
+  // the cap, the bucket is skipped.
   function qualifyingFills(bucket, book, now) {
     const arr = book && Array.isArray(book.recentFills) ? book.recentFills : [];
     return arr.filter((f) => f && clearsQsAfterFee(bucket, f.p) && Number(f.at) > 0 && (now - Number(f.at)) <= FILL_WINDOW_MS);
+  }
+
+  function ourTopForBucket(bucket) {
+    let m = 0;
+    for (const o of S.openOrders) if (o && orderMatchesBucket(o, bucket)) m = Math.max(m, Number(o.price) || 0);
+    return m;
   }
 
   function computeBucketBid(bucket, now) {
@@ -1245,14 +1281,21 @@
     }
     const minFill = Math.min(...fills.map((f) => f.p));
     const topBid = Number(book.top) || 0;
-    // A standing bid above the lowest real sale is filled first, so never bid under it (equal, never +1).
-    const bid = Math.max(minFill, topBid);
-    const base = { minFill, fillN: fills.length, bookTop: topBid, livePrice: bid, hardCeil, bookFresh: true };
-    if (!clearsQsAfterFee(bucket, bid)) return Object.assign(base, { bid: 0, ppo: bucket.pts / bid, eligible: false, why: bid + 'o does not clear QS after 2% fee' });
-    if (bucket.pts / bid < LIVE_FLOOR_PPO - 1e-9) {
-      return Object.assign(base, { bid: 0, ppo: bucket.pts / bid, eligible: false, why: 'lowest real sale ' + bid + 'o = ' + (bucket.pts / bid).toFixed(2) + '/o < floor ' + LIVE_FLOOR_PPO });
+    const ourTop = ourTopForBucket(bucket);
+    const weHoldTop = ourTop > 0 && ourTop >= topBid;
+    let want = weHoldTop ? Math.max(minFill, ourTop, topBid) : (topBid > 0 ? Math.max(minFill, topBid + 1) : minFill);
+    const base = { minFill, fillN: fills.length, bookTop: topBid, ourTop, weHoldTop, hardCeil, bookFresh: true };
+    if (minFill > hardCeil) {
+      return Object.assign(base, { bid: 0, livePrice: minFill, ppo: bucket.pts / minFill, eligible: false, why: 'lowest real sale ' + minFill + 'o = ' + (bucket.pts / minFill).toFixed(2) + '/o < floor ' + LIVE_FLOOR_PPO });
     }
-    return Object.assign(base, { bid, ppo: bucket.pts / bid, eligible: true });
+    let bid = want;
+    if (bid > hardCeil) {
+      // Cannot beat the competing top inside the 1.35 floor: match the top only if that is still within the cap.
+      if (hardCeil >= topBid && hardCeil >= minFill) bid = hardCeil;
+      else return Object.assign(base, { bid: 0, livePrice: want, ppo: bucket.pts / want, eligible: false, why: 'standing top ' + topBid + 'o cannot be matched within the ' + LIVE_FLOOR_PPO + '/o cap ' + hardCeil + 'o' });
+    }
+    if (!clearsQsAfterFee(bucket, bid)) return Object.assign(base, { bid: 0, livePrice: bid, ppo: bucket.pts / bid, eligible: false, why: bid + 'o does not clear QS after 2% fee' });
+    return Object.assign(base, { bid, livePrice: bid, ppo: bucket.pts / bid, eligible: true });
   }
 
   function orderMatchesBucket(o, bucket) {
@@ -1276,13 +1319,15 @@
     return false;
   }
 
+  function openOrderCountFor(bucket) {
+    let n = 0;
+    for (let i = 0; i < S.openOrders.length; i++) if (S.openOrders[i] && orderMatchesBucket(S.openOrders[i], bucket)) n++;
+    return n;
+  }
+
+  // v15.1.0: true when the bucket already holds BUCKET_MAX_OPEN (2) open orders.
   function hasOpenOrderFor(mode, bucket) {
-    for (let i = 0; i < S.openOrders.length; i++) {
-      const o = S.openOrders[i];
-      if (!o) continue;
-      if (mode === 'generic' && orderMatchesBucket(o, bucket)) return true;
-    }
-    return false;
+    return mode === 'generic' && openOrderCountFor(bucket) >= BUCKET_MAX_OPEN;
   }
 
   function rankBuyOpportunities(now) {
@@ -1423,13 +1468,17 @@
   }
 
 
+  function aucListQuarKey(c) { return 'auclist:' + printGroupKey(c); }
+
   function selectAuctionListCandidates(now) {
     if (!cfg.aucSellOn || S.colPartial || aucDayListFull(now)) return [];
+    if (now < (S.aucListNextAt || 0)) return [];
     const rRate = activeReinvestRate();
     const out = [];
     for (let i = 0; i < S.holdings.length; i++) {
       const c = S.holdings[i];
       if (protectReason(c, now)) continue;
+      if (isQuarantined(aucListQuarKey(c), now)) continue;   // v15.0.6: a print whose listing failed waits out its backoff
       const itemKey = 'plain|' + c.key + '|' + modComboStr(c.modifiers) + '|1';
       const q = S.recentItemQuotes.get(itemKey);
       if (!q) continue;
@@ -1555,7 +1604,7 @@
     micro.count++;
     micro.totalMs += dur;
     diagCount('rest', 'microBreaks');
-    diagTrace('rest', 'micro-break ' + Math.round(dur / 1000) + 's (4/4 slots, no pending work)');
+    diagTrace('rest', 'micro-break ' + Math.round(dur / 1000) + 's (' + FISH_MAX_OPEN + '/' + FISH_MAX_OPEN + ' slots, no pending work)');
     return true;
   }
 
@@ -1583,14 +1632,17 @@
     return parts.join(' · ');
   }
 
-  // Next tier-1 bucket whose book is missing / stale and not cooling down after a failed probe (null = every T1 book fresh).
+  // v15.1.0: next bucket whose book is missing / stale and not cooling down after a failed probe.
+  // Tier-1 first; Tier-2 only once every Tier-1 book is fresh (or cooling down). Active-order buckets use the short TTL.
   function nextBucketToProbe(now) {
-    for (let i = 0; i < BUY_BUCKETS.length; i++) {
-      const b = BUY_BUCKETS[i];
-      if (b.tier !== 1) continue;
-      const bk = S.books[b.id];
-      const cooling = bk && bk.failAt && (!bk.at || bk.failAt > bk.at) && (now - bk.failAt) < probeBackoffMs(bk);
-      if (!cooling && (!bk || (now - (bk.at || 0)) > cfg.bookTtlMs)) return b;
+    for (const tier of [1, 2]) {
+      for (let i = 0; i < BUY_BUCKETS.length; i++) {
+        const b = BUY_BUCKETS[i];
+        if (b.tier !== tier) continue;
+        const bk = S.books[b.id];
+        const cooling = bk && bk.failAt && (!bk.at || bk.failAt > bk.at) && (now - bk.failAt) < probeBackoffMs(bk);
+        if (!cooling && (!bk || (now - (bk.at || 0)) > bookTtlFor(b))) return b;
+      }
     }
     return null;
   }
@@ -1627,12 +1679,12 @@
       const dup = duplicateCancelPlan(now);
       if (dup) return { action: 'cancel_duplicate', plan: dup, why: dup.kind === 'underpriced'
         ? 'cancel underpriced ' + dup.key + ' @ ' + dup.victim.price + 'o (real-sale bid now ' + dup.target + 'o)'
-        : 'cancel duplicate ' + dup.key + ' @ ' + dup.victim.price + 'o (' + dup.count + ' open of this spec, keeping 1' + (S.openOrders.length > FISH_MAX_OPEN ? '; ' + S.openOrders.length + ' open > ' + FISH_MAX_OPEN + ' slots' : '') + ')' };
+        : 'cancel duplicate ' + dup.key + ' @ ' + dup.victim.price + 'o (' + dup.count + ' open of this spec, keeping ' + BUCKET_MAX_OPEN + (S.openOrders.length > FISH_MAX_OPEN ? '; ' + S.openOrders.length + ' open > ' + FISH_MAX_OPEN + ' slots' : '') + ')' };
     }
     if (cfg.buyOrdersOn && ordersFresh(now) && S.openOrders.length < FISH_MAX_OPEN) {
       const ranked = rankBuyOpportunities(now).filter((x) => x.affordable);
       if (ranked.length) {
-        return { action: 'place_order', opp: ranked[0], why: 'slot ' + (S.openOrders.length + 1) + '/4 -> ' + ranked[0].mode + ' ' + ranked[0].bucket.id + ' @ ' + ranked[0].bid + 'o' };
+        return { action: 'place_order', opp: ranked[0], why: 'slot ' + (S.openOrders.length + 1) + '/' + FISH_MAX_OPEN + ' -> ' + ranked[0].mode + ' ' + ranked[0].bucket.id + ' @ ' + ranked[0].bid + 'o' };
       }
     }
     if (cfg.buyOrdersOn) {
@@ -2232,7 +2284,7 @@
       const minFill = qual.length ? Math.min(...qual.map((f) => f.p)) : 0;
       S.obs.bookOk++;
       diagCount('probe', 'quotes', quotes.length);
-      S.books[bucket.id] = { top, at: Date.now(), liquid, n: quotes.length, active: activePrints, browseRows: scan.rows, browseActive, sortedBySales, recentFills, minFill, liquidAt, misses, fails: 0 };
+      S.books[bucket.id] = { top, at: Date.now(), liquid, n: quotes.length, active: activePrints, browseRows: scan.rows, browseActive, sortedBySales, recentFills, minFill, liquidAt, misses, fails: 0, jit: Math.round((Math.random() * 4 - 2) * 60000) };
       if (activePrints === 0 && liquid) diagTrace('probe', bucket.id + ' kept liquidity memory (0/' + quotes.length + ' sampled prints active, miss ' + misses + '/3)');
       saveBooks(); saveObs();
       return true;
@@ -2405,7 +2457,7 @@
       if (!groups.has(k)) groups.set(k, []);
       groups.get(k).push(o);
     }
-    return [...groups.entries()].filter(([, arr]) => arr.length > 1).map(([key, arr]) => ({ key, orders: arr }));
+    return [...groups.entries()].filter(([, arr]) => arr.length > BUCKET_MAX_OPEN).map(([key, arr]) => ({ key, orders: arr }));
   }
   // An open generic order priced under the bucket's current real-sale bid (e.g. the v15.0.3 leg-icon 2,351o orders) holds the
   // bucket's only slot and does not fill: cancel it so the next tick places at the real-sale price. Exact-set matches only.
@@ -2418,7 +2470,11 @@
       if (!bucket) continue;
       const pr = computeBucketBid(bucket, now);
       const price = Number(o.price) || 0;
-      if (pr.eligible && price > 0 && price < pr.bid) return { kind: 'underpriced', key: k, keep: null, victim: o, bucket, count: 1, target: pr.bid, groupIds: [String(o.id)] };
+      // v15.1.0: reprice only when someone outbid this order (standing top above it) or it sits below the lowest qualifying sale.
+      // If this order is itself the standing top, it is never cancelled just to re-place at top + 1.
+      const outbid = (Number(pr.bookTop) || 0) > price;
+      const belowFill = (Number(pr.minFill) || 0) > price;
+      if (pr.eligible && price > 0 && (outbid || belowFill) && pr.bid > price) return { kind: 'underpriced', key: k, keep: null, victim: o, bucket, count: 1, target: pr.bid, groupIds: [String(o.id)] };
     }
     return null;
   }
@@ -2429,10 +2485,10 @@
     const g = gs[0];
     const price = (o) => Number(o.price) || 0;
     const created = (o) => { const t = Date.parse(o.createdAt || o.created_at || ''); return Number.isFinite(t) ? t : Infinity; };
-    // Keep the highest-priced copy (ties: the oldest); cancel one of the others, lowest price first.
+    // v15.1.0: keep the BUCKET_MAX_OPEN (2) highest-priced orders (ties: the oldest); cancel one of the rest, lowest price first.
     const sorted = g.orders.slice().sort((a, b) => price(b) - price(a) || created(a) - created(b));
     const keep = sorted[0];
-    const victims = sorted.slice(1).sort((a, b) => price(a) - price(b));
+    const victims = sorted.slice(BUCKET_MAX_OPEN).sort((a, b) => price(a) - price(b));
     const victim = victims[0];
     const bucket = BUY_BUCKETS.find((b) => orderMatchesBucket(victim, b)) || null;
     return { kind: 'duplicate', key: g.key, keep, victim, bucket, count: g.orders.length, groupIds: g.orders.map((o) => String(o.id)) };
@@ -2531,10 +2587,11 @@
   // Live UI Executor 2: Place Buy Order (Generic skipOwned OR Targeted print order), fail-closed at every step
   async function executePlaceOrder(opp) {
     if (!opp || !orderAffordable(opp.bid)) return false;
+    if (!walletCoversCommitted(opp.bid)) { diagSkip('orders', 'wallet would be over-committed by this order'); return false; }
     // v15.0.4: never place while the real open-order list is unknown or stale, when 4 are open, or on a bucket already open.
     if (!ordersFresh(Date.now())) { S.ordersNeedSync = true; diagSkip('orders', 'open orders not synced'); diagTrace('orders', 'placement held: open buy orders not synced yet'); return false; }
-    if (S.openOrders.length >= FISH_MAX_OPEN) { diagSkip('orders', 'all 4 slots open'); return false; }
-    if (opp.mode === 'generic' && hasOpenOrderFor('generic', opp.bucket)) { diagSkip('orders', 'bucket already has an open order'); return false; }
+    if (S.openOrders.length >= FISH_MAX_OPEN) { diagSkip('orders', 'all ' + FISH_MAX_OPEN + ' slots open'); return false; }
+    if (opp.mode === 'generic' && hasOpenOrderFor('generic', opp.bucket)) { diagSkip('orders', 'bucket already has ' + BUCKET_MAX_OPEN + ' open orders'); return false; }
     if (opp.mode === 'targeted' && opp.targetKey && S.openOrders.some((o) => o && String(o.item || '') === 'plain|' + opp.targetKey + '|' + opp.bucket.combo + '|1')) { diagSkip('targeted', 'print already has an open order'); return false; }
     const price = Math.round(opp.bid);
     if (!(price > 0) || opp.bucket.pts / price < LIVE_FLOOR_PPO - 1e-9) return false;
@@ -2811,26 +2868,105 @@
   }
 
   // Live UI Executor 5: Auction listing via Market → Auctions → "List a card" (v14 verified flow), hard <= 4/day ET
-  function aucPickTile(pick, cand) {
-    const cp = S.aucCopies && Array.isArray(S.aucCopies.copies) ? S.aucCopies.copies : [];
+  // v15.0.6 rewrite. The picker (site ListCard bundle) renders one <button class*=tile> per entry of its own
+  // /api/market/auctions/copies?q=&page= answer, in the same order; each tile is button > article[data-key][data-rarity][aria-label=name]
+  // plus a caption "<Standard|Holo|Full art|Icon|Gold|Vintage|Signed #n|Special> · <Rarity>". It is paginated and searchable.
+  // A tile is accepted only when it is tied to an eligible captured copy AND its own identity agrees with the candidate.
+  // Anything that cannot be tied exactly is refused (nothing clicked).
+  const AUC_LIST_BACKOFF_MS = Object.freeze([30 * 60000, 2 * 3600000, 6 * 3600000]);
+  const AUC_LIST_FAIL_COOLDOWN_MS = 3 * 60000;
+  const AUC_LIST_MAX_PAGES = 3;
+
+  function aucItemCanon(k) {
+    if (typeof k !== 'string' || !k) return '';
+    const p = k.split('|');
+    const combo = (x) => ['foil', 'full-art', 'icon', 'special', 'golden'].filter((m) => String(x || '').split('+').includes(m)).join('+');
+    const ser = (x) => String(Number(x) > 0 ? Number(x) : 1);
+    if (p[0] === 'plain' && (p.length === 3 || p.length === 4)) return 'plain|' + p[1] + '|' + combo(p[2]) + '|' + ser(p[3]);
+    if (p[0] === 'vintage' && (p.length === 4 || p.length === 5)) return 'vintage|' + p[1] + '|' + p[2] + '|' + combo(p[3]) + '|' + ser(p[4]);
+    return k;
+  }
+
+  function aucTileCaption(tile) {
+    const v = tile && tile.querySelector('[class*="version"]');
+    return v ? flatText(v) : '';
+  }
+
+  // Expected caption version label for a plain candidate ("Standard", "Full art", "Holo + Icon" ...).
+  function aucWantLabel(cand) {
+    return verLabelOf(cand.card.modifiers ?? cand.card.mods ?? []);
+  }
+
+  function aucTileIdentityOk(tile, cand) {
+    const art = tile && tile.querySelector('article[data-key]');
+    if (!art) return false;
+    if (art.dataset.key !== String(cand.card.key)) return false;
+    if (art.getAttribute('aria-label') !== cand.card.name) return false;
+    if (String(cand.card.key) === AUC_NEVER_KEY || AUC_NEVER_NAME_RE.test(String(cand.card.name || '').trim())) return false;
+    const kind = String(cand.itemKey || '').split('|')[0] || 'plain';
+    if (kind === 'plain' && art.dataset.rarity && cand.card.rarity && art.dataset.rarity !== cand.card.rarity) return false;
+    const cap = aucTileCaption(tile);
+    if (cap) {
+      const lab = cap.split('·')[0].trim();
+      if (kind === 'plain') { if (lab !== aucWantLabel(cand)) return false; }
+      else if (kind === 'vintage') { if (!/^Vintage\b/.test(lab)) return false; }
+      else if (kind === 'signed') { if (!/^Signed\b/.test(lab)) return false; }
+      else if (kind === 'special') { if (!/^Special\b/.test(lab)) return false; }
+      else return false;
+    } else if (kind !== 'plain') return false;   // non-plain versions can only be told apart by the caption
+    return true;
+  }
+
+  function aucCopyEligible(y, cand) {
+    if (!y || !y.uid) return false;
+    if (String(y.uid) === AUC_NEVER_UID) return false;
+    const yc = y.card || {};
+    if (String(yc.key) !== String(cand.card.key)) return false;
+    if (isZorin(yc) || String(yc.key) === AUC_NEVER_KEY) return false;
+    if (typeof y.item === 'string' && y.item && aucItemCanon(y.item) !== aucItemCanon(cand.itemKey)) return false;
+    if (protectReason(Object.assign({}, cand.card, yc))) return false;
+    return true;
+  }
+
+  // Copies answers older than this listing attempt, or answering a different query, are not tied to the tiles on screen.
+  function aucCopiesFor(since, wantQ) {
+    const a = S.aucCopies;
+    if (!a || !Array.isArray(a.copies) || !(a.at >= since)) return null;
+    if (wantQ !== undefined && typeof a.q === 'string' && a.q.trim().toLowerCase() !== String(wantQ).trim().toLowerCase()) return null;
+    return a;
+  }
+
+  function aucPickTile(pick, cand, copies) {
+    const cp = copies && Array.isArray(copies.copies) ? copies.copies : [];
     if (!pick || !cp.length) return null;
     const tiles = $$('button', pick).filter((bt) => bt.querySelector('article[data-key]') && !bt.parentElement.closest('button'));
-    if (tiles.length !== cp.length) return null; // can't tie tiles to entries: don't guess
-    for (let i = 0; i < cp.length; i++) {
-      const y = cp[i];
-      if (!y || !y.uid) continue;
-      if (String(y.uid) === AUC_NEVER_UID) continue;
-      const yc = y.card || {};
-      if (String(yc.key) !== String(cand.card.key)) continue;
-      if (isZorin(yc) || String(yc.key) === AUC_NEVER_KEY) continue;
-      if (typeof y.item === 'string' && y.item && y.item !== cand.itemKey) continue;
-      if (protectReason(Object.assign({}, cand.card, yc))) continue;
-      const tile = tiles[i], art = tile.querySelector('article[data-key]');
-      if (!art || art.dataset.key !== String(cand.card.key) || art.getAttribute('aria-label') !== cand.card.name) continue;
-      if (art.dataset.rarity && art.dataset.rarity !== cand.card.rarity) continue;
-      return { tile, copy: y };
+    if (!tiles.length) return null;
+    const eligible = cp.map((y, i) => (aucCopyEligible(y, cand) ? i : -1)).filter((i) => i >= 0);
+    if (!eligible.length) return null;
+    if (tiles.length === cp.length) {
+      // Same answer, same order: tie by position, then confirm the tile's own identity and caption.
+      for (const i of eligible) if (aucTileIdentityOk(tiles[i], cand)) return { tile: tiles[i], copy: cp[i] };
+      return null;
     }
-    return null;
+    // Counts differ (answer for another page / stale render): tie by identity only, and only when unambiguous.
+    const hits = tiles.filter((t) => aucTileIdentityOk(t, cand));
+    if (hits.length !== 1) return null;                         // none, or several look-alikes: don't guess
+    if (!aucTileCaption(hits[0])) return null;                  // without a caption the version cannot be confirmed
+    const keys = new Set(eligible.map((i) => aucItemCanon(cp[i].item || cand.itemKey)));
+    if (keys.size !== 1) return null;
+    return { tile: hits[0], copy: cp[eligible[0]] };
+  }
+
+  function aucListNoteFailure(cand, why) {
+    const now = Date.now();
+    const qk = aucListQuarKey(cand.card);
+    const sk = 'auclistn:' + printGroupKey(cand.card);
+    const n = Math.max(0, Math.floor(Number(S.quar[sk]) || 0)) + 1;
+    S.quar[sk] = n;                                            // strike count (small number: never counted as an active quarantine)
+    const ms = AUC_LIST_BACKOFF_MS[Math.min(n, AUC_LIST_BACKOFF_MS.length) - 1];
+    quarantine(qk, ms);
+    S.aucListNextAt = Math.max(S.aucListNextAt || 0, now + AUC_LIST_FAIL_COOLDOWN_MS);
+    diagTrace('aucList', cand.card.name + ' quarantined ' + Math.round(ms / 60000) + ' min (listing failure #' + n + ': ' + why + ')');
   }
 
   async function executeAuctionList(cand) {
@@ -2838,36 +2974,51 @@
     const pk = printGroupKey(cand.card);
     const stackN = (S.holdingsByPrint.get(pk)?.n) || cand.card.n || 0;
     if (stackN < 2 && !ALLOW_LAST_COPY_DQS) return false;
-    const note = (why) => { S.lastError = 'auc list ' + cand.card.name + ': ' + why; warn(S.lastError); diagSkip('aucList', why); diagTrace('aucList', 'fail ' + cand.card.name + ': ' + why); if (DIAG_SEL_MISS_RE.test(why)) diagSelMiss('aucList', why); };
+    if (isQuarantined(aucListQuarKey(cand.card), Date.now())) return false;
+    let whyFail = '';
+    const note = (why) => { whyFail = why; S.lastError = 'auc list ' + cand.card.name + ': ' + why; warn(S.lastError); diagSkip('aucList', why); diagTrace('aucList', 'fail ' + cand.card.name + ': ' + why); if (DIAG_SEL_MISS_RE.test(why)) diagSelMiss('aucList', why); };
     const start = Math.round(cand.startPrice);
     if (!(start > 0)) return false;
+    let ok = false, touchedPicker = false;
     try {
-      if (!(await goMarket(null))) return false;
+      if (!(await goMarket(null))) { whyFail = 'market not reachable'; return false; }
       const aucTab = byText(document, 'main button[aria-pressed], button[aria-pressed]', /^Auctions$/);
       if (aucTab && !pressed(aucTab)) { await hpress(aucTab); await pace(700, 1300); }
       const lb = byText(document, 'main button', /^List a card$/);
       if (!lb) { note('no List a card button'); return false; }
-      const cseq = (S.aucCopies && S.aucCopies.seq) || 0;
-      if (!(await hpress(lb))) return false;
+      const t0 = Date.now();
+      if (!(await hpress(lb))) { whyFail = 'List a card button not pressed'; return false; }
+      touchedPicker = true;
       const pick = await waitFor(() => $$('[role="dialog"]').find((d) => d.getAttribute('aria-label') === 'List a card'), 6000);
       if (!pick) { note('List a card window did not open'); return false; }
-      await waitFor(() => ((S.aucCopies && S.aucCopies.seq) || 0) > cseq, 6000);
+      await waitFor(() => S.aucCopies && S.aucCopies.at >= t0, 6000);
       await pace(700, 1300);
-      let f = aucPickTile(pick, cand);
+      let f = aucPickTile(pick, cand, aucCopiesFor(t0, ''));
       if (!f) {
         const q = $('input[aria-label="Search levels"]', pick);
         if (q) {
-          const s2 = (S.aucCopies && S.aucCopies.seq) || 0;
+          const t1 = Date.now();
           setInputVal(q, cand.card.name);
-          await waitFor(() => ((S.aucCopies && S.aucCopies.seq) || 0) > s2, 6000);
+          await pace(500, 900);                                   // site search is debounced 250 ms
+          await waitFor(() => S.aucCopies && S.aucCopies.at >= t1, 6000);
           await pace(700, 1300);
-          f = aucPickTile(pick, cand);
+          f = aucPickTile(pick, cand, aucCopiesFor(t1, cand.card.name));
+          // Still not found: walk a few result pages (search results can span pages), staying fail-closed on every page.
+          for (let pg = 1; !f && pg < AUC_LIST_MAX_PAGES; pg++) {
+            const nx = findPagerNextBtn(pick);
+            if (!nx) break;
+            const t2 = Date.now();
+            if (!(await hpress(nx))) break;
+            await waitFor(() => S.aucCopies && S.aucCopies.at >= t2, 6000);
+            await pace(700, 1300);
+            f = aucPickTile(pick, cand, aucCopiesFor(t2, cand.card.name));
+          }
         }
       }
       if (!f) { note('exact tile not found in List a card picker — nothing clicked'); return false; }
       const uid = String(f.copy.uid);
       if (uid === AUC_NEVER_UID) return false;
-      if (!(await hpress(f.tile))) return false;
+      if (!(await hpress(f.tile))) { whyFail = 'tile not pressed'; return false; }
       const sh = await waitFor(() => $$('[role="dialog"]').find((d) => d.getAttribute('aria-label') === cand.card.name && $('input[aria-label="Starting bid"]', d)), 6000);
       if (!sh) { note('listing sheet did not open'); return false; }
       await pace(600, 1100);
@@ -2899,17 +3050,24 @@
       if (aucDayListFull()) { note('4/day cap reached before confirm'); await cancelDialog(cb); return false; }
       S.aucListArm = { until: Date.now() + 20000, key: String(cand.card.key), uid };
       try {
-        if (!(await hpress(byText(cb, 'button', /^Start auction$/)))) return false;
+        if (!(await hpress(byText(cb, 'button', /^Start auction$/)))) { whyFail = 'confirm not pressed'; return false; }
         await pace(1000, 1800);
         S.day.aucListed = (S.day.aucListed || 0) + 1;
         saveDay();
+        delete S.quar['auclistn:' + pk];
         log('Listed auction ' + cand.card.name + ' start @ ' + start + 'o (' + S.day.aucListed + '/' + AUC_DAY_CAP + ')');
+        ok = true;
         return true;
       } finally {
         S.aucListArm = null;
       }
     } finally {
       await closeMktDialogs();
+      if (!ok) {
+        // v15.0.6: every failed listing backs off, so the same candidate is never retried on the next ~20 s tick.
+        if (touchedPicker || whyFail) aucListNoteFailure(cand, whyFail || 'listing not completed');
+        else S.aucListNextAt = Math.max(S.aucListNextAt || 0, Date.now() + AUC_LIST_FAIL_COOLDOWN_MS);
+      }
     }
   }
 
@@ -3304,7 +3462,7 @@
     L.push('--- MODULES ---');
     safe('BuyOrders', () => {
       const slotPct = S.obs.slotSamples ? Math.round((100 * S.obs.slot4Samples) / S.obs.slotSamples) : 0;
-      L.push('[Buy Orders] ' + (cfg.buyOrdersOn ? 'ON' : 'OFF') + ' | open ' + S.openOrders.length + '/' + FISH_MAX_OPEN + ' | 4-slot uptime ' + slotPct + '% of ' + S.obs.slotSamples + ' samples | fills today ' + (S.day.orderFills || 0) + ' (' + diagNum(S.day.orderOrbs) + 'o -> ' + diagNum(S.day.orderPts) + ' pts) | placed G/T ' + diagC('orders', 'placedGeneric') + '/' + diagC('targeted', 'placedTargeted') + ' | cancelled ' + diagC('orders', 'cancelled'));
+      L.push('[Buy Orders] ' + (cfg.buyOrdersOn ? 'ON' : 'OFF') + ' | open ' + S.openOrders.length + '/' + FISH_MAX_OPEN + ' | ' + FISH_MAX_OPEN + '-slot uptime ' + slotPct + '% of ' + S.obs.slotSamples + ' samples | fills today ' + (S.day.orderFills || 0) + ' (' + diagNum(S.day.orderOrbs) + 'o -> ' + diagNum(S.day.orderPts) + ' pts) | placed G/T ' + diagC('orders', 'placedGeneric') + '/' + diagC('targeted', 'placedTargeted') + ' | cancelled ' + diagC('orders', 'cancelled'));
       for (const o of S.openOrders.slice(0, 8)) {
         try {
           L.push('   slot: ' + String(o.id || o.orderId || '?') + ' ' + String(o.item || (o.spec ? JSON.stringify(o.spec) : '')) + ' @ ' + (o.price ?? o.maxPrice ?? '?') + 'o qty ' + (o.qty ?? o.remaining ?? '?') + (o.filled !== undefined ? ' filled ' + o.filled : ''));
@@ -3390,8 +3548,15 @@
     _hudEl.style.bottom = 'auto';
   }
   function hudSavePos() {
-    if (!_hudEl || !_hudEl.style.left) return;
-    try { localStorage.setItem(LS.HUD, JSON.stringify({ left: Math.round(parseFloat(_hudEl.style.left) || 0), top: Math.round(parseFloat(_hudEl.style.top) || 0) })); } catch (_) {}
+    if (!_hudEl) return;
+    try {
+      let prev = null;
+      try { prev = JSON.parse(localStorage.getItem(LS.HUD) || 'null'); } catch (_) { prev = null; }
+      const next = (prev && typeof prev === 'object') ? Object.assign({}, prev) : {};
+      if (_hudEl.style.left) { next.left = Math.round(parseFloat(_hudEl.style.left) || 0); next.top = Math.round(parseFloat(_hudEl.style.top) || 0); }
+      next.collapsed = _hudCollapsed;
+      localStorage.setItem(LS.HUD, JSON.stringify(next));
+    } catch (_) {}
   }
   function hudRestorePos() {
     let p = null;
@@ -3442,34 +3607,60 @@
     });
   }
 
+  // v15.1.0 HUD: compact dark card with header (status dot + plain-English activity, Pause / Copy Diag / Collapse),
+  // points & wallet, open buy orders (X/8, committed / wallet, #1 vs Outbid), and a fills & activity footer.
+  let _hudCollapsed = false;
   function buildHud() {
     if (_hudEl || !document.body) return;
     const style = document.createElement('style');
     style.textContent =
-      '#' + HUD_ID + '{position:fixed;left:14px;bottom:14px;z-index:2147483646;width:336px;background:#11131a;color:#e8ecf5;border:1px solid #2b3245;border-radius:12px;font:12px/1.4 system-ui,-apple-system,sans-serif;box-shadow:0 16px 40px rgba(0,0,0,.55);padding:10px 12px;user-select:none}' +
-      '#' + HUD_ID + ' .hdr{display:flex;justify-content:space-between;align-items:center;font-weight:700;margin:-4px -6px 6px;padding:4px 6px;border-radius:8px;color:#7cc4ff;cursor:grab;touch-action:none}' +
+      '#' + HUD_ID + '{position:fixed;left:14px;bottom:14px;z-index:2147483646;width:318px;background:#11131a;color:#e8ecf5;border:1px solid #2b3245;border-radius:12px;font:12px/1.35 system-ui,-apple-system,sans-serif;box-shadow:0 16px 40px rgba(0,0,0,.55);padding:8px 10px;user-select:none}' +
+      '#' + HUD_ID + ' .hdr{display:flex;justify-content:space-between;align-items:center;gap:6px;font-weight:700;margin:-3px -5px 6px;padding:3px 5px;border-radius:8px;color:#7cc4ff;cursor:grab;touch-action:none}' +
       '#' + HUD_ID + ' .hdr.drag{cursor:grabbing;background:#182033}' +
-      '#' + HUD_ID + ' .row{display:flex;justify-content:space-between;gap:8px;font-size:11px;color:#b8c2d8;margin:2px 0}' +
+      '#' + HUD_ID + ' .ttl{white-space:nowrap}' +
+      '#' + HUD_ID + ' .act{display:flex;align-items:center;gap:5px;font-weight:500;font-size:11px;color:#d6dcea;min-width:0;justify-content:flex-end}' +
+      '#' + HUD_ID + ' .act span.txt{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}' +
+      '#' + HUD_ID + ' .dot{width:8px;height:8px;border-radius:50%;background:#3ddc84;flex:none}' +
+      '#' + HUD_ID + ' .dot.pause{background:#f2b84b}' +
+      '#' + HUD_ID + ' .sec{border-top:1px solid #232a3b;padding-top:4px;margin-top:4px}' +
+      '#' + HUD_ID + ' .row{display:flex;justify-content:space-between;gap:8px;font-size:11px;color:#c3cbe0;margin:1px 0}' +
       '#' + HUD_ID + ' .row>span:first-child{color:#8b96ad;white-space:nowrap}' +
       '#' + HUD_ID + ' .row>span:last-child{text-align:right;font-variant-numeric:tabular-nums}' +
-      '#' + HUD_ID + ' .row.st>span:last-child{color:#d6dcea}' +
-      '#' + HUD_ID + ' .btns{display:flex;gap:6px;margin-top:8px}' +
-      '#' + HUD_ID + ' button{flex:1;background:#1f2636;color:#e8ecf5;border:1px solid #354059;border-radius:7px;padding:5px 8px;font-size:11px;cursor:pointer}' +
-      '#' + HUD_ID + ' button:hover{background:#2a344a}';
+      '#' + HUD_ID + ' .lbl{font-size:10px;letter-spacing:.04em;text-transform:uppercase;color:#6f7a92;margin-bottom:2px}' +
+      '#' + HUD_ID + ' .ord{display:grid;grid-template-columns:1fr auto auto auto;gap:2px 8px;font-size:11px;font-variant-numeric:tabular-nums}' +
+      '#' + HUD_ID + ' .ord .nm{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:#d6dcea}' +
+      '#' + HUD_ID + ' .ord .r{text-align:right;color:#c3cbe0}' +
+      '#' + HUD_ID + ' .ok{color:#3ddc84!important}' +
+      '#' + HUD_ID + ' .bad{color:#ff7b72!important}' +
+      '#' + HUD_ID + ' .mut{color:#8b96ad!important}' +
+      '#' + HUD_ID + ' .btns{display:flex;gap:6px;margin-top:6px}' +
+      '#' + HUD_ID + ' button{flex:1;background:#1f2636;color:#e8ecf5;border:1px solid #354059;border-radius:7px;padding:4px 6px;font-size:11px;cursor:pointer}' +
+      '#' + HUD_ID + ' button:hover{background:#2a344a}' +
+      '#' + HUD_ID + '.min .body{display:none}';
     document.head?.appendChild(style);
 
     const el = document.createElement('div');
     el.id = HUD_ID;
     el.innerHTML =
-      '<div class="hdr" title="Drag to move"><span>GD Gacha v' + VERSION + '</span><span id="' + HUD_ID + '-st"></span></div>' +
-      '<div class="row"><span>Wallet</span><span id="' + HUD_ID + '-w"></span></div>' +
+      '<div class="hdr" title="Drag to move"><span class="ttl">v' + VERSION + '</span><span class="act"><i class="dot" id="' + HUD_ID + '-dot"></i><span class="txt" id="' + HUD_ID + '-act"></span></span></div>' +
+      '<div class="body">' +
+      '<div class="row"><span>Points</span><span id="' + HUD_ID + '-pts"></span></div>' +
       '<div class="row"><span>Today</span><span id="' + HUD_ID + '-today"></span></div>' +
-      '<div class="row"><span>Buy orders</span><span id="' + HUD_ID + '-o"></span></div>' +
-      '<div class="row"><span>Sales today</span><span id="' + HUD_ID + '-sales"></span></div>' +
-      '<div class="row st"><span>Status</span><span id="' + HUD_ID + '-act"></span></div>' +
+      '<div class="row"><span>Wallet</span><span id="' + HUD_ID + '-w"></span></div>' +
+      '<div class="row"><span>Cap Guard</span><span id="' + HUD_ID + '-cap"></span></div>' +
+      '<div class="sec"><div class="row lbl"><span>Open buy orders</span><span id="' + HUD_ID + '-o"></span></div><div class="ord" id="' + HUD_ID + '-ords"></div></div>' +
+      '<div class="sec">' +
+      '<div class="row"><span>Fills today</span><span id="' + HUD_ID + '-fills"></span></div>' +
+      '<div class="row"><span>Last fill</span><span id="' + HUD_ID + '-last"></span></div>' +
+      '<div class="row"><span>Next book check</span><span id="' + HUD_ID + '-next"></span></div>' +
+      '<div class="row"><span>DQS</span><span id="' + HUD_ID + '-dqs"></span></div>' +
+      '<div class="row"><span>Auctions today</span><span id="' + HUD_ID + '-auc"></span></div>' +
+      '</div>' +
+      '</div>' +
       '<div class="btns">' +
       '<button id="' + HUD_ID + '-tog">' + (cfg.running ? 'Pause' : 'Resume') + '</button>' +
       '<button id="' + HUD_ID + '-diag" data-act="copydiag">Copy Diag</button>' +
+      '<button id="' + HUD_ID + '-col">Collapse</button>' +
       '</div>';
     document.body.appendChild(el);
     _hudEl = el;
@@ -3485,7 +3676,18 @@
       diagBtn.textContent = 'Copied!';
       setTimeout(() => { diagBtn.textContent = 'Copy Diag'; }, 1200);
     });
+    const col = $('#' + HUD_ID + '-col');
+    if (col) col.addEventListener('click', () => { _hudCollapsed = !_hudCollapsed; hudApplyCollapsed(); hudSavePos(); });
+    try { const p = JSON.parse(localStorage.getItem(LS.HUD) || 'null'); _hudCollapsed = !!(p && p.collapsed); } catch (_) { _hudCollapsed = false; }
+    hudApplyCollapsed();
     renderHud();
+  }
+
+  function hudApplyCollapsed() {
+    if (!_hudEl) return;
+    _hudEl.classList.toggle('min', _hudCollapsed);
+    const col = $('#' + HUD_ID + '-col');
+    if (col) col.textContent = _hudCollapsed ? 'Expand' : 'Collapse';
   }
 
   function hudSet(id, text) {
@@ -3500,13 +3702,24 @@
     const mins = Math.ceil(((REGEN_CAP - regen) / rate) * 60);
     return 'cap ~' + (mins >= 60 ? Math.floor(mins / 60) + 'h' + String(mins % 60).padStart(2, '0') + 'm' : mins + 'm');
   }
-  const HUD_BUCKET_NAMES = { 'leg-icon': 'Legendary Icon', 'em-leg-fa': 'Easy/Medium Legendary Full art', 'em-leg-holo': 'Easy/Medium Legendary Holo', 'em-myth-std': 'Easy/Medium Mythic', 'em-myth-foil': 'Easy/Medium Mythic Holo', 'em-myth-fa': 'Easy/Medium Mythic Full art', 'em-leg-ff': 'Easy/Medium Legendary Holo + Full art', 'em-leg-gold': 'Easy/Medium Legendary Gold', 'em-leg-std': 'Easy/Medium Legendary' };
+  const HUD_BUCKET_NAMES = { 'leg-icon': 'Legendary Icon', 'em-leg-fa': 'E/M Legendary Full art', 'em-leg-holo': 'E/M Legendary Holo', 'em-myth-std': 'E/M Mythic', 'em-myth-foil': 'E/M Mythic Holo', 'em-myth-fa': 'E/M Mythic Full art', 'em-leg-ff': 'E/M Legendary Holo + Full art', 'em-leg-gold': 'E/M Legendary Gold', 'em-myth-gold': 'E/M Mythic Gold', 'em-leg-std': 'E/M Legendary Standard', 'hi-leg-std': 'H/I Legendary Standard' };
   function hudBucketName(id) {
     if (HUD_BUCKET_NAMES[id]) return HUD_BUCKET_NAMES[id];
     const b = BUY_BUCKETS.find((x) => x.id === id);
     return b ? (b.setLbl + ' ' + (RAR_LABEL[b.rarity] || b.rarity) + ' ' + b.verLbl) : String(id || '');
   }
-  // Plain-English "what is it doing right now" line for the compact HUD.
+  function hudAgo(at, now) {
+    const ms = now - Number(at);
+    if (!(Number(at) > 0) || !Number.isFinite(ms) || ms < 0) return '';
+    const m = Math.floor(ms / 60000);
+    return m < 1 ? 'just now' : m < 60 ? m + 'm ago' : Math.floor(m / 60) + 'h' + String(m % 60).padStart(2, '0') + 'm ago';
+  }
+  function hudMins(ms) {
+    if (ms <= 0) return 'due now';
+    const m = Math.ceil(ms / 60000);
+    return m < 60 ? 'in ' + m + 'm' : 'in ' + Math.floor(m / 60) + 'h' + String(m % 60).padStart(2, '0') + 'm';
+  }
+  // Plain-English "what is it doing right now" line for the HUD header.
   function hudStatusText() {
     const a = String(S.lastAction || 'idle');
     const why = String(S.statusLine || '');
@@ -3514,12 +3727,14 @@
     if (/Rules\/TOS/.test(why)) return 'Waiting: please accept the Rules/TOS popup';
     if (a === 'rest') return /micro-break/.test(why) ? 'Taking a short break' : 'Resting (night rest window)';
     if (a === 'hydrate_holdings') return 'Reading your Collection';
+    if (a === 'sync_orders') return 'Syncing Orders';
+    if (a === 'cancel_duplicate') return 'Cleaning up buy orders';
     if (a === 'place_order') {
-      const m = /slot (\d)\/4 -> (generic|targeted) (\S+) @ (\d+)o/.exec(why);
-      if (m) return 'Placing buy order ' + m[1] + '/4: ' + hudBucketName(m[3]) + ' at ' + Number(m[4]).toLocaleString('en-US') + ' orbs';
+      const m = /slot (\d+)\/\d+ -> (generic|targeted) (\S+) @ (\d+)o/.exec(why);
+      if (m) return 'Placing buy order ' + m[1] + '/' + FISH_MAX_OPEN + ': ' + hudBucketName(m[3]) + ' at ' + Number(m[4]).toLocaleString('en-US') + ' orbs';
       return 'Placing a buy order';
     }
-    if (a === 'probe_book') { const m = /for (\S+)/.exec(why); return 'Checking market prices' + (m ? ': ' + hudBucketName(m[1]) : ''); }
+    if (a === 'probe_book') { const m = /for (\S+)/.exec(why); return 'Checking ' + (m ? hudBucketName(m[1]) : 'market') + ' book'; }
     if (a === 'auc_snipe') { const m = /^snipe (.+) @ (\d+)o/.exec(why); return 'Bidding on auction' + (m ? ': ' + m[1] + ' at ' + Number(m[2]).toLocaleString('en-US') + ' orbs' : ''); }
     if (a === 'auc_list') { const m = /^auction flip (.+) \(/.exec(why); return 'Listing an auction' + (m ? ': ' + m[1] : ''); }
     if (a === 'sbo_sell') { const m = /^SBO (.+) \(/.exec(why); return 'Selling to a buy order' + (m ? ': ' + m[1] : ''); }
@@ -3527,32 +3742,87 @@
     if (a === 'cap_guard') return 'Near the 5,000 orb cap: spending before overflow';
     if (a === 'wait' || a === 'idle' || a === 'init') {
       const open = S.openOrders.length;
-      if (open >= FISH_MAX_OPEN) return 'Watching: all 4 buy orders open';
       if (/book probes failed/.test(why)) return 'Waiting: market price checks are failing';
       if (/not read yet/.test(why)) return 'Waiting: reading market prices';
-      return 'Watching for good buy orders (' + open + '/4 open)';
+      return 'Idle — ' + open + '/' + FISH_MAX_OPEN + ' orders active';
     }
     return why || a;
+  }
+
+  function hudOrderRows(now) {
+    const rows = [];
+    for (const o of S.openOrders) {
+      if (!o) continue;
+      const b = BUY_BUCKETS.find((x) => orderMatchesBucket(o, x)) || null;
+      const price = Number(o.price) || 0;
+      const bk = b && S.books ? S.books[b.id] : null;
+      let st = '—', cls = 'mut';
+      if (bk && Number(bk.at) > 0) {
+        if ((Number(bk.top) || 0) > price) { st = 'Outbid'; cls = 'bad'; } else { st = '#1'; cls = 'ok'; }
+      }
+      rows.push({ name: b ? hudBucketName(b.id) : (o.item ? String(o.item) : 'Buy order'), price, ppo: b && price > 0 ? b.pts / price : 0, st, cls });
+    }
+    rows.sort((a, b) => b.price - a.price);
+    return rows;
   }
 
   function renderHud() {
     if (!_hudEl) return;
     try { rollDayIfNeeded(); } catch (_) {}
-    hudSet('st', cfg.running ? 'ON' : 'PAUSED');
+    const now = Date.now();
     const fmt = (n) => Math.floor(Number(n) || 0).toLocaleString('en-US');
-    hudSet('w', fmt(S.wallet.regen) + ' / 5,000 · ' + hudCapEta());
+    const dot = $('#' + HUD_ID + '-dot');
+    if (dot) dot.classList.toggle('pause', !cfg.running);
+    let st = '';
+    try { st = hudStatusText(); } catch (_) { st = String(S.lastAction || 'idle'); }
+    hudSet('act', st);
+    hudSet('pts', S.day.ptsNow === null || S.day.ptsNow === undefined ? '—' : fmt(S.day.ptsNow) + ' pts');
     try {
       const pts = dayNetPts();
       const spent = dayOrbsSpent();
       const ptsTxt = (pts > 0 ? '+' : pts < 0 ? '-' : '') + Math.round(Math.abs(pts)).toLocaleString('en-US') + ' pts';
-      hudSet('today', ptsTxt + ' · ' + (spent > 0 ? (pts / spent).toFixed(2) + ' pts/orb' : '—'));
+      hudSet('today', ptsTxt + ' · ' + (spent > 0 ? (pts / spent).toFixed(2) + ' pts/orb avg' : '—'));
     } catch (_) { hudSet('today', '—'); }
-    hudSet('o', 'Open ' + S.openOrders.length + '/4 · Fills today: ' + (Math.floor(Number(S.day.orderFills) || 0)));
-    hudSet('sales', 'QS: ' + fmt(S.day.dqsCopies) + ' copies · Auctions: ' + (Math.floor(Number(S.day.aucListed) || 0)) + '/' + AUC_DAY_CAP);
-    let st = '';
-    try { st = hudStatusText(); } catch (_) { st = String(S.lastAction || 'idle'); }
-    hudSet('act', st);
+    hudSet('w', fmt(S.wallet.regen) + ' / 5,000 regen · ' + fmt(S.wallet.nonRegen) + ' other · ' + hudCapEta());
+    let cap = 'OFF';
+    try { cap = capGuardActive(now) ? 'ON' : 'OFF'; } catch (_) {}
+    hudSet('cap', cap);
+    let committed = 0;
+    for (const o of S.openOrders) committed += (Number(o && o.price) || 0) * Math.max(1, Number(o && o.qty) || 1);
+    hudSet('o', S.openOrders.length + ' / ' + FISH_MAX_OPEN + ' · ' + fmt(committed) + 'o committed / ' + fmt(S.wallet.balance) + 'o');
+    const box = $('#' + HUD_ID + '-ords');
+    if (box) {
+      let rows = [];
+      try { rows = hudOrderRows(now); } catch (_) { rows = []; }
+      const html = rows.length ? rows.map((r) => '<span class="nm">' + hudEsc(r.name) + '</span><span class="r">' + fmt(r.price) + 'o</span><span class="r">' + (r.ppo > 0 ? r.ppo.toFixed(2) + '/o' : '—') + '</span><span class="r ' + r.cls + '">' + r.st + '</span>').join('') : '<span class="mut">No open buy orders</span>';
+      if (box.innerHTML !== html) box.innerHTML = html;
+    }
+    hudSet('fills', fmt(S.day.orderFills) + (Number(S.day.orderOrbs) > 0 ? ' · ' + fmt(S.day.orderPts) + ' pts / ' + fmt(S.day.orderOrbs) + 'o = ' + (Number(S.day.orderPts) / Number(S.day.orderOrbs)).toFixed(2) + '/o' : ''));
+    const lf = S.day.lastFill;
+    hudSet('last', lf && lf.price ? (lf.bucket ? hudBucketName(lf.bucket) : 'Buy order') + ' @ ' + fmt(lf.price) + 'o' + (lf.pts > 0 ? ' · ' + (lf.pts / lf.price).toFixed(2) + '/o' : '') + (hudAgo(lf.at, now) ? ' · ' + hudAgo(lf.at, now) : '') : 'none yet today');
+    let next = '—';
+    try {
+      let soon = Infinity;
+      for (const b of BUY_BUCKETS) {
+        const bk = S.books && S.books[b.id];
+        const at = bk ? Number(bk.at) || 0 : 0;
+        const due = at > 0 ? at + bookTtlFor(b) : now;
+        if (due < soon) soon = due;
+      }
+      if (Number.isFinite(soon)) next = hudMins(soon - now);
+    } catch (_) {}
+    hudSet('next', next);
+    let dqs = '';
+    try {
+      const regen = Number(S.wallet.regen) || 0;
+      if (!cfg.dqsOn) dqs = 'DQS off';
+      else if (regen >= 4200) dqs = 'DQS waits (regen ' + fmt(regen) + ' ≥ 4,200)';
+      else dqs = 'DQS ready <4,200 regen · ' + selectDqsCandidates(now).length + ' eligible';
+    } catch (_) { dqs = '—'; }
+    hudSet('dqs', dqs);
+    hudSet('auc', (Math.floor(Number(S.day.aucListed) || 0)) + '/' + AUC_DAY_CAP + ' · QS ' + fmt(S.day.dqsCopies) + ' copies');
   }
+  const hudEsc = (t) => String(t).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
 
   function installDiagErrorHooks() {
     if (window.__gdV15DiagHooks) return;
@@ -3613,7 +3883,7 @@
       agreeGate, isTradeInControl, hpress, setInputVal, mktSetFilters, findPagerNextBtn,
       rowHasBuyOrderBadge, readActionBarBuyOrderCount, dqsStepRowSafely,
       qualifyingFills, clearsQsAfterFee, sellerNet, SELLER_FEE,
-      executeBookProbe, executePlaceOrder, executeSyncOrders, executeCancelDuplicate, duplicateCancelPlan, duplicateOrderGroups, ordersFresh, goOrdersTab, noteOrderPost, orderMatchesBucket, hasOpenOrderFor, executeDqsBatch, executeSboSell, executeAuctionList, executeAuctionSnipe, executeCapGuard,
+      executeBookProbe, executePlaceOrder, executeSyncOrders, executeCancelDuplicate, duplicateCancelPlan, duplicateOrderGroups, nextBucketToProbe, bookTtlFor, openOrderCountFor, walletCoversCommitted, aucListNoteFailure, aucPickTile, ordersFresh, goOrdersTab, noteOrderPost, orderMatchesBucket, hasOpenOrderFor, executeDqsBatch, executeSboSell, executeAuctionList, executeAuctionSnipe, executeCapGuard,
       quarantine, isQuarantined, clearOrderFailOnVersionChange, confirmOrderDialog, findOrderInputs, copyDiagText, buildHud, renderHud, dqsConfirmVerify, nightRestBounds, microBreakActive, maybeStartMicroBreak, micro, humanPointerSequence, DIAG, diagCount, diagSkip, diagSelMiss, diagError, diagTrace, schedulerTick, quoteMatchesBucket, executeHydrateHoldings, idleStatusText, browseEntries,
     };
   }
