@@ -1,7 +1,8 @@
 // ==UserScript==
 // @name         GD Gacha - Auto Opener (Points + Signed)
 // @namespace    http://tampermonkey.net/
-// @version      15.2.1
+// @version      15.2.2
+// v15.2.2: Hourly fix bundle from live v15.2.1 Copy Diag 03:08-03:52 ET (Dec 23 2026) - (1) DQS-v2 Sell path rewritten: the Collection action-bar Sell stays disabled while the site quotes the sale plan for the current picks, and v15.2.1 looked for it once, immediately (41x "action bar Sell button missing", 0/1200 sold); it now waits for the settled plan for exactly the picked copies (count + enabled Sell on two polls), reads buy-order routing only after the plan settles (rollback per row), sets each row's How to "Sell now" (never List), refuses any buy-order / List / Duplicates-mode plan, waits for the toolbar Sell menu to enable (4x "Collection Sell menu button missing") and lowers local holdings by every sold copy. (2) SBO: the Sell-list refresh visit no longer prints "+undefinedo"; the copy's points are priced at the live owned count; the sold copy leaves the local stack; a spent Sell-list quote is not reused; Sell-list vs paid quote drift is logged (Golden Future +241o list vs +150o paid). (3) Surplus drain: only page-1 unsearched listings are tried and a listing missing from the fresh filter read is dropped instead of reported as a tile miss.
 // v15.2.1: First hourly fix bundle from live v15.2.0 Copy Diag 00:12-01:02 ET (Dec 23 2026) - (1) SBO: the site's "Sell now for N?" confirm never names the card (title + "You get N" only), so "confirm names another card" refused 19/19 sales; identity is now verified on the open item window (h2 name, version, rarity) plus the item read, and the confirm must match the live price and payout exactly; same-name Sell tiles (Nemesis x3) are narrowed by card key. (2) Daily pack: the signed-in pack list leaves the Daily pack out once it was opened that UTC day; that is no longer a failure (recheck later, never a paid pack). (3) Auction picker: series-aware item keys and a search query without leading/trailing symbols ("-sirius-"); picker misses now log tile/copy/eligible counts. (4) DQS-v2 executor rewritten: waits for the debounced Collection search to render each card's row, uses the Collection's own search box, records every exit reason, skips locked / ambiguous rows, backs off after zero-copy batches, and clears its picks on any abort. (5) Points: "since day start" and the HUD Today row use the freshest live total (Collection read + buys/fills - sold-copy points since that read); the ET-midnight roll carries the live total as the new day start; Today shows +pts, pts/h and fill pts/orb.
 // v15.2.0: Live v15.1.0 deep-dive fixes + Daily claims + cap-guard surplus drain (Dec 22 2026) - (1) CRITICAL: live 22:07:27 ET the em-leg-std book probe ran while the page was on Market > Orders, browseEntries() took every 'table tbody tr' row and pressed its first button = the order row 'Cancel', cancelling Legendary Icon @ 2,300, E/M Legendary Full art @ 600 and E/M Legendary Holo @ 495 (cancelled 0 / interlock blocks 0, because an unarmed cancel always passed); the probe now route-guards before every click (only /market Exchange > Browse, never tab=orders), browseEntries only takes Browse tiles / Browse list rows and never an action button, and while the script is executing a step any order cancel without a verified cancel arm is blocked (David's own clicks still pass). (2) Browse has no 'Holo + Full art' Version filter (site options Any/Standard/Holo/Full art/Icon/Gold/Special/Vintage/Signed), so em-leg-ff probes read 9 wrong-version prints; multi-version buckets filter 'Full art' and match tiles by version, and mktSetFilters fails closed when a filter button is missing. (3) Competing standing top = the highest bid present on at least half of the sampled prints (a single-print targeted outlier no longer sets the bucket top); max single-print bid kept in Copy Diag. (4) An open, unfilled generic order buried under a competing top above the 1.35 pts/orb ceiling is cancelled (fresh book only, top > our price) so its orbs are freed; the bucket keeps a 10-14 min re-check for 6 h and re-places at #1 once the top is back under the ceiling. (5) Cap guard (regen >= 4,700, night 4,650, holds until <= 4,500) drains surplus = wallet - (price x remaining qty of every open buy order) - live auction bids, via ending-auction snipes and Exchange Buy now at >= 0.65 pts/orb, never touching orbs that back open orders. (6) Free Daily Orbs claim (header 'Claim · N' button) and free Daily pack open (Home carousel 'Daily', 'Open · Free' only) are automated; paid packs stay OFF for the script, and David's own manual pack opens are no longer blocked (the pack interlock only applies while the script is executing a step). (7) Today's pts/orb is the fill average (points credited to today's fills / buys divided by the orbs they cost); live 0.67/o came from a mid-day 17:10 ET day-start anchor divided into a full-day 16,688o spend (real fill avg 23,164 / 16,688 = 1.39/o). (8) Regen read from the site's wallet cap/pending, and the 15 s header scrape no longer resets non-regen orbs into regen. (9) Cap hits count cap-guard entries (not ticks); slot uptime resets when the slot count changes; dead micro-overflow code removed.
 // v15.1.0: Fill-rate upgrade + auction picker fix (Dec 22 2026) - (1) Auction Listing picker: v15.0.5 retried "auction flip Crescendo" every ~20 s, 275 times, with "exact tile not found in List a card picker" and 0 quarantines; the tile matcher is rewritten to tie tiles by identity (key, name, rarity, caption version, site item key) and stays fail-closed, and every failed listing quarantines that print 30 min -> 2 h -> 6 h plus a 3 min auction-list cooldown. (2) Open buy-order slots 4 -> 8. (3) Up to 2 open orders per bucket, wallet-bounded (balance must cover every committed open order plus the new one); duplicate cleanup cancels only the 3rd+ order of a spec. (4) Tier-2 buckets are probed automatically after Tier-1 books are fresh. (5) Highest-bid pricing: bid max(lowest qualifying real sale, competing standing top + 1), capped at floor(pts / 1.35); our own standing top is never outbid by us, and a 2nd order on a bucket where we hold the top matches our price. (6) Buckets with an active open order are re-probed every 10-14 min (12 min +/- jitter); inactive buckets keep 45 min.
@@ -25,7 +26,7 @@
   if (window.__gdOpenerRunning) return;
   window.__gdOpenerRunning = true;
 
-  const VERSION = '15.2.1';
+  const VERSION = '15.2.2';
   const HUD_ID = 'gdao-v15-hud';
   const SOURCE_URL = 'https://raw.githubusercontent.com/8htysix/k7q2-notes/main/main.user.js';
 
@@ -986,8 +987,12 @@
   const MKT_LIST_MAX_AGE = 20 * 60000;
   const MKT_MODS = ['foil', 'full-art', 'icon', 'golden'];
   // Exchange Browse list rows -> plain, unsigned listings whose item key and card agree (v14.6.15 mktParseItem rule).
-  function ingestMarketList(items, now) {
-    let n = 0;
+  // v15.2.2: each listing remembers the Browse page / search it was read on, and the last read's items are kept, so the drain
+  // only tries listings its own filter view can show (live 01:17-01:19 ET: 4 "listing tile not on the Browse page").
+  function ingestMarketList(items, now, url) {
+    let n = 0, page = 1, q = '';
+    try { const sp = new URL(String(url || ''), 'https://gachagd.com').searchParams; page = Number(sp.get('page')) || 1; q = String(sp.get('q') || '').trim(); } catch (_) {}
+    const seen = new Set();
     for (const it of items) {
       if (!it || it.kind !== 'plain' || !it.card || !(Number(it.from) > 0)) continue;
       const parts = String(it.item || '').split('|');
@@ -997,11 +1002,12 @@
       const mods = parts[2] ? parts[2].split('+') : [];
       if (mods.some((m) => !MKT_MODS.includes(m)) || new Set(mods).size !== mods.length) continue;
       if (decodeMods(c.modifiers ?? []).slice().sort().join('+') !== mods.slice().sort().join('+')) continue;
-      S.mkt.list.set(String(it.item), { item: String(it.item), key: parts[1], name: String(c.name || parts[1]), rarity: String(c.rarity), difficulty: String(c.difficulty || ''), mods: MKT_MODS.filter((m) => mods.includes(m)), from: Math.floor(Number(it.from)), at: now });
+      S.mkt.list.set(String(it.item), { item: String(it.item), key: parts[1], name: String(c.name || parts[1]), rarity: String(c.rarity), difficulty: String(c.difficulty || ''), mods: MKT_MODS.filter((m) => mods.includes(m)), from: Math.floor(Number(it.from)), page, q, at: now });
+      seen.add(String(it.item));
       n++;
     }
     if (S.mkt.list.size > 600) { const ks = Array.from(S.mkt.list.keys()); for (const k of ks.slice(0, ks.length - 600)) S.mkt.list.delete(k); }
-    S.mkt.at = now; S.mkt.n = n;
+    S.mkt.at = now; S.mkt.n = n; S.mkt.lastItems = seen; S.mkt.lastPage = page; S.mkt.lastQ = q;
   }
   function ingestPassiveJson(path, method, data, url) {
     if (!data || typeof data !== 'object') return;
@@ -1095,7 +1101,7 @@
       rollDayIfNeeded(now); S.day.dailyPacks = (Number(S.day.dailyPacks) || 0) + 1; saveDay();
     }
     // v15.2.0: Exchange Browse listings (GET /api/market -> { items: [...] }) for the cap-guard surplus drain.
-    if (path === '/api/market' && method === 'GET' && Array.isArray(data.items)) ingestMarketList(data.items, now);
+    if (path === '/api/market' && method === 'GET' && Array.isArray(data.items)) ingestMarketList(data.items, now, url);
   }
 
   // v15.0.2: Zorin network lock. v15.0.0/15.0.1 blocked EVERY POST whose JSON body mentioned Zorin's key/uid,
@@ -1635,6 +1641,7 @@
       const c = S.holdings.find((h) => plainItemKey(h) === it.item && String(h.key) === key && modComboStr(h.modifiers) === combo);
       if (!c || protectReason(c, now) || isZorin(c) || isZorin(it.card)) continue;
       if (isQuarantined('sbo:' + it.item, now)) continue;
+      if (S.sboSoldAt && S.sboSoldAt[it.item] >= S.sellable.at) continue;   // v15.2.2: this list quote predates our own sale of the item
       if ((Number(it.count) || 0) < 2) continue;
       const stackN = (S.holdingsByPrint.get(printGroupKey(c)) || {}).n || c.n;
       if (!(stackN >= 2)) continue; // duplicates only, keep >= 1
@@ -1904,7 +1911,8 @@
       const aucCands = selectAuctionListCandidates(now);
       if (aucCands.length) return { action: 'auc_list', cand: aucCands[0], why: 'auction flip ' + aucCands[0].card.name + ' (~+' + aucCands[0].netExpected + 'o)' };
       const sboCands = selectSboCandidates(now);
-      if (sboCands.length) return { action: 'sbo_sell', cand: sboCands[0], why: 'SBO ' + sboCands[0].card.name + ' (+' + sboCands[0].netBid + 'o)' };
+      // v15.2.2: a quote-refresh visit (no Sell-list read in 30 min) has no bid; v15.2.1 printed it as "SBO <card> (+undefinedo)".
+      if (sboCands.length) { const sc = sboCands[0]; return { action: 'sbo_sell', cand: sc, why: sc.probe ? 'SBO quotes: reading the Sell list (buy-order quotes older than 30 min)' : 'SBO ' + sc.card.name + ' (+' + Math.round(sc.netBid) + 'o)' }; }
       const dqsCands = selectDqsCandidates(now);
       if (dqsCands.length) return { action: 'dqs_sell', cands: dqsCands.slice(0, 12), why: 'DQS-v2 ' + dqsCands.length + ' cands (best ' + dqsCands[0].lossPerOrb.toFixed(2) + '/o)' };
     }
@@ -2170,14 +2178,17 @@
     return m ? Number(m[2].replace(/,/g, '')) : 0;
   }
 
-  async function dqsStepRowSafely(rowEl, targetQty, actionBarEl, cardId) {
+  // v15.2.2: steps one picked row on the live (re-rendered) list. With the market on, the site prices the picks
+  // asynchronously (SellSheet sale plan: 300 ms debounce + server quote) and keeps the action-bar Sell disabled until it is
+  // ready, so buy-order routing is read only after dqsWaitPlan says the plan for exactly these picks has settled. v15.2.1 read
+  // it 120-260 ms after each click (always the previous plan). The row's "How" is forced to "Sell now" before stepping: list
+  // view defaults listFirst rows to "List", which would list the copy on the market instead of quick-selling it.
+  async function dqsStepRowSafely(rowEl, targetQty, actionBarEl, cardId, pickedBefore) {
     if (!rowEl || targetQty <= 0) return { stepped: 0, aborted: false, why: 'invalid' };
     if (rowHasBuyOrderBadge(rowEl)) {
       quarantine('dqs:' + cardId, 6 * 3600000);
       return { stepped: 0, aborted: false, skippedBo: true, why: 'Buy order badge pre-skip' };
     }
-    // v15.2.1: the Collection list re-renders its rows after every pick, so the row and its stepper buttons are re-found
-    // on the live list before each press (the old references are detached and could never be pressed again).
     const cbLabel = (() => { const cb = rowEl.querySelector('[role="checkbox"][aria-label]'); return cb ? String(cb.getAttribute('aria-label')) : ''; })();
     const liveRow = () => {
       if (rowEl.isConnected) return rowEl;
@@ -2186,36 +2197,50 @@
       const hits = table ? $$('[role="row"]', table).filter((r) => { const cb = r.querySelector('[role="checkbox"][aria-label]'); return !!cb && String(cb.getAttribute('aria-label')) === cbLabel; }) : [];
       return hits.length === 1 ? hits[0] : null;
     };
-    const plusOf = (r) => r && (byText(r, 'button', /^(\+|More)$/i) || r.querySelector('button[aria-label*="More"], button[aria-label*="Add"]'));
-    const minusOf = (r) => r && (byText(r, 'button', /^(-|−|Fewer)$/i) || r.querySelector('button[aria-label*="Fewer"], button[aria-label*="Remove"]'));
+    const plusOf = (r) => r && (r.querySelector('button[aria-label="More"]') || byText(r, 'button', /^\+$/));
+    const minusOf = (r) => r && (r.querySelector('button[aria-label="Fewer"]') || byText(r, 'button', /^(-|\u2212)$/));
     if (!plusOf(rowEl)) return { stepped: 0, aborted: false, why: 'no stepper +' };
+    const hasBar = () => !!dqsActionBar();
+    const base = Number(pickedBefore) || 0;
+    const boNow = () => readActionBarBuyOrderCount(hasBar() ? dqsActionBar() : actionBarEl);
+    let boBefore = boNow();
+    if (hasBar()) {
+      const st0 = await dqsWaitPlan(base, DQS_PLAN_WAIT_MS);
+      if (!st0) return { stepped: 0, aborted: true, why: 'sale plan not settled before picking' };
+      boBefore = st0.bo;
+    }
+    const how = await dqsSetRowSellNow(liveRow);
+    if (!how.ok) return { stepped: 0, aborted: false, skippedList: true, why: how.why };
 
-    const boBefore = readActionBarBuyOrderCount(actionBarEl);
     let stepped = 0;
     for (let s = 0; s < targetQty; s++) {
-      const curRow = liveRow();
-      const plusBtn = plusOf(curRow);
+      const plusBtn = plusOf(liveRow());
       if (!plusBtn || plusBtn.disabled) break;
       if (!(await hpress(plusBtn))) break;
       stepped++;
       await sleep(cfg.humanPace ? rnd(120, 260) : 10);
-      const boAfter = readActionBarBuyOrderCount(actionBarEl);
-      if (boAfter > boBefore) {
-        quarantine('dqs:' + cardId, 6 * 3600000);
-        const minusBtn = minusOf(liveRow());
-        if (minusBtn && !minusBtn.disabled) {
-          const undone = await hpress(minusBtn);
-          if (undone) stepped--;
-          await sleep(cfg.humanPace ? rnd(120, 240) : 10);
-          if (!undone || readActionBarBuyOrderCount(actionBarEl) > boBefore) {
-            return { stepped, aborted: true, why: 'rollback failed — fail-closed abort' };
-          }
-          return { stepped, aborted: false, skippedBo: true, why: 'post-step BO rollback' };
-        }
-        return { stepped, aborted: true, why: 'BO increased and no Fewer button — fail-closed abort' };
-      }
     }
-    return { stepped, aborted: false, why: 'ok' };
+    if (stepped === 0) return { stepped: 0, aborted: false, why: 'stepper + did not take' };
+    let boAfter;
+    if (hasBar()) {
+      const st = await dqsWaitPlan(base + stepped, DQS_PLAN_WAIT_MS);
+      if (!st) return { stepped, aborted: true, why: 'sale plan did not settle after picking' };
+      boAfter = st.bo;
+      if (st.listed > 0) return { stepped, aborted: true, why: 'picked copies would be listed on the market' };
+    } else boAfter = boNow();
+    if (!(boAfter > boBefore)) return { stepped, aborted: false, why: 'ok' };
+    // Copies routed to a buy order: step this row back to where it was, then prove the routing is gone.
+    quarantine('dqs:' + cardId, 6 * 3600000);
+    for (let s = stepped; s > 0; s--) {
+      const minusBtn = minusOf(liveRow());
+      if (!minusBtn || minusBtn.disabled || !(await hpress(minusBtn))) return { stepped: s, aborted: true, why: 'rollback failed — fail-closed abort' };
+      await sleep(cfg.humanPace ? rnd(120, 240) : 10);
+    }
+    if (hasBar()) {
+      const st = await dqsWaitPlan(base, DQS_PLAN_WAIT_MS);
+      if (!st || st.bo > boBefore) return { stepped: 0, aborted: true, why: 'rollback failed — fail-closed abort' };
+    } else if (boNow() > boBefore) return { stepped: 0, aborted: true, why: 'rollback failed — fail-closed abort' };
+    return { stepped: 0, aborted: false, skippedBo: true, why: 'post-step BO rollback' };
   }
 
   // ── v15 live-DOM helpers modeled on v14.6.15's verified flows (Exchange → Buy → By rarity / By card) ──
@@ -3228,7 +3253,10 @@
       if (!sale || !(Number(sale.net) > 0)) { note('no live buy-order sale quote'); await closeMktDialogs(); return false; }
       const expectNet = Number(sale.net);
       const rRate = activeReinvestRate();
-      const loss = marginalCopyPts(cand.card, stackN);
+      // v15.2.2: the copy given up is priced at the live owned count from the item read; the local stack is not lowered
+      // between Collection reads, so back-to-back sales of one print (live: Golden Future 03:08 + 03:09) under-priced the loss.
+      const liveHave = Number(mine && mine.have);
+      const loss = marginalCopyPts(cand.card, Number.isFinite(liveHave) && liveHave >= 2 ? Math.min(stackN, liveHave) : stackN);
       if (!(expectNet > cand.qs) || !(loss / expectNet <= Math.max(0.45, rRate - 0.25))) { note('live payout no longer profitable'); await closeMktDialogs(); return false; }
 
       // v15.2.1: the card's identity is verified on the open item window (site Market Hn drawer: <h2>name</h2> +
@@ -3261,7 +3289,13 @@
           S.day.sboOrbs += amt;
           S.day.sboLoss += loss;
           saveDay();
-          log('SBO sold ' + cand.card.name + ' (+' + amt + 'o)');
+          // v15.2.2: the sold copy leaves the local stack, the item's Sell-list quote is spent, and a quote that moved between
+          // the Sell list and the item window is logged (live: Golden Future list +241o, live quote / paid +150o).
+          S.sboSoldAt = S.sboSoldAt || {}; S.sboSoldAt[cand.itemKey] = Date.now();
+          if (cand.card.uid) forgetSoldCopies([cand.card.uid], []);
+          const listNet = Math.round(Number(cand.netBid) || 0);
+          if (listNet > 0 && Math.abs(listNet - amt) > Math.max(5, listNet * 0.05)) { diagCount('sbo', 'quoteDrift'); diagTrace('sbo', cand.card.name + ': Sell-list quote +' + listNet + 'o, item-window quote +' + expectNet + 'o, paid +' + amt + 'o'); }
+          log('SBO sold ' + cand.card.name + ' (+' + amt + 'o' + (listNet > 0 && listNet !== amt ? '; Sell-list quote +' + listNet + 'o' : '') + ')');
           return true;
         }
         note(answered ? 'sell refused' : 'no answer');
@@ -3786,6 +3820,7 @@
     for (const l of S.mkt.list.values()) {
       if (!l || now - l.at > MKT_LIST_MAX_AGE || !(l.from > 0) || l.from > sur) continue;
       if (isQuarantined('drain:' + l.item, now)) continue;
+      if ((Number(l.page) || 1) > 1 || l.q) continue;   // the buy reopens page 1 of the unsearched filter view only
       const card = { key: l.key, rarity: l.rarity, modifiers: l.mods };
       if (isZorin(card)) continue;
       const owned = (S.holdingsByPrint.get(printGroupKey(card))?.n) || 0;
@@ -3861,8 +3896,16 @@
       const combo = c.mods.join('+');
       const verLbl = BROWSE_VER_LABEL[combo];
       if (verLbl === undefined) return fail('no Browse filter for version ' + combo);
+      const tf = S.mkt.at;
       if (!(await mktSetFilters(c.rarity, verLbl, 'Any'))) return fail('Browse filter ' + c.rarity + ' / ' + verLbl + ' unavailable');
-      await pace(700, 1200);
+      // A changed filter reloads the list (one read per filter step): wait for the reads to stop, then require the listing
+      // in the final page-1 read; a listing that sold or sits on a later page is dropped instead of hunted for as a tile.
+      await waitFor(() => S.mkt.at > tf, 3000);
+      for (let k = 0, a1 = -1; k < 8 && a1 !== S.mkt.at; k++) { a1 = S.mkt.at; await pace(700, 1200); }
+      if (S.mkt.lastItems && (S.mkt.lastPage || 1) === 1 && !S.mkt.lastQ && !S.mkt.lastItems.has(String(c.item))) {
+        S.mkt.list.delete(String(c.item));
+        return fail('listing gone from the current Browse read (sold or on a later page)');
+      }
       const tileFor = () => $$('main button article[data-key]').find((art) => !art.closest('[role="dialog"]') && !art.closest('#' + HUD_ID)
         && art.dataset.key === String(c.key) && (!art.dataset.rarity || art.dataset.rarity === c.rarity) && sameMods(tileMods(art), c.mods));
       const tile = await waitFor(() => (onExchangeBrowse() ? tileFor() : null), 6000);
@@ -3963,14 +4006,20 @@
     return { ok: true, why: 'plain quick-sell confirm' };
   }
 
-  // ── DQS-v2 executor (v15.2.1 rewrite) ──
-  // Live v15.2.0 (00:13-00:24 ET): 9 batches picked nothing and logged nothing. The rows were read 400-750 ms after typing
-  // while the Collection search commits 220 ms after the last key and then reloads from the server, the first search box on
-  // the page was used, and every early exit returned silently. Site Collection (verify on live): Sell [aria-label=Sell] ->
-  // "Sell custom" (never "Sell duplicates") -> picking list (role=table, rows role=row; unlocked rows carry
-  // button[role=checkbox][aria-label="<name> <version>"], locked rows show the lock text instead) -> action bar
-  // "Sell N for X" -> confirm "Sell N cards for X?".
+  // ── DQS-v2 executor (v15.2.2 rewrite of the Sell path) ──
+  // Site Collection (Collection-CcsJVwQy / SellSheet-dUKQ2lLx bundles): toolbar Sell menu (Un: button[aria-label=Sell], disabled
+  // until the collection prints load) -> "Sell custom" (never "Sell duplicates") -> picking list (role=table, rows role=row;
+  // unlocked rows carry button[role=checkbox][aria-label="<name> <version>"], a Fewer/More stepper and a How group
+  // "Sell now"/"List"; locked rows show the lock text) -> action bar "_actionbar_": "<N> cards" | "X to buy orders · Y quick
+  // sold · List Z" | Select page / Duplicates / Clear / "Sell N for X" -> confirm "Sell N cards for X?".
+  // Live v15.2.1 (03:16-03:52 ET): 45 batches picked 11-12 copies and then stopped: the action-bar Sell is disabled until the
+  // sale plan for the current picks is quoted (ready = plan for these picks + every List row priced), and v15.2.1 looked for
+  // an enabled button once, immediately (41x "action bar Sell button missing"); the toolbar Sell menu was likewise taken
+  // while still disabled during the prints load (4x "Collection Sell menu button missing").
   const DQS_ROW_WAIT_MS = 6000;
+  const DQS_PLAN_WAIT_MS = 12000;
+  const DQS_SELL_WAIT_MS = 20000;
+  const DQS_MENU_WAIT_MS = 10000;
   function dqsCollectionSearch() {
     return $$('input[type="search"]').find((i) => !i.closest('#' + HUD_ID) && shown(i)
       && /search your collection|search by level/i.test((i.getAttribute('placeholder') || '') + ' ' + (i.getAttribute('aria-label') || ''))) || null;
@@ -4042,6 +4091,70 @@
     }
   }
 
+
+  function dqsSellMenuTrigger() {
+    return $$('button[aria-label="Sell"]').find((b) => !b.closest('#' + HUD_ID) && !b.closest('[class*="_actionbar_"]')
+      && !b.closest('[role="dialog"], [role="alertdialog"], [role="table"], [role="menu"]') && shown(b) && /^Sell$/i.test(txt(b).trim())) || null;
+  }
+  // The action-bar Sell ("Sell N for X" with the market on, "Sell for X" without). Never "to buy orders" / Duplicates / Trade.
+  function dqsActionSellBtn(bar) {
+    if (!bar) return null;
+    return $$('button', bar).find((b) => { const t = txt(b); return /^Sell\s+(?:[\d,]+\s+)?for\b/i.test(t) && !/buy orders?|trade|duplicates/i.test(t) && !BANNED_CONTROL_RE.test(t); }) || null;
+  }
+  function dqsBarState() {
+    const bar = dqsActionBar();
+    if (!bar) return null;
+    const t = dqsDomText(bar);
+    const btn = dqsActionSellBtn(bar);
+    const bm = btn ? /^Sell\s+([\d,]+)\s+for\b/i.exec(txt(btn)) : null;
+    const btnCopies = bm ? numOf(bm[1]) : NaN;
+    const sum = bar.querySelector('[class*="_sum_"] b');
+    const sm = sum ? /([\d,]+)\s+cards?\b/i.exec(txt(sum)) : null;
+    const copies = sm ? numOf(sm[1]) : btnCopies;
+    const bo = /(^|\D)(\d[\d,]*)\s+to\s+buy\s+orders?\b/i.exec(t);
+    const lm = /(?:^|\s)List\s+([\d,]+)\b/.exec(t);
+    const dup = $$('button', bar).find((b) => /^Duplicates$/i.test(txt(b)));
+    const dupOn = !!dup && (dup.getAttribute('aria-pressed') === 'true' || /(^|\s)_?(selected|on)(_|\s|$)/.test(String(dup.className || '')));
+    return { bar, btn, ready: !!btn && !btn.disabled, copies, btnCopies, bo: bo ? numOf(bo[2]) : 0, listed: lm ? numOf(lm[1]) : 0, dupOn, text: t };
+  }
+  function dqsBarSummary(st) {
+    if (!st) return 'no action bar';
+    return 'bar ' + (Number.isFinite(st.copies) ? st.copies : '?') + ' cards, Sell ' + (st.btn ? (st.btn.disabled ? 'disabled' : 'enabled') + ' "' + txt(st.btn).slice(0, 40) + '"' : 'not found') + ', ' + st.bo + ' to buy orders, list ' + st.listed;
+  }
+  // Waits until the action bar counts exactly expect picked copies and (expect > 0) its Sell is enabled with the same
+  // settled text on two polls in a row: the site disables Sell while the plan for the current picks is being quoted.
+  async function dqsWaitPlan(expect, timeoutMs) {
+    const t0 = Date.now();
+    let prev = null;
+    while (Date.now() - t0 < timeoutMs) {
+      const st = dqsBarState();
+      if (st && st.copies === expect && (expect === 0 || (st.ready && (!Number.isFinite(st.btnCopies) || st.btnCopies === expect)))) {
+        if (prev !== null && prev === st.text) return st;
+        prev = st.text;
+      } else prev = null;
+      await sleep(cfg.humanPace ? rnd(220, 340) : 40);
+    }
+    return null;
+  }
+  // Row "How" -> "Sell now" (never "List"). Rows without a How group (market off) quick-sell already.
+  async function dqsSetRowSellNow(liveRow) {
+    const how = () => {
+      const r = liveRow();
+      const g = r && r.querySelector('[role="group"][aria-label="How"]');
+      if (!g) return null;
+      const bs = $$('button', g);
+      return { now: bs.find((b) => /^Sell now$/i.test(txt(b))) || null, list: bs.find((b) => /^List$/i.test(txt(b))) || null };
+    };
+    const isNow = (h) => !!h && !!h.now && pressed(h.now) && !(h.list && pressed(h.list));
+    const h0 = how();
+    if (!h0) return { ok: true, why: 'no How picker' };
+    if (isNow(h0)) return { ok: true, why: 'already Sell now' };
+    if (!h0.now) return { ok: false, why: 'How has no Sell now option' };
+    if (!(await hpress(h0.now))) return { ok: false, why: 'How Sell now press failed' };
+    const h1 = await waitFor(() => { const h = how(); return isNow(h) ? h : null; }, 3000);
+    return h1 ? { ok: true, why: 'How set to Sell now' } : { ok: false, why: 'row stays on List' };
+  }
+
   async function executeDqsBatch(cands) {
     if (!Array.isArray(cands) || !cands.length) return false;
     let searchInp = null, picking = false;
@@ -4052,10 +4165,13 @@
       return false;
     };
     if (!(await goCollection())) return bail('Collection page did not open', true);
-    const sellBtn = $$('button[aria-label="Sell"]').find((b) => !b.closest('#' + HUD_ID) && shown(b) && !b.disabled)
-      || byText(document, 'button', /^Sell$/i);
-    if (!sellBtn || isTradeInControl(sellBtn) || !(await hpress(sellBtn))) return bail('Collection Sell menu button missing', true);
-    const customOpt = await waitFor(() => $$('button, [role="menuitem"], [role="option"]').find((b) => !b.closest('#' + HUD_ID) && shown(b)
+    const trig = await waitFor(() => { const b = dqsSellMenuTrigger(); return b && !b.disabled ? b : null; }, DQS_MENU_WAIT_MS);
+    if (!trig) {
+      const t = dqsSellMenuTrigger();
+      return bail(t ? 'Collection Sell menu stayed disabled (collection still loading)' : 'Collection Sell menu button missing', !t);
+    }
+    if (isTradeInControl(trig) || !(await hpress(trig))) return bail('Collection Sell menu press failed');
+    const customOpt = await waitFor(() => $$('button, [role="menuitem"], [role="option"]').find((b) => !b.closest('#' + HUD_ID) && shown(b) && !b.disabled
       && /^Sell custom/i.test(txt(b)) && !/duplicates|trade/i.test(txt(b))), 4000);
     if (!customOpt || BANNED_CONTROL_RE.test(txt(customOpt)) || !(await hpress(customOpt))) return bail('"Sell custom" option missing', true);
     picking = true;
@@ -4063,12 +4179,14 @@
     if (!table) return bail('picking list did not open', true);
     searchInp = await waitFor(() => dqsCollectionSearch(), 4000);
     if (!searchInp) return bail('Collection search box missing', true);
+    { const st0 = dqsBarState(); if (st0 && st0.dupOn) return bail('Duplicates mode is on in the action bar'); }
 
     const allowedUids = new Set();
     const allowedKeys = new Set();
+    const pickedCards = [];
     let totalStepped = 0, totalOrbs = 0, totalLoss = 0;
     let dqsLastInBatch = 0, dqsDupeInBatch = 0;
-    const miss = { notFound: [], ambiguous: 0, locked: 0, protected: 0, bo: 0 };
+    const miss = { notFound: [], ambiguous: 0, locked: 0, protected: 0, bo: 0, list: 0 };
     for (let i = 0; i < cands.length; i++) {
       const item = cands[i];
       if (protectReason(item.card) || isZorin(item.card)) { miss.protected++; continue; }
@@ -4078,14 +4196,16 @@
       if (rowsM.length > 1) { miss.ambiguous++; continue; }
       const row = rowsM[0];
       if (dqsRowLocked(row)) { miss.locked++; quarantine('dqs:' + item.card.key + ':' + modComboStr(item.card.modifiers), 6 * 3600000); continue; }
-      const stepRes = await dqsStepRowSafely(row, item.qty, dqsActionBar() || document.body, item.card.key + ':' + modComboStr(item.card.modifiers));
+      const cardId = item.card.key + ':' + modComboStr(item.card.modifiers);
+      const stepRes = await dqsStepRowSafely(row, item.qty, dqsActionBar() || document.body, cardId, totalStepped);
       if (stepRes.aborted) {
         S.obs.dqsAbort++;
         S.obs.abortReasons[stepRes.why] = (S.obs.abortReasons[stepRes.why] || 0) + 1;
         saveObs();
-        return bail('abort: ' + stepRes.why, DIAG_SEL_MISS_RE.test(String(stepRes.why)));
+        return bail('abort: ' + stepRes.why + ' (' + dqsBarSummary(dqsBarState()) + ')', DIAG_SEL_MISS_RE.test(String(stepRes.why)));
       }
       if (stepRes.skippedBo) miss.bo++;
+      if (stepRes.skippedList) { miss.list++; quarantine('dqs:' + cardId, 6 * 3600000); }
       if (stepRes.stepped > 0) {
         totalStepped += stepRes.stepped;
         { const stN = (S.holdingsByPrint.get(printGroupKey(item.card))?.n) || item.card.n || item.qty;
@@ -4095,23 +4215,34 @@
         totalLoss += (item.totalLoss / item.qty) * stepRes.stepped;
         if (!String(item.card.uid || '').startsWith('h:')) allowedUids.add(item.card.uid);
         allowedKeys.add(item.card.key);
+        pickedCards.push({ card: item.card, n: stepRes.stepped });
       }
     }
     // A card whose row never appeared is quarantined only when other rows did appear (the page itself worked).
     const anyRow = cands.length - miss.notFound.length - miss.protected > 0;
     if (anyRow) for (const it of miss.notFound) quarantine('dqs:' + it.card.key + ':' + modComboStr(it.card.modifiers), 6 * 3600000);
-    const missTxt = 'picked ' + totalStepped + ' | not found ' + miss.notFound.length + ', ambiguous ' + miss.ambiguous + ', locked ' + miss.locked + ', buy-order rows ' + miss.bo + ', protected ' + miss.protected;
+    const missTxt = 'picked ' + totalStepped + ' | not found ' + miss.notFound.length + ', ambiguous ' + miss.ambiguous + ', locked ' + miss.locked + ', buy-order rows ' + miss.bo + ', list-only rows ' + miss.list + ', protected ' + miss.protected;
     if (totalStepped === 0) { dqsZeroBackoff(missTxt); return bail('no copies picked (' + missTxt + ')', !anyRow); }
     diagTrace('dqs', missTxt);
+
+    // The site enables Sell only once the plan for exactly these picks is quoted; wait for it instead of reading it once.
+    const st = await dqsWaitPlan(totalStepped, DQS_SELL_WAIT_MS);
+    if (!st) {
+      const cur = dqsBarState();
+      const noBtn = !cur || !cur.btn;
+      return bail((noBtn ? 'action bar Sell button missing' : 'action bar Sell stayed disabled') + ' (' + dqsBarSummary(cur) + ')', noBtn);
+    }
+    if (st.dupOn) return bail('Duplicates mode is on in the action bar');
+    if (st.bo > 0) return bail(st.bo + ' picked copies would go to buy orders');
+    if (st.listed > 0) return bail(st.listed + ' picked copies would be listed on the market');
 
     S.sellArm = {
       until: Date.now() + 15000, maxCopies: totalStepped,
       allowedUids, allowedKeys, quickOnly: true,
     };
     try {
-      const bar = dqsActionBar();
-      const actionSell = bar && $$('button', bar).find((b) => /^Sell\s+([\d,]+\s+)?for\b/i.test(txt(b)) && !/buy orders?|trade/i.test(txt(b)) && !b.disabled);
-      if (!actionSell || BANNED_CONTROL_RE.test(txt(actionSell))) return bail('action bar Sell button missing', true);
+      const actionSell = dqsActionSellBtn(dqsActionBar());
+      if (!actionSell || actionSell.disabled || txt(actionSell) !== txt(st.btn)) return bail('action bar Sell changed before the press (' + dqsBarSummary(dqsBarState()) + ')');
       if (!(await hpress(actionSell))) return bail('action bar Sell press failed');
       const confirmBtn = await waitFor(() => {
         const b = byText(document, '[role="alertdialog"] button, [role="dialog"] button', /^Sell(\s+[\d,]+)?$/i);
@@ -4137,7 +4268,10 @@
       diagCount('dqs', 'sessions'); diagCount('dqs', 'lastCopiesSold', dqsLastInBatch); diagCount('dqs', 'dupeCopiesSold', dqsDupeInBatch);
       diagCount('dqs', 'orbsRecovered', totalOrbs); diagCount('dqs', 'ptsSpent', totalLoss);
       diagTrace('dqs', 'sold ' + totalStepped + ' copies (' + dqsLastInBatch + ' last) +' + totalOrbs + 'o -' + Math.round(totalLoss) + ' pts');
-      forgetSoldCopies(Array.from(allowedUids), Array.from(allowedKeys));
+      // Every sold copy leaves the local holdings now (v15.2.1 removed one copy per card however many were sold).
+      for (const pc of pickedCards) pc.card.n = Math.max(0, (Number(pc.card.n) || 0) - pc.n);
+      for (let k = S.holdings.length - 1; k >= 0; k--) if (!(S.holdings[k].n > 0)) S.holdings.splice(k, 1);
+      forgetSoldCopies([], []);
       saveDay(); saveObs();
       log('DQS-v2 sold ' + totalStepped + ' copies (+' + totalOrbs + 'o, -' + Math.round(totalLoss) + ' pts)');
       if (searchInp && searchInp.isConnected && searchInp.value) setInputVal(searchInp, '');
@@ -4643,7 +4777,7 @@
     if (a === 'probe_book') { const m = /for (\S+)/.exec(why); return 'Checking ' + (m ? hudBucketName(m[1]) : 'market') + ' book'; }
     if (a === 'auc_snipe') { const m = /^snipe (.+) @ (\d+)o/.exec(why); return 'Bidding on auction' + (m ? ': ' + m[1] + ' at ' + Number(m[2]).toLocaleString('en-US') + ' orbs' : ''); }
     if (a === 'auc_list') { const m = /^auction flip (.+) \(/.exec(why); return 'Listing an auction' + (m ? ': ' + m[1] : ''); }
-    if (a === 'sbo_sell') { const m = /^SBO (.+) \(/.exec(why); return 'Selling to a buy order' + (m ? ': ' + m[1] : ''); }
+    if (a === 'sbo_sell') { if (/^SBO quotes:/.test(why)) return 'Reading buy-order quotes (Sell list)'; const m = /^SBO (.+) \(/.exec(why); return 'Selling to a buy order' + (m ? ': ' + m[1] : ''); }
     if (a === 'dqs_sell') { const m = /(\d+) cands/.exec(why); return 'Quick-selling spare duplicates' + (m ? ' (' + m[1] + ' candidates)' : ''); }
     if (a === 'cap_guard') return 'Near the 5,000 orb cap: spending before overflow';
     if (a === 'wait' || a === 'idle' || a === 'init') {
