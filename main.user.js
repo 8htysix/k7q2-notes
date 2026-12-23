@@ -1,7 +1,8 @@
 // ==UserScript==
 // @name         GD Gacha - Auto Opener (Points + Signed)
 // @namespace    http://tampermonkey.net/
-// @version      15.2.2
+// @version      15.2.3
+// v15.2.3: Hourly fix bundle from live v15.2.2 Copy Diag 05:02-05:53 ET (Dec 23 2026) - (1) Surplus drain: live 05:29-05:31 and 05:43-05:44 ET 11 Buy now tries failed "listing gone from the current Browse read", but all 11 (legendary Standard, Hard/Insane, 300-375o, 0.71/o) were still listed: the book probe read them on page 1 of the Hard & Insane set view (sort sold), the listing cache kept only page / search, and the buy always reopened the Any-set view (714 listings, 12 pages) where they sit past page 1. Each listing now keeps the full Browse view it was read on (rarity / version / set / sort, page, search), only listings whose view the buy can reopen are drain candidates, and the buy reopens that exact view (filters + Sort) and requires the listing in that view's page-1 read (a different view is a Browse view mismatch, never a 'gone' drop). (2) Header-scrape regen model keeps whole orbs (Cap Guard printed regen 4784.695666666659).
 // v15.2.2: Hourly fix bundle from live v15.2.1 Copy Diag 03:08-03:52 ET (Dec 23 2026) - (1) DQS-v2 Sell path rewritten: the Collection action-bar Sell stays disabled while the site quotes the sale plan for the current picks, and v15.2.1 looked for it once, immediately (41x "action bar Sell button missing", 0/1200 sold); it now waits for the settled plan for exactly the picked copies (count + enabled Sell on two polls), reads buy-order routing only after the plan settles (rollback per row), sets each row's How to "Sell now" (never List), refuses any buy-order / List / Duplicates-mode plan, waits for the toolbar Sell menu to enable (4x "Collection Sell menu button missing") and lowers local holdings by every sold copy. (2) SBO: the Sell-list refresh visit no longer prints "+undefinedo"; the copy's points are priced at the live owned count; the sold copy leaves the local stack; a spent Sell-list quote is not reused; Sell-list vs paid quote drift is logged (Golden Future +241o list vs +150o paid). (3) Surplus drain: only page-1 unsearched listings are tried and a listing missing from the fresh filter read is dropped instead of reported as a tile miss.
 // v15.2.1: First hourly fix bundle from live v15.2.0 Copy Diag 00:12-01:02 ET (Dec 23 2026) - (1) SBO: the site's "Sell now for N?" confirm never names the card (title + "You get N" only), so "confirm names another card" refused 19/19 sales; identity is now verified on the open item window (h2 name, version, rarity) plus the item read, and the confirm must match the live price and payout exactly; same-name Sell tiles (Nemesis x3) are narrowed by card key. (2) Daily pack: the signed-in pack list leaves the Daily pack out once it was opened that UTC day; that is no longer a failure (recheck later, never a paid pack). (3) Auction picker: series-aware item keys and a search query without leading/trailing symbols ("-sirius-"); picker misses now log tile/copy/eligible counts. (4) DQS-v2 executor rewritten: waits for the debounced Collection search to render each card's row, uses the Collection's own search box, records every exit reason, skips locked / ambiguous rows, backs off after zero-copy batches, and clears its picks on any abort. (5) Points: "since day start" and the HUD Today row use the freshest live total (Collection read + buys/fills - sold-copy points since that read); the ET-midnight roll carries the live total as the new day start; Today shows +pts, pts/h and fill pts/orb.
 // v15.2.0: Live v15.1.0 deep-dive fixes + Daily claims + cap-guard surplus drain (Dec 22 2026) - (1) CRITICAL: live 22:07:27 ET the em-leg-std book probe ran while the page was on Market > Orders, browseEntries() took every 'table tbody tr' row and pressed its first button = the order row 'Cancel', cancelling Legendary Icon @ 2,300, E/M Legendary Full art @ 600 and E/M Legendary Holo @ 495 (cancelled 0 / interlock blocks 0, because an unarmed cancel always passed); the probe now route-guards before every click (only /market Exchange > Browse, never tab=orders), browseEntries only takes Browse tiles / Browse list rows and never an action button, and while the script is executing a step any order cancel without a verified cancel arm is blocked (David's own clicks still pass). (2) Browse has no 'Holo + Full art' Version filter (site options Any/Standard/Holo/Full art/Icon/Gold/Special/Vintage/Signed), so em-leg-ff probes read 9 wrong-version prints; multi-version buckets filter 'Full art' and match tiles by version, and mktSetFilters fails closed when a filter button is missing. (3) Competing standing top = the highest bid present on at least half of the sampled prints (a single-print targeted outlier no longer sets the bucket top); max single-print bid kept in Copy Diag. (4) An open, unfilled generic order buried under a competing top above the 1.35 pts/orb ceiling is cancelled (fresh book only, top > our price) so its orbs are freed; the bucket keeps a 10-14 min re-check for 6 h and re-places at #1 once the top is back under the ceiling. (5) Cap guard (regen >= 4,700, night 4,650, holds until <= 4,500) drains surplus = wallet - (price x remaining qty of every open buy order) - live auction bids, via ending-auction snipes and Exchange Buy now at >= 0.65 pts/orb, never touching orbs that back open orders. (6) Free Daily Orbs claim (header 'Claim · N' button) and free Daily pack open (Home carousel 'Daily', 'Open · Free' only) are automated; paid packs stay OFF for the script, and David's own manual pack opens are no longer blocked (the pack interlock only applies while the script is executing a step). (7) Today's pts/orb is the fill average (points credited to today's fills / buys divided by the orbs they cost); live 0.67/o came from a mid-day 17:10 ET day-start anchor divided into a full-day 16,688o spend (real fill avg 23,164 / 16,688 = 1.39/o). (8) Regen read from the site's wallet cap/pending, and the 15 s header scrape no longer resets non-regen orbs into regen. (9) Cap hits count cap-guard entries (not ticks); slot uptime resets when the slot count changes; dead micro-overflow code removed.
@@ -26,7 +27,7 @@
   if (window.__gdOpenerRunning) return;
   window.__gdOpenerRunning = true;
 
-  const VERSION = '15.2.2';
+  const VERSION = '15.2.3';
   const HUD_ID = 'gdao-v15-hud';
   const SOURCE_URL = 'https://raw.githubusercontent.com/8htysix/k7q2-notes/main/main.user.js';
 
@@ -963,7 +964,7 @@
         if (d > 0) { const maxRegen = rate * Math.max(0, now - t.at) / 3600000 + 3; if (d > maxRegen) t.non += d - maxRegen; }
         else if (d < 0) t.non = Math.max(0, t.non + d);
       }
-      t.non = Math.max(0, Math.min(t.non, bal));
+      t.non = Math.max(0, Math.min(Math.round(t.non), bal));
       regen = Math.max(0, bal - t.non);
     }
     t.bal = bal; t.at = now;
@@ -987,11 +988,19 @@
   const MKT_LIST_MAX_AGE = 20 * 60000;
   const MKT_MODS = ['foil', 'full-art', 'icon', 'golden'];
   // Exchange Browse list rows -> plain, unsigned listings whose item key and card agree (v14.6.15 mktParseItem rule).
-  // v15.2.2: each listing remembers the Browse page / search it was read on, and the last read's items are kept, so the drain
-  // only tries listings its own filter view can show (live 01:17-01:19 ET: 4 "listing tile not on the Browse page").
+  // v15.2.3: each listing remembers the whole Browse view it was read on (GET /api/market?q=&rarity=&version=&set=&sort=&page=),
+  // and the last read's view + items are kept, so the drain buy reopens that exact view (live 05:29 ET: probe reads on the
+  // Hard & Insane set view were bought through the Any-set view, where they sit past page 1). No URL = unknown view.
+  function mktViewOf(url) {
+    if (!url) return null;
+    try {
+      const sp = new URL(String(url), 'https://gachagd.com').searchParams;
+      return { page: Number(sp.get('page')) || 1, q: String(sp.get('q') || '').trim(), rarity: String(sp.get('rarity') || ''), version: String(sp.get('version') || 'any'), set: String(sp.get('set') || 'any'), sort: String(sp.get('sort') || '') };
+    } catch (_) { return null; }
+  }
   function ingestMarketList(items, now, url) {
-    let n = 0, page = 1, q = '';
-    try { const sp = new URL(String(url || ''), 'https://gachagd.com').searchParams; page = Number(sp.get('page')) || 1; q = String(sp.get('q') || '').trim(); } catch (_) {}
+    let n = 0;
+    const view = mktViewOf(url);
     const seen = new Set();
     for (const it of items) {
       if (!it || it.kind !== 'plain' || !it.card || !(Number(it.from) > 0)) continue;
@@ -1002,12 +1011,12 @@
       const mods = parts[2] ? parts[2].split('+') : [];
       if (mods.some((m) => !MKT_MODS.includes(m)) || new Set(mods).size !== mods.length) continue;
       if (decodeMods(c.modifiers ?? []).slice().sort().join('+') !== mods.slice().sort().join('+')) continue;
-      S.mkt.list.set(String(it.item), { item: String(it.item), key: parts[1], name: String(c.name || parts[1]), rarity: String(c.rarity), difficulty: String(c.difficulty || ''), mods: MKT_MODS.filter((m) => mods.includes(m)), from: Math.floor(Number(it.from)), page, q, at: now });
+      S.mkt.list.set(String(it.item), { item: String(it.item), key: parts[1], name: String(c.name || parts[1]), rarity: String(c.rarity), difficulty: String(c.difficulty || ''), mods: MKT_MODS.filter((m) => mods.includes(m)), from: Math.floor(Number(it.from)), view, at: now });
       seen.add(String(it.item));
       n++;
     }
     if (S.mkt.list.size > 600) { const ks = Array.from(S.mkt.list.keys()); for (const k of ks.slice(0, ks.length - 600)) S.mkt.list.delete(k); }
-    S.mkt.at = now; S.mkt.n = n; S.mkt.lastItems = seen; S.mkt.lastPage = page; S.mkt.lastQ = q;
+    S.mkt.at = now; S.mkt.n = n; S.mkt.lastItems = seen; S.mkt.lastView = view;
   }
   function ingestPassiveJson(path, method, data, url) {
     if (!data || typeof data !== 'object') return;
@@ -3820,7 +3829,7 @@
     for (const l of S.mkt.list.values()) {
       if (!l || now - l.at > MKT_LIST_MAX_AGE || !(l.from > 0) || l.from > sur) continue;
       if (isQuarantined('drain:' + l.item, now)) continue;
-      if ((Number(l.page) || 1) > 1 || l.q) continue;   // the buy reopens page 1 of the unsearched filter view only
+      if (!drainViewOf(l)) continue;   // the buy reopens the listing's own Browse view (page 1, unsearched) only
       const card = { key: l.key, rarity: l.rarity, modifiers: l.mods };
       if (isZorin(card)) continue;
       const owned = (S.holdingsByPrint.get(printGroupKey(card))?.n) || 0;
@@ -3832,6 +3841,18 @@
     out.sort((a, b) => (b.ppo - a.ppo) || ((b.isNew ? 1 : 0) - (a.isNew ? 1 : 0)) || (a.from - b.from));
     return out;
   }
+  // v15.2.3: the Browse filter labels that reopen the view a listing was read on, or null when the buy cannot reopen it
+  // (later page, searched, all-rarity view, unknown version / set slug, or no URL).
+  const BROWSE_VER_SLUG_LABEL = { any: 'Any', standard: 'Standard', foil: 'Holo', 'full-art': 'Full art', icon: 'Icon', golden: 'Gold' };
+  function drainViewOf(l) {
+    const v = l && l.view;
+    if (!v || v.page !== 1 || v.q || !v.rarity || v.rarity !== l.rarity) return null;
+    const verLbl = BROWSE_VER_SLUG_LABEL[v.version];
+    const setLbl = v.set === 'any' ? 'Any' : SET_LABEL[v.set];
+    if (!verLbl || !setLbl) return null;
+    return { verLbl, setLbl, sort: v.sort };
+  }
+  const sameMktView = (a, b) => !!a && !!b && a.page === b.page && a.q === b.q && a.rarity === b.rarity && a.version === b.version && a.set === b.set && a.sort === b.sort;
   // Browse views the drain reads (each a normal filter change on Exchange > Browse): the buy buckets' rarity + version, Any set.
   function drainViews() {
     const seen = new Set(), out = [];
@@ -3893,18 +3914,23 @@
       if (browse && !pressed(browse)) { await hpress(browse); await pace(600, 1100); }
       await closeItemDrawer();
       if (!onExchangeBrowse()) return fail('page is not Exchange > Browse', false);
-      const combo = c.mods.join('+');
-      const verLbl = BROWSE_VER_LABEL[combo];
-      if (verLbl === undefined) return fail('no Browse filter for version ' + combo);
+      const want = drainViewOf(c);
+      if (!want) return fail('listing was read on a Browse view the buy cannot reopen');
       const tf = S.mkt.at;
-      if (!(await mktSetFilters(c.rarity, verLbl, 'Any'))) return fail('Browse filter ' + c.rarity + ' / ' + verLbl + ' unavailable');
-      // A changed filter reloads the list (one read per filter step): wait for the reads to stop, then require the listing
-      // in the final page-1 read; a listing that sold or sits on a later page is dropped instead of hunted for as a tile.
+      if (!(await mktSetFilters(c.rarity, want.verLbl, want.setLbl))) return fail('Browse filter ' + c.rarity + ' / ' + want.verLbl + ' / ' + want.setLbl + ' unavailable');
+      const sortSel = $$('select[aria-label="Sort"]').find((s) => !s.closest('#' + HUD_ID) && !s.closest('[role="dialog"]') && shown(s));
+      if (want.sort && sortSel && sortSel.value !== want.sort && [...sortSel.options].some((o) => o.value === want.sort)) { setSelectValue(sortSel, want.sort); await pace(700, 1200); }
+      // A changed filter / sort reloads the list (one read per step): wait for the reads to stop, then require the final read
+      // to be the listing's own view and the listing on its page 1; one that sold or moved past page 1 is dropped.
       await waitFor(() => S.mkt.at > tf, 3000);
       for (let k = 0, a1 = -1; k < 8 && a1 !== S.mkt.at; k++) { a1 = S.mkt.at; await pace(700, 1200); }
-      if (S.mkt.lastItems && (S.mkt.lastPage || 1) === 1 && !S.mkt.lastQ && !S.mkt.lastItems.has(String(c.item))) {
+      const lv = S.mkt.lastView, cv = c.view;
+      if (!S.mkt.lastItems || !sameMktView(lv, cv)) {
+        return fail('Browse view mismatch (read ' + (lv ? lv.rarity + '/' + lv.version + '/' + lv.set + '/' + (lv.sort || '-') + ' p' + lv.page : 'none') + ', listing ' + cv.rarity + '/' + cv.version + '/' + cv.set + '/' + (cv.sort || '-') + ')');
+      }
+      if (!S.mkt.lastItems.has(String(c.item))) {
         S.mkt.list.delete(String(c.item));
-        return fail('listing gone from the current Browse read (sold or on a later page)');
+        return fail('listing gone from its Browse view (sold or moved past page 1)');
       }
       const tileFor = () => $$('main button article[data-key]').find((art) => !art.closest('[role="dialog"]') && !art.closest('#' + HUD_ID)
         && art.dataset.key === String(c.key) && (!art.dataset.rarity || art.dataset.rarity === c.rarity) && sameMods(tileMods(art), c.mods));
