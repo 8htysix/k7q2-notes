@@ -1,7 +1,8 @@
 // ==UserScript==
 // @name         GD Gacha - Auto Opener (Points + Signed)
 // @namespace    http://tampermonkey.net/
-// @version      16.0.0
+// @version      16.0.1
+// v16.0.1 (Dec 23 2026): wallet-backed buy orders - a new order is placed only when the wallet covers all open orders + the new one (no regen horizon, open orders always counted), Icon target 4-6 enforced live.
 // v16.0.0: mechanical upgrade (Dec 23 2026) on v15.3.2 - em-leg-std 154-165 per-print lane + one-time <154 migration (DD87), no bucket-top floor in targeted pricing (DD89), Legendary Icon priced by the v16 ladder 2,356 -> 2,401 -> 2,451 with 6 h sit-second / 72 h concede and no private daily cancel cap (DD165/DD7), 24h 11:00-13:29 ET auction seller ladder + miss release (DD99), SBO confirm-modal quote-drift guard (DD84), central pre/post forbidden-button check in hpress (DD72/DD106), one Daily Orbs claim rule that never holds the streak claim past reset + 4 h and never on a stale wallet + server-confirmed claims + persisted daily state + free Daily pack never blocked after 6 PM ET by a live auction bid (DD100/DD113/DD135), midnight ET rollover fixes (DD119), storage bounds (DD118), DQS sessions 30/day; every hard lock unchanged (Zorin, Paid Packs OFF, no Trade-in / bulk SBO / Rules / P2P clicks, 0 extra API calls, 4 auctions per ET day, generic leg-icon OFF, no daily buy-order cancel cap, SBO <= 0.85 pts/orb, sniper 15-60 s, 20 slots); release-gate fixes: targeted bids use the fee-aware min clear (hi-leg-std 154o, never a 151o bid the executor refuses), a fee-check refusal is recorded + quarantined 30 min, generic cut lanes (leg-icon) are never ranked or placed.
 // v15.3.2: Check 1-6 Copy Diag bundle + David's confirmed changes (Dec 23 2026) - (1) generic Legendary Icon cut (David 2:25 PM ET): leg-icon is targeted-only, any open generic spec|legendary|icon|any order is cancelled without the rebalance limits (targeted icon orders never touched), bids >= 1,500o get no listFirst escape premium (targeted icons price at the competing top + 1) and an own fill no longer floors the bid above the competing top (no 2,301 -> 2,531 ratchet); (2) cancel path: polls for the Orders "Buy orders" list tab (re-opens Orders once), pages the list, matches targeted rows by level id / leading level name + version + rarity, per-order backoff 1 / 3 / 10 / 60 min and "slot redeployed" only after the cancel is confirmed; (3) sniper only in the final minute (> 15 s and <= 60 s left) with leftSec on every attempt, and the Copy Diag counter shows attempts, bids placed today and their orbs from one source; (4) targeted em-leg-std needs a fresh competing top on the print itself and is capped at 4 open; same-name search hits are told apart by level id (thumbnail key or the site's own item read) or that print alone is held 6 h; (5) the sniper never bids against its own top bid (server row myBid not outbid, or a just-placed bid the site has not shown yet); (6) a targeted row whose level name only shares our name's prefix ("X 2" / another known level) is never taken for ours, and "Trade-in" spellings, labels behind a leading icon glyph, and whitespace-only text with a banned aria-label are refused like "Trade in"; (7) SBO loss hard-capped at <= 0.85 pts/orb (DQS_DUPE_MAX_LOSS) in both the selector and the live re-check - live 15:52 ET v15.3.1 sold ARF (Legendary Standard) for 150o net at 1.18 pts/orb lost under the old max(0.45, reinvest - 0.25) = ~1.4 cap; (8) no daily buy-order cancel cap (David, Dec 23 2026 3:58 PM ET: the 24/day limit is gone) - the 15 min cooldown, 3 per rolling hour, 10 min DQS/SBO hold and 25 s cancel interlock stay.
 // v15.3.1: Buy-order slot cap raised 10 -> 20 (David, Dec 23 2026 11:52 AM ET) so 10 more level-specific unowned levels are carpeted at once; the funded plan no longer lets a new stream that cannot be placed right now (unaffordable under cashSpendable / committed funding, or short-blocked) take a slot or funding from cheaper placeable streams; all safety locks, the DQS/SBO hard-stop at full slots and the non-escrow funding rule unchanged; buy-order POST reply wait 5 s -> 12 s (live 12:58 ET late replies); targeted outbid cancel-and-reprice (David, Dec 23 2026 ~1:07 PM ET): an unfilled targeted order outbid by a fresh competing top is cancelled under the shared cancel budget + 10 min sell hold and re-placed at the winning bid when that stays within the 1.35/o floor, or cancelled and its slot redeployed when the competing top is above the floor; stream-cap accounting fixed (live 13:19-13:20 ET generic em-leg-holo reached 4 open against its cap 2): generic orders from /api/market/mine carry item spec|..., so every !o.item generic test missed them - generic tests now use isTargetedOrder, and every placement re-counts its stream before acting.
@@ -35,7 +36,7 @@
   if (window.__gdOpenerRunning) return;
   window.__gdOpenerRunning = true;
 
-  const VERSION = '16.0.0';
+  const VERSION = '16.0.1';
   const HUD_ID = 'gdao-v15-hud';
   const SOURCE_URL = 'https://raw.githubusercontent.com/8htysix/k7q2-notes/main/main.user.js';
 
@@ -3063,7 +3064,13 @@ function gdStateHardening(env) {
   function planSlots(now, ignoreFunding) {
     const bs = buildStreams(now);
     let slots = FISH_MAX_OPEN - bs.unknownOpen.length;
-    let budget = ignoreFunding ? Infinity : fundingCapacity() - bs.unknownOpen.reduce((a, o) => a + orderLeft(o), 0);
+    // v16.0.1: the funded plan is backed by the wallet alone (wallet - bids not yet in the balance), never by future regen.
+    let budget = ignoreFunding ? Infinity : v16Cash() - bs.unknownOpen.reduce((a, o) => a + orderLeft(o), 0);
+    // v16.0.1: the live Icon target (4-6) caps targeted Legendary Icon orders, open + planned.
+    const iconB = BUY_BUCKETS.find((b) => b.id === 'leg-icon');
+    const iconK = v16IconCapNow(now);
+    let iconN = iconB ? S.openOrders.filter((o) => o && isTargetedOrder(o) && orderMatchesBucket(o, iconB)).length : 0;
+    const isNewIcon = (s) => !s.order && s.mode === 'targeted' && s.bucket.id === 'leg-icon';
     const D = [];
     const sorted = bs.streams.filter((s) => !s.overCap && s.score > 0).sort((a, b) => (b.score - a.score) || ((a.order ? 0 : 1) - (b.order ? 0 : 1)) || (a.bid - b.bid));
     // v15.3.1 (20 slots): a new stream that is not orderAffordable right now (cashSpendable / committed funding / short-order block) never takes a slot or funding in the funded
@@ -3080,17 +3087,19 @@ function gdStateHardening(env) {
     for (const s of emLegStdMod().orderStreams(sorted, now)) {
       if (slots <= 0) break;
       if (overTMax(s)) continue;
+      if (isNewIcon(s) && iconN >= iconK) continue;
       if (!ignoreFunding && !placeableNow(s)) { deferred.push(s); continue; }
       const cost = s.order ? orderLeft(s.order) : s.bid;
-      if (cost > budget) continue;
-      D.push(s); slots--; budget -= cost; takeT(s);
+      if (!s.order && cost > budget) continue;   // v16.0.1: an open order is committed whether or not it fits - it always uses budget
+      D.push(s); slots--; budget -= cost; takeT(s); if (isNewIcon(s)) iconN++;
     }
     // Slots the placeable streams left empty still list the deferred (unaffordable) streams, best score first, so Copy Diag
     // and rankBuyOpportunities keep showing them as affordable:false; they are never placed while unaffordable.
     for (const s of deferred) {
       if (slots <= 0) break;
       if (overTMax(s)) continue;
-      D.push(s); slots--; takeT(s);
+      if (isNewIcon(s) && iconN >= iconK) continue;
+      D.push(s); slots--; takeT(s); if (isNewIcon(s)) iconN++;
     }
     return Object.assign(bs, { D });
   }
@@ -5496,6 +5505,8 @@ function gdStateHardening(env) {
     if (!clearsQsAfterFee(opp.bucket, price)) { note('bid ' + price + 'o does not clear QS ' + opp.bucket.qs + 'o after fee (seller nets ' + sellerNet(price) + 'o)'); return false; }
     // Generic leg-icon (GENERIC_CUT_IDS) is permanently OFF: a generic placement on a cut lane is refused even if a bucket flag was flipped.
     if (opp.mode === 'generic' && GENERIC_CUT_IDS.includes(opp.bucket.id)) { diagSkip('orders', 'generic ' + opp.bucket.id + ' is permanently off'); return false; }
+    // v16.0.1: the live Icon target (4-6) is a hard cap on open targeted Legendary Icon orders.
+    if (opp.mode === 'targeted' && opp.bucket.id === 'leg-icon') { const k = v16IconCapNow(Date.now()); const n = S.openOrders.filter((o) => o && isTargetedOrder(o) && orderMatchesBucket(o, opp.bucket)).length; if (n >= k) { diagSkip('targeted', 'Icon target ' + k + ' reached (' + n + ' open)'); return false; } }
     if (opp.mode === 'generic') {
       if (!(await goExchangeBuy('By rarity'))) { note('By rarity form not reachable'); return false; }
       const bad = await setSpecForm(opp.bucket);
@@ -7402,6 +7413,7 @@ function gdStateHardening(env) {
       L.push('Points: fill avg ' + (dayBuyOrbs() > 0 ? diagFix(dayBuyPpo()) + '/o (' + diagNum(dayBuyPts()) + ' pts / ' + diagNum(dayBuyOrbs()) + 'o)' : '-') + ' | live total ~' + (lt === null ? '-' : diagNum(lt)) + ' (Collection read ' + (S.day.ptsNow === null ? '-' : diagNum(S.day.ptsNow)) + ') | since day start ' + (ptsDelta >= 0 ? '+' : '') + diagNum(ptsDelta) + ' (anchored ' + (S.day.ptsStartAt ? diagTs(S.day.ptsStartAt) + ' ET' : 'n/a') + ', start ' + (S.day.ptsStart === null ? '-' : diagNum(S.day.ptsStart)) + ') | orbs spent today ' + diagNum(S.day.orbsSpent) + 'o');
       L.push('Rates: reinvest r ' + diagFix(activeReinvestRate()) + '/o | sniper floor ' + SNIPE_MIN_PPO.toFixed(2) + '/o (night ' + SNIPE_NIGHT_MIN_PPO.toFixed(2) + ') | live buy floor ' + LIVE_FLOOR_PPO.toFixed(2) + '/o');
       const ovf = capGuardActive(now);
+      try { L.push(v16DiagLine(now)); } catch (e) { L.push('v16 funding: n/a (' + (e && e.message) + ')'); }
       L.push('Cap guard: ' + (ovf ? 'ACTIVE' : 'idle') + ' (cfg ' + (cfg.capGuardOn ? 'on' : 'off') + ', on at regen >= ' + (isNightEt(now) ? DRAIN_ON_REGEN - 50 : DRAIN_ON_REGEN) + ', off at <= ' + DRAIN_OFF_REGEN + ') | cap-guard entries today ' + (S.day.capHits || 0) + ' | committed open orders ' + diagNum(committedOpenOrders()) + 'o | surplus ' + diagNum(drainSurplus()) + 'o | drain budget ' + diagNum(drainBudget()) + 'o (reserve ' + diagNum(drainReserve()) + 'o) | drain target ' + diagNum(drainNeed()) + 'o | funding capacity ' + diagNum(fundingCapacity()) + 'o');
       const rest = inRestWindow(now);
       L.push('Rest: ' + (rest ? 'RESTING' : 'awake') + ' (cfg ' + (cfg.restOn ? 'on' : 'off') + ', window 01-03 ET with >=3 orders, regen<4400, no live bids) | my live auction bids ' + S.myAuctionBids.length);
@@ -9362,6 +9374,8 @@ function v16FundingGate(st, bid, lamNew, lane) {
   const exp = Math.max(0, Number(st.expSpend) || 0) + Math.round(b * Math.min(1, v16LamOr(lamNew, lane || 'other') * V16F_H));
   const need = single + exp, have = cash + regen2h;
   if (cash < single) return { ok: false, why: 'cash ' + cash + 'o < largest single fill ' + single + 'o', single, need, have };
+  // v16.0.1 hard wallet rule: every open order + this one must be covered by the wallet now (no regen horizon).
+  if (st.committed !== undefined && st.committed !== null) { const com = Math.max(0, Math.floor(Number(st.committed) || 0)); if (com + b > cash) return { ok: false, why: 'wallet ' + cash + 'o cannot cover open orders ' + com + 'o + this ' + b + 'o', single, need: com + b, have: cash }; }
   if (have < need) return { ok: false, why: 'cash + 2 h regen ' + have + 'o < largest fill ' + single + ' + expected 2 h spend ' + exp + 'o', single, need, have };
   return { ok: true, why: '', single, need, have };
 }
@@ -9408,7 +9422,7 @@ function v16AllocatePlan(inp) {
   const iconWant = Math.max(0, tgt.k - iconOpen);
   if (tgt.shrinking && iconOpen > V16F_ICON_MIN && now - tgt.lowSince >= V16F_ICON_CANCEL_AFTER_MS) out.iconCancel = iconOpen - V16F_ICON_MIN;
   const used = new Set(book.map((b) => b.key).filter(Boolean));
-  const state = () => ({ cash: inp.cash, regen2h: inp.regen2h, largestOpen: v16LargestOpen(book), expSpend: v16ExpectedSpend(book) });
+  const state = () => ({ cash: inp.cash, regen2h: inp.regen2h, largestOpen: v16LargestOpen(book), expSpend: v16ExpectedSpend(book), committed: book.reduce((a, b) => a + (Number(b.price) || 0) * Math.max(1, Number(b.qtyLeft) || 1), 0) });
   const tryPlace = (lane, c) => {
     if (free <= 0) { out.blocked.push({ lane, key: c.key, why: 'no free slot' }); return false; }
     const g = v16FundingGate(state(), c.bid, c.lam, lane);
@@ -9484,7 +9498,7 @@ function v16OpenBook(lamByItem) {
 }
 function v16FundState(lamByItem) {
   const book = v16OpenBook(lamByItem);
-  return { cash: v16Cash(), regen2h: v16Regen2h(), held: heldBidsNotInBalance(), largestOpen: v16LargestOpen(book), expSpend: v16ExpectedSpend(book), book };
+  return { cash: v16Cash(), regen2h: v16Regen2h(), held: heldBidsNotInBalance(), largestOpen: v16LargestOpen(book), expSpend: v16ExpectedSpend(book), committed: committedOpenOrders(), book };
 }
 function walletCoversCommitted(bidPrice, lam, lane) {
   const st = v16FundState();
@@ -9509,6 +9523,13 @@ function v16IconState() {
     }
   }
   return V16F_STATE;
+}
+// v16.0.1: live Icon target (4-6) from v16IconTargetCore on the current wallet, persisted like the allocator state.
+function v16IconCapNow(now) {
+  const ist = v16IconState();
+  const t = v16IconTargetCore({ cash: v16Cash(), regen2h: v16Regen2h(), k: ist.k, shrunkAt: ist.shrunkAt, lowSince: ist.lowSince, now: Number(now) || Date.now() });
+  if (t.k !== ist.k || t.shrunkAt !== ist.shrunkAt || t.lowSince !== ist.lowSince) { ist.k = t.k; ist.shrunkAt = t.shrunkAt; ist.lowSince = t.lowSince; v16SaveIconState(); }
+  return Math.max(0, Math.min(V16F_ICON_MAX, Math.floor(Number(t.k) || V16F_ICON_MIN)));
 }
 function v16SaveIconState() { const s = v16IconState(); lsWrite(V16F_STATE_KEY, { k: s.k, shrunkAt: s.shrunkAt, lowSince: s.lowSince, fills: s.fills.slice(-20) }); }
 // One timestamp per newly filled unit (the fill ledger's persistent seen-map already suppresses reload replays).
@@ -9553,7 +9574,7 @@ function v16IconShrinkCancelPlan(now, pl) {
 function v16DiagLine(now) {
   try {
     const fs = v16FundState(), ist = v16IconState(), lp = S.v16LastPlan || {};
-    return 'v16 funding: cash ' + fs.cash + 'o + 2 h regen ' + fs.regen2h + 'o | largest open ' + fs.largestOpen + 'o | expected 2 h spend ' + fs.expSpend
+    return 'v16 funding: cash ' + fs.cash + 'o | committed open ' + fs.committed + 'o (new orders only while cash >= committed + bid) | 2 h regen ' + fs.regen2h + 'o | largest open ' + fs.largestOpen + 'o | expected 2 h spend ' + fs.expSpend
       + 'o | drain reserve ' + v16DrainReserveCore(fs) + 'o | Icons target ' + ist.k + ' (' + (lp.why || '-') + ') | Icon fills 24 h ' + ist.fills.filter((t) => now - t < 86400000).length + ' (no pace cap)'
       + (lp.blocked && lp.blocked.length ? ' | blocked: ' + lp.blocked.map((b) => b.lane + ' ' + b.why).join('; ') : '');
   } catch (e) { return 'v16 funding: diag error ' + (e && e.message); }
