@@ -1,7 +1,8 @@
 // ==UserScript==
 // @name         GD Gacha - Auto Opener (Points + Signed)
 // @namespace    http://tampermonkey.net/
-// @version      16.0.1
+// @version      16.0.2
+// v16.0.2 (Dec 24 2026): deep dive - targeted cancel matcher accepts the live glued "<name>Standard · <Rarity>" Orders label; targeted search waits for late results and a count-0 miss holds only that print; open orders re-read every 2 min; auction scan runs inside cap guard; script snipe bids recorded for the wins counter; targeted E/M Legendary Holo / Full Art re-enabled for every missing print incl. zero-copy levels; rounded cap-guard regen; cashSpendable formula in Copy Diag.
 // v16.0.1 (Dec 23 2026): wallet-backed buy orders - a new order is placed only when the wallet covers all open orders + the new one (no regen horizon, open orders always counted), Icon target 4-6 enforced live.
 // v16.0.0: mechanical upgrade (Dec 23 2026) on v15.3.2 - em-leg-std 154-165 per-print lane + one-time <154 migration (DD87), no bucket-top floor in targeted pricing (DD89), Legendary Icon priced by the v16 ladder 2,356 -> 2,401 -> 2,451 with 6 h sit-second / 72 h concede and no private daily cancel cap (DD165/DD7), 24h 11:00-13:29 ET auction seller ladder + miss release (DD99), SBO confirm-modal quote-drift guard (DD84), central pre/post forbidden-button check in hpress (DD72/DD106), one Daily Orbs claim rule that never holds the streak claim past reset + 4 h and never on a stale wallet + server-confirmed claims + persisted daily state + free Daily pack never blocked after 6 PM ET by a live auction bid (DD100/DD113/DD135), midnight ET rollover fixes (DD119), storage bounds (DD118), DQS sessions 30/day; every hard lock unchanged (Zorin, Paid Packs OFF, no Trade-in / bulk SBO / Rules / P2P clicks, 0 extra API calls, 4 auctions per ET day, generic leg-icon OFF, no daily buy-order cancel cap, SBO <= 0.85 pts/orb, sniper 15-60 s, 20 slots); release-gate fixes: targeted bids use the fee-aware min clear (hi-leg-std 154o, never a 151o bid the executor refuses), a fee-check refusal is recorded + quarantined 30 min, generic cut lanes (leg-icon) are never ranked or placed.
 // v15.3.2: Check 1-6 Copy Diag bundle + David's confirmed changes (Dec 23 2026) - (1) generic Legendary Icon cut (David 2:25 PM ET): leg-icon is targeted-only, any open generic spec|legendary|icon|any order is cancelled without the rebalance limits (targeted icon orders never touched), bids >= 1,500o get no listFirst escape premium (targeted icons price at the competing top + 1) and an own fill no longer floors the bid above the competing top (no 2,301 -> 2,531 ratchet); (2) cancel path: polls for the Orders "Buy orders" list tab (re-opens Orders once), pages the list, matches targeted rows by level id / leading level name + version + rarity, per-order backoff 1 / 3 / 10 / 60 min and "slot redeployed" only after the cancel is confirmed; (3) sniper only in the final minute (> 15 s and <= 60 s left) with leftSec on every attempt, and the Copy Diag counter shows attempts, bids placed today and their orbs from one source; (4) targeted em-leg-std needs a fresh competing top on the print itself and is capped at 4 open; same-name search hits are told apart by level id (thumbnail key or the site's own item read) or that print alone is held 6 h; (5) the sniper never bids against its own top bid (server row myBid not outbid, or a just-placed bid the site has not shown yet); (6) a targeted row whose level name only shares our name's prefix ("X 2" / another known level) is never taken for ours, and "Trade-in" spellings, labels behind a leading icon glyph, and whitespace-only text with a banned aria-label are refused like "Trade in"; (7) SBO loss hard-capped at <= 0.85 pts/orb (DQS_DUPE_MAX_LOSS) in both the selector and the live re-check - live 15:52 ET v15.3.1 sold ARF (Legendary Standard) for 150o net at 1.18 pts/orb lost under the old max(0.45, reinvest - 0.25) = ~1.4 cap; (8) no daily buy-order cancel cap (David, Dec 23 2026 3:58 PM ET: the 24/day limit is gone) - the 15 min cooldown, 3 per rolling hour, 10 min DQS/SBO hold and 25 s cancel interlock stay.
@@ -36,7 +37,7 @@
   if (window.__gdOpenerRunning) return;
   window.__gdOpenerRunning = true;
 
-  const VERSION = '16.0.1';
+  const VERSION = '16.0.2';
   const HUD_ID = 'gdao-v15-hud';
   const SOURCE_URL = 'https://raw.githubusercontent.com/8htysix/k7q2-notes/main/main.user.js';
 
@@ -88,7 +89,7 @@
   const DRAIN_TARGET_REGEN = 4250;       // drainNeed / low-lane reserve floor (v15 value, decoupled from DRAIN_OFF_REGEN)
   // Tiered pts/orb floor by regen, linear between points; 1.25 below 4,400, 0.65 (OVF_HARD_MIN_PPO) at >= 4,850.
   const DRAIN_FLOOR_PTS = [[4400, 1.25], [4600, 1.00], [4750, 0.80], [4850, 0.65]];
-  const DRAIN_HI_PPO = 0.80;             // buys >= 0.80/o may spend into the open-order reserve ...
+  const DRAIN_HI_PPO = 0.80;             // >= 0.80/o lane (v16.0.2: still capped by the surplus over every open order) ...
   const DRAIN_KEEP_MIN = 1500;           // ... down to live bids + max(1,500, largest open order)
   const DRAIN_UNPIN_REGEN = 4900;        // at regen >= 4,900 sub-0.80 buys get budget >= min(hi budget, non-regen + 800)
   const DRAIN_UNPIN_EXTRA = 800;         // must exceed the 325-375o std price (300 was too small in the DD12 sim)
@@ -2489,18 +2490,37 @@ function gdStateHardening(env) {
   }
   // Pure core: both drain budgets for a wallet state st = { balance, regen, nonRegen, held, committed, largest, horizon }.
   //   hi (ppo >= 0.80): wallet - live bids - max(1,500, largest open order)   (lost-fill guard: the next fill stays payable)
+  //   v16.0.2 (live 01:06:05 ET cap-guard drain bought QUA10 @ 765o with hi budget ~2,120o = wallet - largest open 2,356o; by 01:10
+  //   the wallet 3,792o was below the 4,455o committed to 9 open orders): both budgets are capped by the surplus
+  //   wallet - live bids - committed open orders, the same hard wallet rule v16.0.1 applies to new buy orders.
   //   lo (ppo <  0.80): max(surplus, wallet - reserve) while regen > off, reserve = max(4,250, bids + largest, committed + bids - horizon);
   //                     at regen >= 4,900 at least min(hi, non-regen + 800) so a buy can reach regen orbs (the site spends non-regen first).
   function v16DrainBudgetsCore(st) {
     const bal = Math.max(0, Math.floor(Number(st.balance) || 0)), held = Math.max(0, Number(st.held) || 0);
     const largest = Math.max(0, Number(st.largest) || 0), committed = Math.max(0, Number(st.committed) || 0);
     const regen = Number(st.regen) || 0, nonRegen = Math.max(0, Number(st.nonRegen) || 0), horizon = Math.max(0, Number(st.horizon) || 0);
-    const hi = Math.max(0, bal - held - Math.max(DRAIN_KEEP_MIN, largest));
+    const surplus = Math.max(0, bal - held - committed);
+    let hi = Math.min(surplus, Math.max(0, bal - held - Math.max(DRAIN_KEEP_MIN, largest)));
     const reserve = Math.max(DRAIN_TARGET_REGEN, held + largest, committed + held - horizon);
     let lo = Math.max(0, bal - committed - held);
     if (regen > DRAIN_OFF_REGEN) lo = Math.max(lo, bal - reserve);
     if (regen >= DRAIN_UNPIN_REGEN) lo = Math.max(lo, Math.min(hi, nonRegen + DRAIN_UNPIN_EXTRA));
-    lo = Math.max(0, Math.min(lo, hi));
+    lo = Math.max(0, Math.min(lo, hi, surplus));
+    // v16.0.2 pin relief. The surplus cap alone left the drain idle while regen sat at the 5,000 cap (G51 waste 2,280o / 3 h),
+    // and the review relayed that a drain which stalls while regen is pinned should not ship. David himself only said the live drain
+    // guard was working well (2:58 AM ET). Relief is the narrow exception below.
+    // Non-regen orbs are spent first, so regen leaves the 5,000 cap only after non-regen + DRAIN_UNPIN_EXTRA is spent.
+    // While regen is pinned (>= 4,900) and the surplus over committed cannot reach that, the drain may spend past the surplus,
+    // but only by the missing unpin amount, and never below live bids + the largest open order (the v16.0.1 floor).
+    // Unpinned regen, or a surplus that already covers the unpin, keeps the strict surplus cap.
+    if (regen >= DRAIN_UNPIN_REGEN) {
+      const unpinNeed = nonRegen + DRAIN_UNPIN_EXTRA;
+      if (surplus < unpinNeed) {
+        const relief = Math.max(0, Math.min(unpinNeed, bal - held - largest));
+        hi = Math.max(hi, relief);
+        lo = Math.max(lo, relief);
+      }
+    }
     return { hi, lo, reserve };
   }
   // Pure core: the budget one candidate may use (sub-0.80 buys are also capped at 1,000o per buy).
@@ -2541,7 +2561,7 @@ function gdStateHardening(env) {
     }
     return c;
   }
-  // Cap-guard surplus: wallet minus committed open orders minus live auction bids. The drain never spends past it.
+  // Cap-guard surplus: wallet minus committed open orders minus live auction bids. v16.0.2: both drain budgets are capped by it.
   function drainSurplus() { return Math.max(0, Math.floor(S.wallet.balance || 0) - committedOpenOrders() - heldBidsNotInBalance()); }
   function largestOpenOrderLeft() {
     let m = 0;
@@ -2622,7 +2642,7 @@ function gdStateHardening(env) {
   function bucketPoolStats(bucket) {
     const pool = bucketPoolKeys(bucket);
     if (!pool) return { total: 0, unownedExact: 0, unownedLevel: 0, targetedKeys: [], zeroKeys: [] };
-    const zeroOk = !bucket.generic && !genericCoversSetRarity(bucket);
+    const zeroOk = (!bucket.generic && !genericCoversSetRarity(bucket)) || bucket.id === 'em-leg-holo' || bucket.id === 'em-leg-fa' || bucket.id === 'em-leg-std';   // v16.0.2: targeted E/M orders may buy any missing print, zero-copy levels included
     let unownedExact = 0, unownedLevel = 0;
     const targetedKeys = [], zeroKeys = [];
     for (let i = 0; i < pool.length; i++) {
@@ -2887,6 +2907,13 @@ function gdStateHardening(env) {
     const tb = ti.targetedBid(bucket, key, now);   // DD165: per-print competing top ex-mine (never S.books[b.id]); Icon ladder 2,356 -> 2,401 -> 2,451
     if (!(tb.bid > 0)) return { bid: 0, item, info, why: tb.why || 'no v16 targeted price' };
     let bid = tb.bid;
+    // v16.0.2: re-enabled targeted E/M Legendary Holo / Full Art bid at least the bucket's own proven price (the price its generic
+    // orders fill at, e.g. Holo 575o / Full Art 600o), never only the fee-clear minimum; still capped by the print's 1.35/o ceiling.
+    if (bucket.id === 'em-leg-holo' || bucket.id === 'em-leg-fa') {
+      const bp = computeBucketBid(bucket, now, { plan: true });
+      if (bp && bp.eligible && bp.bid > bid) bid = Math.min(Math.floor(bp.bid), tb.ceil);
+      if (bid > tb.ceil) return { bid: 0, item, info, why: 'bucket price above the print ceiling ' + tb.ceil + 'o' };
+    }
     const q = S.recentItemQuotes && S.recentItemQuotes.get(item);
     if (q && Array.isArray(q.buys) && (Number(q.at) || 0) <= now && now - (Number(q.at) || 0) <= OB_TGT_LADDER_MAX_AGE_MS) {
       const mine = S.openOrders.filter((o) => o && String(o.item || '') === item).map((o) => Number(o.price) || 0);
@@ -3084,14 +3111,56 @@ function gdStateHardening(env) {
     const overTMax = (s) => !s.order && s.mode === 'targeted' && s.bucket.targetedMax > 0 && (tCount.get(s.bucket.id) || 0) >= tMaxOf(s.bucket);
     const takeT = (s) => { if (!s.order && s.mode === 'targeted' && s.bucket.targetedMax > 0) tCount.set(s.bucket.id, (tCount.get(s.bucket.id) || 0) + 1); };
     const deferred = [];
-    for (const s of emLegStdMod().orderStreams(sorted, now)) {
+    // v16.0.2 fill-rate guard: a re-enabled targeted E/M Legendary Holo / Full Art stream (lam ~0.003-0.010/h in the 1,500o fixture,
+    // targeted holo @ 383 sat 5-10 h unfilled on Dec 23) is planned only while it does not take the last wallet room a cheaper
+    // placeable stream (e.g. hi-leg-std @ 154o) could use. With room for both, targeted Holo / FA still go first by score.
+    const order = emLegStdMod().orderStreams(sorted, now);
+    const isCheapCrowdTarget = (s) => !s.order && s.mode === 'targeted' && (s.bucket.id === 'em-leg-holo' || s.bucket.id === 'em-leg-fa');
+    const cheaperFitsLater = (s, idx, bud) => {
+      for (let j = idx + 1; j < order.length; j++) {
+        const t = order[j];
+        if (!t || t.order || !(t.bid > 0) || !(t.bid < s.bid) || t.score <= 0 || t.overCap) continue;
+        if (overTMax(t) || isNewIcon(t) || !streamPlaceable(t, now)) continue;
+        if (t.bid <= bud && bud - s.bid < t.bid) return true;
+      }
+      return false;
+    };
+    const tgtHoloFaOpenPlanned = () => {
+      let n = 0;
+      for (const o of S.openOrders) { if (!o || typeof o.item !== 'string' || !/^(plain|special)\|/.test(o.item)) continue; const b = BUY_BUCKETS.find((y) => (y.id === 'em-leg-holo' || y.id === 'em-leg-fa') && orderMatchesBucket(o, y)); if (b) n++; }
+      for (const d of D) if (!d.order && d.mode === 'targeted' && (d.bucket.id === 'em-leg-holo' || d.bucket.id === 'em-leg-fa')) n++;
+      return n;
+    };
+    const cheaperAvailable = (s, idx, bud) => {
+      for (let j = idx + 1; j < order.length; j++) {
+        const t = order[j];
+        if (!t || t.order || !(t.bid > 0) || !(t.bid < s.bid) || t.score <= 0 || t.overCap) continue;
+        if (overTMax(t) || isNewIcon(t) || !streamPlaceable(t, now)) continue;
+        if (t.bid <= bud && orderAffordable(t.bid)) return true;
+      }
+      return false;
+    };
+    const heldBack = [];
+    for (let i = 0; i < order.length; i++) {
+      const s = order[i];
       if (slots <= 0) break;
       if (overTMax(s)) continue;
       if (isNewIcon(s) && iconN >= iconK) continue;
       if (!ignoreFunding && !placeableNow(s)) { deferred.push(s); continue; }
       const cost = s.order ? orderLeft(s.order) : s.bid;
       if (!s.order && cost > budget) continue;   // v16.0.1: an open order is committed whether or not it fits - it always uses budget
+      if (!ignoreFunding && isCheapCrowdTarget(s) && cheaperFitsLater(s, i, budget)) { heldBack.push(s); continue; }
+      // v16.0.2 fill-rate guard 2: at most ONE re-enabled targeted E/M Holo / Full Art order (open + planned) while a cheaper
+      // placeable stream still fits the remaining wallet. Each 495o targeted holo takes the room of ~3 cheap 154o std orders,
+      // and targeted holo @ 383 sat unfilled on Dec 23 while generic holo kept filling. With no cheaper stream left, more may go.
+      if (!ignoreFunding && isCheapCrowdTarget(s) && tgtHoloFaOpenPlanned() >= 1 && cheaperAvailable(s, i, budget)) { heldBack.push(s); continue; }
       D.push(s); slots--; budget -= cost; takeT(s); if (isNewIcon(s)) iconN++;
+    }
+    for (const s of heldBack) {
+      if (slots <= 0) break;
+      if (!streamPlaceable(s, now)) continue;
+      if (s.bid > budget) continue;
+      D.push(s); slots--; budget -= s.bid;
     }
     // Slots the placeable streams left empty still list the deferred (unaffordable) streams, best score first, so Copy Diag
     // and rankBuyOpportunities keep showing them as affordable:false; they are never placed while unaffordable.
@@ -3454,7 +3523,7 @@ function gdStateHardening(env) {
     }
     if (capGuardActive(now)) {
       const sur = drainBudget();
-      return { action: 'cap_guard', why: 'regen ' + S.wallet.regen + '/5000 — orders first, then surplus drain ' + sur.toLocaleString('en-US') + 'o at >= ' + drainFloorPts().toFixed(2) + '/o (off at ' + DRAIN_OFF_REGEN + ')' };
+      return { action: 'cap_guard', why: 'regen ' + Math.round(Number(S.wallet.regen) || 0) + '/5000 — orders first, then surplus drain ' + sur.toLocaleString('en-US') + 'o at >= ' + drainFloorPts().toFixed(2) + '/o (off at ' + DRAIN_OFF_REGEN + ')' };
     }
     // v15.0.4: know the real open buy orders before placing / counting slots (cold start read "orders synced never", open 0/4).
     if (cfg.buyOrdersOn && !ordersFresh(now) && now >= (S.ordersSyncNextAt || 0)) {
@@ -4548,7 +4617,8 @@ function gdStateHardening(env) {
   }
 
   // ── v15.0.4: open buy-order sync + placement verification ──
-  const ORDERS_SYNC_TTL = 5 * 60000;
+  // v16.0.2 (live 00:26:38 ET generic Holo 008de961 filled, but the 00:27 / 00:30 diags still counted it open: committed 4,106o vs wallet 3,702o): re-read every 2 min.
+  const ORDERS_SYNC_TTL = 2 * 60000;
   const PENDING_ORDER_TTL = 10 * 60000;
   function ordersFresh(now) {
     return S.ordersAt > 0 && !S.ordersNeedSync && (now - S.ordersAt) <= ORDERS_SYNC_TTL;
@@ -5261,6 +5331,14 @@ function gdStateHardening(env) {
     if (b.set !== 'any' && !card.includes(cxlNorm(b.setLbl))) return false;
     return true;
   }
+  // v16.0.2 (live 00:32:10 ET: cancel targeted_outbid VVV @ 154 failed 'order row not found' while the row dump showed
+  // "VVVStandard · Legendary"): the live Orders card cell glues the level name to its version / rarity label (no space, no separator).
+  // Accept the name followed directly by a suffix made ONLY of version / rarity / difficulty / "standard" tokens; "Megalovania" still
+  // never matches "Megalovania 2…" because the remainder must parse cleanly.
+  function cxlNamedGlued(card, name) {
+    if (!name || !card.startsWith(name) || card.length === name.length) return false;
+    return cxlSuffixParse(card.slice(name.length)).ok;
+  }
   function targetedRowMatches(tr, plan) {
     const v = plan && plan.victim, b = plan && plan.bucket;
     if (!b || !v || !v.item) return false;
@@ -5275,7 +5353,7 @@ function gdStateHardening(env) {
     if (f.rarAttr !== null && f.rarAttr !== String(b.rarity).toLowerCase()) return false;
     const need = cxlNeedVer(parts[2] || '', b);
     const name = cxlOrderName(v);
-    const named = !!name && (f.card === name || f.card.startsWith(name + ' '));
+    const named = !!name && (f.card === name || f.card.startsWith(name + ' ') || cxlNamedGlued(f.card, name));
     if (f.id === key) return cxlVerRarOk(cxlSuffixParse(named ? f.card.slice(name.length) : f.card), need, rarLbl, f.rarAttr !== null);
     if (!named) return false;
     const p = cxlSuffixParse(f.card.slice(name.length));
@@ -5541,21 +5619,42 @@ function gdStateHardening(env) {
       const panel = buyPanel();
       const searchInp = panel && panel.querySelector('input[type="search"], input[placeholder="Search levels"]');
       if (!searchInp) { note('Search levels input missing'); return false; }
-      setInputVal(searchInp, name);
-      await pace(800, 1400);
       const rarLab = RAR_LABEL[opp.bucket.rarity] || opp.bucket.rarity;
       const want = String(name).trim().toLowerCase();
-      const rows = $$('button[class*="bo-res"]', panel).filter((b) => shown(b));
-      const exact = rows.filter((b) => {
-        const grow = b.querySelector('[class*="grow"]') || b;
-        const sm = grow.querySelector('small');
-        let nm = txt(grow);
-        if (sm) nm = nm.replace(txt(sm), '');
-        nm = nm.replace(/\s+/g, ' ').trim().toLowerCase();
-        return nm === want && new RegExp('\\b' + rarLab + '\\b', 'i').test(sm ? txt(sm) : '');
-      });
+      const exactHits = () => {
+        const pn = buyPanel() || panel;
+        return $$('button[class*="bo-res"]', pn).filter((b) => shown(b)).filter((b) => {
+          const grow = b.querySelector('[class*="grow"]') || b;
+          const sm = grow.querySelector('small');
+          let nm = txt(grow);
+          if (sm) nm = nm.replace(txt(sm), '');
+          nm = nm.replace(/\s+/g, ' ').trim().toLowerCase();
+          return nm === want && new RegExp('\\b' + rarLab + '\\b', 'i').test(sm ? txt(sm) : '');
+        });
+      };
+      // v16.0.2 (live 23:33:56 Saul Goodman, 23:44:46 VVV, 00:05:56 Mayhem: 'exact search result count 0', yet VVV and Saul Goodman
+      // were placed later): one read 0.8-1.4 s after typing missed results that rendered late. Poll up to 4 s for an exact hit, then
+      // re-type the name once and poll again (DOM reads only, zero requests of its own).
+      let exact = [];
+      for (let round = 0; round < 2 && !exact.length; round++) {
+        const pn = buyPanel();
+        setInputVal((pn && pn.querySelector('input[type="search"], input[placeholder="Search levels"]')) || searchInp, name);
+        await pace(800, 1400);
+        exact = exactHits();
+        const end = Date.now() + 4000;
+        while (!exact.length && Date.now() < end) { await sleep(250); exact = exactHits(); }
+      }
       const hit = await pickSearchHit(exact, opp, name);
       if (!hit.ok) {
+        if (!hit.hold && /^exact search result count 0 /.test(hit.why)) {
+          // v16.0.2: a count-0 miss holds only this print for 30 min instead of quarantining the whole targeted bucket for 30 min.
+          const missItem = itemOf(opp.bucket, opp.targetKey);
+          quarantine('orderfail:print:' + missItem, 30 * 60000);
+          S.lastError = 'order targeted ' + opp.bucket.id + ': ' + hit.why; warn(S.lastError + ' - print held 30 min');
+          diagSkip('targeted', hit.why); diagTrace('orders', 'fail targeted ' + opp.bucket.id + ': ' + hit.why + ' - print ' + missItem + ' held 30 min (bucket stays open)');
+          diagSelMiss('orders', hit.why);
+          return false;
+        }
         if (hit.hold) {
           const heldItem = itemOf(opp.bucket, opp.targetKey);
           quarantine('orderfail:print:' + heldItem, PRINT_HOLD_MS);
@@ -6446,7 +6545,11 @@ function gdStateHardening(env) {
     const sc = S.aucScan || (S.aucScan = { at: 0, nextAt: 0, n: 0, ok: 0, last: '' });
     if (now < (sc.nextAt || 0)) return '';
     const stale = now - (Number(S.auctionsAt) || 0) > 30 * 60000;
-    if (!stale && (S.liveAuctions || []).some((a) => a && !a.mine && aucIsOpen(a, now) && aucEndsAt(a) - now >= 120000 && aucEndsAt(a) - now <= 600000)) return '';
+    // v16.0.2: this skip used to hold while ANY cached auction ended in 2-10 min and the list was < 30 min old. Other Auctions reads
+    // (sort high) keep S.auctionsAt fresh, and 100+ cached lots almost always include one ending in 2-10 min, so scheduled scans stalled
+    // (v16.0.0: 1 scan 23:08-00:06; v16.0.1: next scan due from 00:34, still 1 scan at 00:37). Only a fresh Ending-soon scan skips.
+    const scanFresh = (Number(sc.at) || 0) > 0 && now - sc.at <= 5 * 60000;
+    if (scanFresh && !stale && (S.liveAuctions || []).some((a) => a && !a.mine && aucIsOpen(a, now) && aucEndsAt(a) - now >= 120000 && aucEndsAt(a) - now <= 600000)) return '';
     return 'read Auctions (Ending soon) - list read ' + (S.auctionsAt ? Math.round((now - S.auctionsAt) / 60000) + 'm ago' : 'never');
   }
   // Live UI Executor 6b: Auctions tab scan (navigation + sort select only; never presses a bid or any auction control).
@@ -6608,6 +6711,8 @@ function gdStateHardening(env) {
     }
     const pb = nextBucketToProbe(Date.now());
     if (pb) return await executeBookProbe(pb);
+    // v16.0.2: cap guard returns before the scheduler's auction scan, so scans stalled while it was active (v16.0.0 23:08-00:06: 1 scan).
+    { const sc = auctionScanDue(Date.now()); if (sc) return await executeAuctionScan(); }
     return false;
   }
 
@@ -7408,7 +7513,7 @@ function gdStateHardening(env) {
       const ptsDelta = dayNetPts();
       L.push('Generated: ' + new Date(now).toLocaleString('en-US', { timeZone: 'America/New_York' }) + ' ET | Uptime: ' + diagDur(now - S.startedAt) + ' | ET day: ' + S.day.k);
       L.push('Page: ' + location.pathname + location.search + ' | Visibility: ' + document.visibilityState);
-      L.push('Wallet: ' + diagNum(S.wallet.balance) + ' orbs | regen ' + diagNum(S.wallet.regen) + '/' + REGEN_CAP + ' | non-regen ' + diagNum(S.wallet.nonRegen) + ' | regen rate ~' + diagNum(S.wallet.perHour) + '/h | cashSpendable ' + diagNum(cashSpendable()) + ' | wallet read ' + diagAge(S.wallet.at, now));
+      L.push('Wallet: ' + diagNum(S.wallet.balance) + ' orbs | regen ' + diagNum(S.wallet.regen) + '/' + REGEN_CAP + ' | non-regen ' + diagNum(S.wallet.nonRegen) + ' | regen rate ~' + diagNum(S.wallet.perHour) + '/h | cashSpendable ' + diagNum(cashSpendable()) + ' (' + ((S.wallet.regen || 0) < 4400 ? 'wallet - live bids - largest open order; display only, placement uses the wallet >= committed + bid rule' : 'wallet - live bids; largest-order reserve skipped at regen >= 4,400') + ') | wallet read ' + diagAge(S.wallet.at, now));
       const lt = liveTotalEst();
       L.push('Points: fill avg ' + (dayBuyOrbs() > 0 ? diagFix(dayBuyPpo()) + '/o (' + diagNum(dayBuyPts()) + ' pts / ' + diagNum(dayBuyOrbs()) + 'o)' : '-') + ' | live total ~' + (lt === null ? '-' : diagNum(lt)) + ' (Collection read ' + (S.day.ptsNow === null ? '-' : diagNum(S.day.ptsNow)) + ') | since day start ' + (ptsDelta >= 0 ? '+' : '') + diagNum(ptsDelta) + ' (anchored ' + (S.day.ptsStartAt ? diagTs(S.day.ptsStartAt) + ' ET' : 'n/a') + ', start ' + (S.day.ptsStart === null ? '-' : diagNum(S.day.ptsStart)) + ') | orbs spent today ' + diagNum(S.day.orbsSpent) + 'o');
       L.push('Rates: reinvest r ' + diagFix(activeReinvestRate()) + '/o | sniper floor ' + SNIPE_MIN_PPO.toFixed(2) + '/o (night ' + SNIPE_NIGHT_MIN_PPO.toFixed(2) + ') | live buy floor ' + LIVE_FLOOR_PPO.toFixed(2) + '/o');
@@ -8474,7 +8579,7 @@ function teleNoteScriptBid(auc, amt, now) {
   TELE.auc.myBids = TELE.auc.myBids.filter((b) => String(b.id) !== id).concat([{ id, a: Math.floor(amt), at: now }]).slice(-TELE_MYBID_MAX);
   TELE.auc.pend = TELE.auc.pend.filter((b) => String(b.id) !== id).concat([{ id, endsAt: Number.isFinite(e) ? e : now + 120000, a: Math.floor(amt), at: now, nm: String((auc.card && auc.card.name) || '').slice(0, 40) }]).slice(-TELE_PEND_MAX);
   const d = S.day;
-  d.aucSnipeBids = (Number(d.aucSnipeBids) || 0) + 1;
+  // v16.0.2: the snipe executor already counts this sent bid in S.day.aucSnipeBids; counting again doubled 'bids placed today'.
   d.aucSnipeBidVol = (Number(d.aucSnipeBidVol) || 0) + Math.floor(amt);
   saveDay();
   teleSave(now);
@@ -10288,7 +10393,8 @@ function createGdV16TargetedIcons(ctx) {
   const SIT_SECOND_MS = 6 * 3600000, CONCEDE_MS = 72 * 3600000;
   const POOL_GUARD_MIN_LAM_DAY = 0.49;        // harvestable print = est fills/day >= 0.49 (lock poolGuardReleaseBelowFillsPerDay)
   // Targeted lanes with ~zero per-print seller flow at >= 1.50/o (7d public tape): off for targeting. Generic em-leg-fa / em-leg-holo stay.
-  const DEAD_TARGETED = Object.freeze(['em-leg-holo', 'em-leg-fa', 'em-myth-std', 'em-myth-foil', 'em-myth-fa', 'em-leg-ff']);
+  // v16.0.2 (David, pool goal Dec 23 23:54 ET): targeted E/M Legendary Holo / Full Art may buy any missing print, zero-copy included.
+  const DEAD_TARGETED = Object.freeze(['em-myth-std', 'em-myth-foil', 'em-myth-fa', 'em-leg-ff']);
   const MIN_LAM_DAY = 0.02;    // never 0: an illiquid print stays visible (ranked last) instead of being dropped
   const KPI_WINDOW_MS = 48 * 3600000;
   const KPI_RATIO_MIN = 0.5;   // lock kpiAlert: icon fills 48h / expected fills 48h < 0.5, or harvestable pool < tgtMinOpen
@@ -11354,7 +11460,17 @@ function snipeBudget(now) {
   const bal = Math.floor(Number(S.wallet && S.wallet.balance) || 0);
   let maxOrd = 0;
   for (const o of (S.openOrders || [])) { const p = Number(o && o.price) || 0; if (p <= SNIPE_ORDER_RES_MAX && p > maxOrd) maxOrd = p; }
-  return Math.max(0, bal - heldBidsNotInBalance() - snipeIconReserve(now) - maxOrd);
+  const base = Math.max(0, bal - heldBidsNotInBalance() - snipeIconReserve(now) - maxOrd);
+  // v16.0.2: a snipe spends orbs immediately, so like the Cap Guard drain it never takes the wallet below the total committed to
+  // open buy orders (v16.0.1 rule: the wallet covers every open order). The old reserve kept back only the largest order <= 1,000o.
+  const surplus = Math.max(0, bal - heldBidsNotInBalance() - committedOpenOrders());
+  return Math.min(base, surplus);
+}
+// v16.0.2: the sniper may bid only when the open-order list is fresh (read within the 2 min TTL, no re-read pending). The sniper
+// is scheduled before the Orders re-read, and during the night rest window / lane wake that re-read can be delayed, so a stale list
+// could under-count committed orbs (an order placed but not yet read). Same rule the Cap Guard drain already follows.
+function snipeOrdersFresh(now) {
+  return S.ordersAt > 0 && !S.ordersNeedSync && (now - S.ordersAt) <= 2 * 60000;
 }
 
 function snipeWin() {
@@ -11563,6 +11679,7 @@ function evaluateAuctionSnipe(auc, now, opts) {
   // v16 lock: one static floor for every mode (1.35 day, 1.75 while the night lane is the only thing allowed to wake the script).
   const floor = lane ? SNIPE_NIGHT_MIN_PPO : SNIPE_MIN_PPO;
   const maxPay = Math.floor(gainPts / floor);
+  if (mode !== 'plan' && !snipeOrdersFresh(now)) return null;
   const budget = snipeBudget(now);
   if (minBid > maxPay || minBid > budget) return null;
   const rivals = aucDistinctRivals(auc);
@@ -11768,6 +11885,8 @@ async function executeAuctionSnipe(cand) {
     if (!(minShown > 0)) { note('bid box empty'); return false; }
     const expected = aucMinBidOf(row);
     if (minShown < expected) { note('bid box ' + minShown + ' below computed minimum ' + expected); return false; }
+    // v16.0.2: re-check at bid time that the open-order list is still fresh, so the surplus cap uses current committed orbs.
+    if (!snipeOrdersFresh(Date.now())) { note('open buy orders not fresh - no snipe bid until Orders is re-read'); return false; }
     const budgetNow = snipeBudget(Date.now());
     if (minShown > cand.maxPay || minShown > budgetNow) { note('min bid ' + minShown + ' above ceiling ' + cand.maxPay + '/budget ' + budgetNow); return false; }
     // v16 lock: the executor re-checks the same static floor the evaluator used (1.35 day, 1.75 night lane), never a lower one.
@@ -11802,6 +11921,7 @@ async function executeAuctionSnipe(cand) {
       if (cand.lane) S.day.aucNightTries = (Number(S.day.aucNightTries) || 0) + 1;
       saveDay();
       snipeReleaseLocal(id);
+      try { teleNoteScriptBid(a, amt, Date.now()); } catch (_) {}   // v16.0.2: records the bid id so a settled win counts as a script win (the bid count itself is incremented just above)
       S.myAuctionBids.push({ id: a.id, status: 'open', endsAt: Number.isFinite(r.endsAt) ? r.endsAt : (Date.now() + SNIPE_EXT_MS), card: a.card, myBid: { status: 'top', amount: amt }, localPending: true, placedAt: r.placedAt });
       const ls = leftSec();
       snipeLeftNote(c.name, ls, 'bid ' + amt + 'o');
