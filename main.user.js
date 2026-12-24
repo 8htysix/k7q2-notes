@@ -1,7 +1,8 @@
 // ==UserScript==
 // @name         GD Gacha - Auto Opener (Points + Signed)
 // @namespace    http://tampermonkey.net/
-// @version      16.1.0
+// @version      16.1.1
+// v16.1.1 (Dec 24 2026): hotfix - at regen >= 4,900 the drain lifts the 4,000o top-up band and lets >= 0.80/o buys use the wallet down to live bids + max(1,500, largest open order) so cap guard unpins regen (band kept below the pin); 3 competing-top-above-cap placement failures in a row hold that targeted bucket 15 min (orderfail:targeted:<bucket>); cap guard refreshes a stale Tier-1 book before a Tier-2 placement.
 // v16.1.0 (Dec 24 2026): max points + max fill frequency (David 12:32 / 12:35 PM ET; 4:00 PM ET live test: quick-sell orbs land in the balance at once) on the v16.0.3 hotfix - Legendary Icons ranked by recent seller flow (captured sale tapes, 24 h + 72 h, sales <= 2,451o; unmeasured prints only while no measured print sells) with a sit penalty for unfilled slot-hours (6 h halves the rate); an unfilled Icon open >= 60 min is rotated to a >= 1.5x higher-flow Icon at <= its price + 100 (72 h concede, cancel budget); the Icon book probe opens unmeasured candidates first; 2-10 targeted Icons: Icon #3 opens at cash >= 4,000 and each further Icon needs 2,400o more of cash + duplicate quick-sell reserve (extras are never cancelled when the reserve shrinks, only not re-placed); open orders may run ahead of cash by 8 h regen + the duplicate reserve (<= 22,000o; 3,500o without direct sale credit; cfg.coverageOn = false restores the v16.0.1 wallet rule); DQS / SBO keep the wallet in the 4,000-4,200 band while an Icon-size order is open (top-up loss <= min(recycle cap, 0.85 pts/orb), never a last copy, no sale over 5,000, sessions trimmed to the copies that raise the most orbs per slot) and DQS funds a >= 0.88/o drain buy above the budget; drain single buy up to wallet - bids - max(1,500, largest open order + 600), below the pin never under committed - coverage, cheapest first on every view; generic E/M Legendary Holo 495o / Full Art 540o while no competing bid, 2 Holo streams; E/M Mythic Holo / Full Art generic stay retired; HUD order rows judge a card-specific order against that card's own competing top and show the card name (the 'Above floor' display bug); cfg.saleCreditDirect = false closes every sale-funded mode if the site ever moves sale proceeds to the refill queue; Copy Diag keeps book-vanish records and own auction-lot settle wallet reads.
 // v16.0.3 (Dec 24 2026): hotfix - per-card DQS / SBO sell only to fund a buy-order slot the wallet cannot fund (no more pre-fund / regen >= 3,000 / pin-forecast deadlock; paused only while regen is pinned >= 4,900, all 20 slots listed or the wallet already funds them); Hard & Insane Legendary Standard targeted orders check that print's fresh competing top before placing; an opened-level name mismatch holds only that print; drain may overspend past committed orders from regen 4,400 (0, ramping to 800o below 4,900; non-regen + 800 at >= 4,900), never below live bids + the largest open order.
 // v16.0.2 (Dec 24 2026): deep dive - targeted cancel matcher accepts the live glued "<name>Standard · <Rarity>" Orders label; targeted search waits for late results and a count-0 miss holds only that print; open orders re-read every 2 min; auction scan runs inside cap guard; script snipe bids recorded for the wins counter; targeted E/M Legendary Holo / Full Art re-enabled for every missing print incl. zero-copy levels; rounded cap-guard regen; cashSpendable formula in Copy Diag.
@@ -39,7 +40,7 @@
   if (window.__gdOpenerRunning) return;
   window.__gdOpenerRunning = true;
 
-  const VERSION = '16.1.0';
+  const VERSION = '16.1.1';
   const HUD_ID = 'gdao-v15-hud';
   const SOURCE_URL = 'https://raw.githubusercontent.com/8htysix/k7q2-notes/main/main.user.js';
 
@@ -2572,8 +2573,14 @@ function gdStateHardening(env) {
       lo = Math.min(lo, hi);
     }
     // v16.1 band: while DQS / SBO keep the wallet at 4,000-4,200 for Icon fills, the drain only spends above 4,000 (cash), so a drain
-    // buy never pulls orbs that a duplicate sale would then replace at a loss (sell -> drain loop). At every regen level.
-    if (Number(st.band) > 0) {
+    // buy never pulls orbs that a duplicate sale would then replace at a loss (sell -> drain loop). Below the pin only.
+    // v16.1.1 (live 17:54 ET Dec 24: pinned 5,000/5,000 with a 2,356o Icon open, band left hi = 1,000o and Surplus Drain found nothing
+    // >= 0.65/o under 1,000o): at regen >= 4,900 the band is lifted and >= 0.80/o buys may use the wallet down to live bids +
+    // max(1,500, largest open order) - the lost-fill floor without the 600o pad (5,000 - 2,356 = 2,644o) - so the drain unpins regen
+    // below 4,200 where cap guard turns off. With no band the v16.1 budgets are unchanged. Sub-0.80 buys keep their 1,000o per-buy cap (v16DrainBudgetForCore).
+    if (regen >= DRAIN_UNPIN_REGEN && Number(st.band) > 0) {
+      hi = Math.max(hi, Math.max(0, bal - held - Math.max(DRAIN_KEEP_MIN, largest)));
+    } else if (Number(st.band) > 0) {
       hi = Math.max(0, Math.min(hi, bal - held - Number(st.band)));
       lo = Math.min(lo, hi);
     }
@@ -4618,6 +4625,20 @@ function gdStateHardening(env) {
     }
     return !drawerOpen();
   }
+  // v16.1.1: consecutive 'competing top above the cap' targeted placement failures per bucket (live 17:42-17:51 ET Dec 24: hi-leg-std
+  // failed 19 times in a row, one print held each time, starving stale Tier-1 book probes and Surplus Drain). 3 in a row hold the
+  // targeted bucket 15 min through the existing orderfail:targeted:<bucket> quarantine; a placed targeted order in that bucket or a
+  // completed book probe of it resets the count.
+  const V1611_TOPCAP_FAILS = new Map();
+  function v1611ResetTopCapFails(bucketId) { V1611_TOPCAP_FAILS.delete(String(bucketId)); }
+  function v1611NoteTopCapFail(bucketId) {
+    const id = String(bucketId), n = (V1611_TOPCAP_FAILS.get(id) || 0) + 1;
+    if (n < 3) { V1611_TOPCAP_FAILS.set(id, n); return n; }
+    V1611_TOPCAP_FAILS.delete(id);
+    quarantine('orderfail:targeted:' + id, 15 * 60000);
+    diagTrace('orders', 'targeted ' + id + ': ' + n + ' competing-top-above-cap failures in a row - bucket held 15 min');
+    return n;
+  }
   async function executeBookProbe(bucket) {
     S.obs.bookChecks++;
     try {
@@ -4752,6 +4773,7 @@ function gdStateHardening(env) {
         ownFills: Array.isArray(prev.ownFills) ? prev.ownFills : [], openLog: prev.openLog && typeof prev.openLog === 'object' ? prev.openLog : {} };
       if (activePrints === 0 && liquid) diagTrace('probe', bucket.id + ' kept liquidity memory (0/' + quotes.length + ' sampled prints active, miss ' + misses + '/3)');
       saveBooks(); saveObs();
+      v1611ResetTopCapFails(bucket.id);   // v16.1.1: a completed fresh probe resets the bucket's competing-top failure count
       return true;
     } catch (e) {
       diagError('probe', e);
@@ -5895,7 +5917,7 @@ function gdStateHardening(env) {
         const pTop = targetedCompetingTop(pItem, Date.now());   // the open's own read, else a <= 30 min old ladder / bids map
         const pCeil = Math.floor(bucketPtsFor(opp.bucket, opp.targetKey) / LIVE_FLOOR_PPO);
         if (pTop === null) { holdPrint30('no fresh competing top read for the print'); return false; }
-        if (pTop + 1 > pCeil) { holdPrint30('competing top ' + pTop + 'o above the ' + LIVE_FLOOR_PPO + '/o cap ' + pCeil + 'o'); return false; }
+        if (pTop + 1 > pCeil) { holdPrint30('competing top ' + pTop + 'o above the ' + LIVE_FLOOR_PPO + '/o cap ' + pCeil + 'o'); v1611NoteTopCapFail(opp.bucket.id); return false; }
         if (pTop >= price) { diagSkip('targeted', 'competing top ' + pTop + 'o >= bid ' + price + 'o (repriced next tick)'); diagTrace('orders', 'targeted ' + opp.bucket.id + ' ' + name + ': fresh top ' + pTop + 'o >= bid ' + price + 'o - not placed, repriced next tick'); return false; }
       }
       const orderRadio = byText(panel, 'button, label, [role="radio"]', /^(Buy order|Order)$/i);
@@ -5915,6 +5937,7 @@ function gdStateHardening(env) {
         S.learn[opp.bucket.id] = Object.assign({ fills: 0, misses: 0, avgWaitMin: 60 }, S.learn[opp.bucket.id], { lastBid: price, lastAt: Date.now() });
         saveLearn();
         log('Placed targeted order ' + opp.bucket.id + ' (' + name + ') @ ' + price + 'o'); diagCount('targeted', 'placedTargeted');
+        v1611ResetTopCapFails(opp.bucket.id);   // v16.1.1
         return true;
       } finally {
         S.orderArm = null;
@@ -6923,7 +6946,14 @@ function gdStateHardening(env) {
       if (now >= (S.dupCancelNextAt || 0)) { const cp = orderCancelPlan(now); if (cp) return await executeCancelOrder(cp); }
       if (S.openOrders.length < FISH_MAX_OPEN) {
         const ranked = rankBuyOpportunities(now).filter((x) => x.affordable);
-        if (ranked.length) return await executePlaceOrder(ranked[0]);
+        if (ranked.length) {
+          // v16.1.1: a stale Tier-1 book (leg-icon, em-leg-fa, em-leg-holo, ...) is refreshed before a Tier-2 placement.
+          if (!ranked[0].bucket || ranked[0].bucket.tier !== 1) {
+            const t1 = nextBucketToProbe(now);
+            if (t1 && t1.tier === 1) return await executeBookProbe(t1);
+          }
+          return await executePlaceOrder(ranked[0]);
+        }
       }
       const dl = dailyDecision(now);
       if (dl) return dl.action === 'daily_orbs' ? await executeDailyOrbs() : await executeDailyPack();
