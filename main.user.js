@@ -1,7 +1,8 @@
 // ==UserScript==
 // @name         GD Gacha - Auto Opener (Points + Signed)
 // @namespace    http://tampermonkey.net/
-// @version      16.2.0
+// @version      16.2.1
+// v16.2.1 (Dec 25 2026): hotfix - DQS top-up loop: Collection search gets the card name trimmed (live q=COPYCAT+ found nothing), a top-up / arbitrage session carries backup candidates (up to 12, same trim score) so a not-found / locked / ambiguous / list-only card is replaced in the SAME session, picks stop at the orbs needed and never oversell past them, not-found cards are quarantined 6 h when other rows appeared and 30 min even when none did, ambiguous rows quarantined 6 h; targeted E/M Legendary Full Art / Holo retired (DEAD_TGT_MAX 2 -> 0: none planned or placed, open ones rotate out under the existing >= 3 h rotation rule). All hard locks unchanged.
 // v16.2.0 (Dec 25 2026): slot redeploy + 26 slots (David 8:3x AM ET "go ahead and push") - targeted E/M Legendary Full Art / Holo (0 fills in ~119 slot-h) capped at 2 combined and planned last; excess open ones rotate out one cancel at a time under the shared cancel budget (>= 3 h old, unfilled, only when a better stream is slot-blocked); em-leg-std takes up to 2 more active-tape prints (4 -> 6) below the 16-print harvest pool; buy-order slots 20 -> 26 with slots 21-26 reserved for active-tape targeted Legendary Icons and the generic E/M Legendary Holo / Full Art streams; a server open-order-limit reply at >= 20 open learns the cap for 24 h (effectiveMaxOpen, in Copy Diag) and every slot count / all-slots-listed gate follows it; Browse book probe settles up to 8 s more on a late render; By card same-name search (Megalovania) reads the selected level from its card instead of waiting for an item read the site had cached. Pricing, ladders, coverage 22,000o, Icon 2-10, cap guard and all hard locks unchanged.
 // v16.1.2 (Dec 24 2026): hotfix - a filled targeted buy order marks its exact print owned at once (in-memory holdings + persisted 24 h filled-print ledger), so the same print is never re-ordered before the next full Collection read (live: The Yangire 110500920 re-placed after its fill); targeted candidate pools and the targeted placer both refuse an owned or recently filled print.
 // v16.1.1 (Dec 24 2026): hotfix - at regen >= 4,900 the drain lifts the 4,000o top-up band and lets >= 0.80/o buys use the wallet down to live bids + max(1,500, largest open order) so cap guard unpins regen (band kept below the pin); 3 competing-top-above-cap placement failures in a row hold that targeted bucket 15 min (orderfail:targeted:<bucket>); cap guard refreshes a stale Tier-1 book before a Tier-2 placement.
@@ -42,7 +43,7 @@
   if (window.__gdOpenerRunning) return;
   window.__gdOpenerRunning = true;
 
-  const VERSION = '16.2.0';
+  const VERSION = '16.2.1';
   const HUD_ID = 'gdao-v15-hud';
   const SOURCE_URL = 'https://raw.githubusercontent.com/8htysix/k7q2-notes/main/main.user.js';
 
@@ -57,7 +58,7 @@
   const FISH_BASE_OPEN = 20;             // v16.2.0: non-premium streams never hold more than 20 slots
   const OPEN_CAP_LEARN_TTL_MS = 24 * 3600000;   // v16.2.0: a server open-order limit learned at >= 20 open is kept 24 h
   const DEAD_TGT_IDS = Object.freeze(['em-leg-fa', 'em-leg-holo']);   // v16.2.0: targeted E/M Legendary FA / Holo - 0 fills in ~119 slot-h
-  const DEAD_TGT_MAX = 2;                // v16.2.0: at most 2 of them open + planned (combined), planned after every other stream
+  const DEAD_TGT_MAX = 0;                // v16.2.1: 2 -> 0 (David, Dec 25 2026 10:38 AM ET) - targeted E/M Leg FA / Holo retired: none planned or placed, open ones rotate out
   const DEAD_TGT_ROT_MIN_AGE_MS = 3 * 3600000;  // v16.2.0: an excess one is rotated out only after 3 h unfilled
   const PROBE_SETTLE_MS = 8000;          // v16.2.0: Browse book probe settle window after the first 6 s read
   // v15.3.1: live 12:58-12:59 ET on v15.3.0 two generic placements (leg-icon 2,531o, em-leg-fa 600o) got no POST reply within 5 s although the leg-icon order did land;
@@ -7638,7 +7639,7 @@ function gdStateHardening(env) {
     return h1 ? { ok: true, why: 'How set to Sell now' } : { ok: false, why: 'row stays on List' };
   }
 
-  async function executeDqsBatch(cands) {
+  async function executeDqsBatch(cands, needOrbs) {
     if (!Array.isArray(cands) || !cands.length) return false;
     let searchInp = null, picking = false;
     const bail = async (why, selMiss) => {
@@ -7668,19 +7669,24 @@ function gdStateHardening(env) {
     const allowedKeys = new Set();
     const pickedCards = [];
     let totalStepped = 0, totalOrbs = 0, totalLoss = 0;
+    const need = Math.max(0, Number(needOrbs) || 0);   // v16.2.1: > 0 only for a top-up / arbitrage session
     let dqsLastInBatch = 0, dqsDupeInBatch = 0;
     const miss = { notFound: [], ambiguous: 0, locked: 0, protected: 0, bo: 0, list: 0 };
     for (let i = 0; i < cands.length; i++) {
       const item = cands[i];
       if (protectReason(item.card) || isZorin(item.card)) { miss.protected++; continue; }
-      setInputVal(searchInp, item.card.name);
+      if (need > 0 && totalOrbs >= need) break;   // v16.2.1: the top-up / arbitrage need is covered - backups stay untouched
+      // v16.2.1: a trailing space in the card name reached the Collection search (live q=COPYCAT+) and found nothing.
+      setInputVal(searchInp, String(item.card.name || '').trim());
       const rowsM = await dqsWaitRows(item.card);
       if (rowsM.length === 0) { miss.notFound.push(item); continue; }
-      if (rowsM.length > 1) { miss.ambiguous++; continue; }
+      if (rowsM.length > 1) { miss.ambiguous++; quarantine('dqs:' + item.card.key + ':' + modComboStr(item.card.modifiers), 6 * 3600000); continue; }
       const row = rowsM[0];
       if (dqsRowLocked(row)) { miss.locked++; quarantine('dqs:' + item.card.key + ':' + modComboStr(item.card.modifiers), 6 * 3600000); continue; }
       const cardId = item.card.key + ':' + modComboStr(item.card.modifiers);
-      const stepRes = await dqsStepRowSafely(row, item.qty, dqsActionBar() || document.body, cardId, totalStepped);
+      // v16.2.1: never step more copies than the orbs still needed.
+      const wantQty = need > 0 ? Math.min(item.qty, Math.max(1, Math.ceil((need - totalOrbs) / Math.max(1, item.qs)))) : item.qty;
+      const stepRes = await dqsStepRowSafely(row, wantQty, dqsActionBar() || document.body, cardId, totalStepped);
       if (stepRes.aborted) {
         S.obs.dqsAbort++;
         S.obs.abortReasons[stepRes.why] = (S.obs.abortReasons[stepRes.why] || 0) + 1;
@@ -7701,9 +7707,11 @@ function gdStateHardening(env) {
         pickedCards.push({ card: item.card, n: stepRes.stepped, orbs: stepRes.stepped * item.qs, pts: (item.totalLoss / item.qty) * stepRes.stepped });
       }
     }
-    // A card whose row never appeared is quarantined only when other rows did appear (the page itself worked).
+    // A card whose row never appeared is quarantined 6 h when other rows did appear (the page itself worked). v16.2.1: when no row
+    // appeared at all it is still quarantined 30 min - the picking list and the search box were both found, so the Collection Sell
+    // Custom UI was open - and the next batch moves on to other cards instead of retrying the same unfindable ones into a backoff.
     const anyRow = cands.length - miss.notFound.length - miss.protected > 0;
-    if (anyRow) for (const it of miss.notFound) quarantine('dqs:' + it.card.key + ':' + modComboStr(it.card.modifiers), 6 * 3600000);
+    for (const it of miss.notFound) quarantine('dqs:' + it.card.key + ':' + modComboStr(it.card.modifiers), anyRow ? 6 * 3600000 : 30 * 60000);
     const missTxt = 'picked ' + totalStepped + ' | not found ' + miss.notFound.length + ', ambiguous ' + miss.ambiguous + ', locked ' + miss.locked + ', buy-order rows ' + miss.bo + ', list-only rows ' + miss.list + ', protected ' + miss.protected;
     if (totalStepped === 0) { dqsZeroBackoff(missTxt); return bail('no copies picked (' + missTxt + ')', !anyRow); }
     diagTrace('dqs', missTxt);
@@ -7811,7 +7819,12 @@ function gdStateHardening(env) {
       else if (plan.action === 'hydrate_holdings') await executeHydrateHoldings();
       else if (plan.action === 'auc_list' && plan.cand) await executeAuctionList(plan.cand);
       else if (plan.action === 'sbo_sell' && plan.cand) await executeSboSell(plan.cand);
-      else if (plan.action === 'dqs_sell' && plan.cands) await executeDqsBatch(plan.cands);
+      else if (plan.action === 'dqs_sell' && plan.cands) {
+        // v16.2.1: top-up / arbitrage sessions carry backups and the orb need; fund mode keeps the planned list.
+        const dqsB = v161SellGate(Date.now(), 'dqs').mode !== 'fund' ? selectDqsBatch(Date.now()) : null;
+        if (dqsB && dqsB.cands.length) await executeDqsBatch(dqsB.cands, dqsB.needOrbs);
+        else await executeDqsBatch(plan.cands);
+      }
       });
 
       if (S.busy && location.pathname.startsWith('/market')) S.idleHome = { href: location.href, at: Date.now() };
@@ -9519,13 +9532,13 @@ function aucHoldbackInventory() {
 }
 
 // ── C. Sell selectors (v15.3.1 bodies with the λ24 cap and the holdback) ──
-function selectDqsCandidates(now) {
-  if (!cfg.dqsOn || S.colPartial) return [];
+function dqsCandidatePool(now) {
+  if (!cfg.dqsOn || S.colPartial) return null;
   rollDayIfNeeded(now);
-  if (S.day.dqsCopies >= DQS_DAY_COPY_CAP || S.day.dqsSessions >= DQS_DAY_SESS_CAP) return [];
+  if (S.day.dqsCopies >= DQS_DAY_COPY_CAP || S.day.dqsSessions >= DQS_DAY_SESS_CAP) return null;
   const gate = v161SellGate(now, 'dqs');
-  if (gate.why) return [];
-  if (now < (S.dqsNextAt || 0)) return [];
+  if (gate.why) return null;
+  if (now < (S.dqsNextAt || 0)) return null;
   const rRate = activeReinvestRate();
   const cap = recycleLossCap(now);
   const fundMode = gate.mode === 'fund';
@@ -9558,10 +9571,15 @@ function selectDqsCandidates(now) {
   cands.sort((a, b) => (a.lossPerOrb - b.lossPerOrb) || (b.totalOrbs - a.totalOrbs));
   // v16.0.0 dead-sale guard: a session (the first DQS_SESSION_CANDS cands) runs only when its orbs make an empty slot affordable
   // now; otherwise the copies wait (regen keeps closing the gap, so the same sale later funds a slot instead of a dead balance).
-  if (cands.length && fundMode) { const orbs = cands.slice(0, DQS_SESSION_CANDS).reduce((a, c) => a + c.totalOrbs, 0); if (!saleFundsSlot(now, orbs)) { saleHoldTrace('dqs', now, orbs); return []; } }
+  if (cands.length && fundMode) { const orbs = cands.slice(0, DQS_SESSION_CANDS).reduce((a, c) => a + c.totalOrbs, 0); if (!saleFundsSlot(now, orbs)) { saleHoldTrace('dqs', now, orbs); return null; } }
+  return { cands, fundMode, need: fundMode ? 0 : Math.max(0, gate.target - gate.cash) };
+}
+function selectDqsCandidates(now) {
+  const pool = dqsCandidatePool(now);
+  if (!pool) return [];
   // v16.1 top-up / arbitrage: the session sells only the orbs the mode needs (cheapest loss first), never a bank that pins regen.
-  if (cands.length && !fundMode) return v161TrimSession(cands, Math.max(0, gate.target - gate.cash));
-  return cands;
+  if (pool.cands.length && !pool.fundMode) return v161TrimSession(pool.cands, pool.need);
+  return pool.cands;
 }
 const DQS_SESSION_CANDS = 12;   // dqs_sell takes cands.slice(0, 12)
 // v16.1: cut a DQS candidate list to the copies that raise need orbs. A session holds at most 12 cands and the day has 30 sessions,
@@ -9589,6 +9607,32 @@ function v161TrimSession(cands, need) {
     got += q * c.qs;
   }
   return out;
+}
+// v16.2.1: the DQS session handed to executeDqsBatch. Fund mode: the pool as before (needOrbs 0, no orb cap). Top-up / arbitrage:
+// the v161TrimSession picks first (same order, same reduced quantities), then backup candidates - the rest of the pool in the same
+// trim-score order, each with its full sellable quantity - up to DQS_SESSION_CANDS in all, so a pick whose row is not found, locked,
+// ambiguous or list-only is replaced in the same session. executeDqsBatch stops at needOrbs and caps each pick to the orbs still needed.
+function selectDqsBatch(now) {
+  const pool = dqsCandidatePool(now);
+  if (!pool || !pool.cands.length) return { cands: [], needOrbs: 0 };
+  if (pool.fundMode) return { cands: pool.cands.slice(0, DQS_SESSION_CANDS), needOrbs: 0 };
+  const head = v161TrimSession(pool.cands, pool.need);
+  const idOf = (c) => c.card.key + ':' + modComboStr(c.card.modifiers);
+  const used = new Set(head.map(idOf));
+  const out = head.slice(0, DQS_SESSION_CANDS);
+  // one entry per print: holdings can list the same print on several rows, and a backup that repeats a pick is no backup
+  const seen = new Set(used);
+  const rest = pool.cands.filter((c) => { const id = idOf(c); if (seen.has(id)) return false; seen.add(id); return true; });
+  while (out.length < DQS_SESSION_CANDS && rest.length) {
+    let bi = 0, bs = Infinity;
+    for (let i = 0; i < rest.length; i++) {
+      const c = rest[i], qs = Math.max(1, Number(c.qs) || 0);
+      const sc = (Number(c.totalLoss) || 0) / Math.max(1, Number(c.totalOrbs) || 0) + V161_TRIM_SLOT_PTS / Math.max(1, Math.min(c.qty * qs, Math.max(1, pool.need)));
+      if (sc < bs || (sc === bs && qs > rest[bi].qs)) { bs = sc; bi = i; }
+    }
+    out.push(rest.splice(bi, 1)[0]);
+  }
+  return { cands: out, needOrbs: pool.need };
 }
 // True when crediting +orbs to the wallet makes at least one ranked empty-slot buy order affordable (same orderAffordable test the
 // scheduler uses). Pure what-if: S.wallet is restored before returning; no DOM, no network.
@@ -12686,7 +12730,7 @@ async function executeAuctionSnipe(cand) {
       burnsGenericPool, bucketPoolKeys, aucIsOpen, aucEndsAt, ingestAuctionRows, aucMinBidOf, ceil3sig, auctionScanDue, executeAuctionScan, setAuctionSortEnding, noteCancelDone, cancelPlanWhy, R_COMBO,
       sboItemDrawer, dailyPackListFresh, plainItemKey, seriesOf, aucSearchQuery, aucPickDetail, dqsRowsFor, dqsCollectionSearch, dqsPickTable, dqsGateReason, dayNetPts, liveTotalOf, nextDayState, hudTodayText, snipeRejectSummary, applyHoldingsRows, oppOf,
       noteOrderFills, isRecentlyFilledPrint, targetedOrderPrintKey, filledPrintLedger, reapplyFilledPrints,
-      FISH_BASE_OPEN, OPEN_CAP_LEARN_TTL_MS, DEAD_TGT_IDS, DEAD_TGT_MAX, DEAD_TGT_ROT_MIN_AGE_MS, PROBE_SETTLE_MS, effectiveMaxOpen, baseOpenCap, openCapLearned, isOpenCapError, noteOpenCapLimit,
+      FISH_BASE_OPEN, OPEN_CAP_LEARN_TTL_MS, DEAD_TGT_IDS, DEAD_TGT_MAX, selectDqsBatch, DEAD_TGT_ROT_MIN_AGE_MS, PROBE_SETTLE_MS, effectiveMaxOpen, baseOpenCap, openCapLearned, isOpenCapError, noteOpenCapLimit,
       isPremiumStream, isPremiumOrder, isDeadTgtStream, slotRoom, slotRoomFor, deadTgtRotatePlan, v1620SlotDiag, emLegStdMod, hitIsOn, panelLevelKey, v16IconCapNow,
     };
   }
