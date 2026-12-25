@@ -1,7 +1,8 @@
 // ==UserScript==
 // @name         GD Gacha - Auto Opener (Points + Signed)
 // @namespace    http://tampermonkey.net/
-// @version      16.2.1
+// @version      16.2.2
+// v16.2.2 (Dec 25 2026): hotfix - stale per-card bid data ("No card bid data" on open targeted orders while SBO/DQS is idle): when >= 1 targeted buy order is open and the passive /api/market/bids read is missing or >= 20 min old (+0-2 min jitter), a read-only refresh_market_bids step opens the Collection page (the live site loads /api/market/bids when the Collection page mounts; the Exchange Sell tab only loads /api/market/sellable), leaving and re-entering Collection when it is already open, and waits up to 6 s for the site's own bids read; a miss backs off 5 -> 10 -> 15 min, a fresh read resets it. Runs after order sync, before outbid cancels; never during rest, a 429 backoff or ahead of an imminent snipe / cap guard. No clicks besides nav links. Copy Diag Data line shows bids-refresh tries / ok / misses. All hard locks unchanged.
 // v16.2.1 (Dec 25 2026): hotfix - DQS top-up loop: Collection search gets the card name trimmed (live q=COPYCAT+ found nothing), a top-up / arbitrage session carries backup candidates (up to 12, same trim score) so a not-found / locked / ambiguous / list-only card is replaced in the SAME session, picks stop at the orbs needed and never oversell past them, not-found cards are quarantined 6 h when other rows appeared and 30 min even when none did, ambiguous rows quarantined 6 h; targeted E/M Legendary Full Art / Holo retired (DEAD_TGT_MAX 2 -> 0: none planned or placed, open ones rotate out under the existing >= 3 h rotation rule). All hard locks unchanged.
 // v16.2.0 (Dec 25 2026): slot redeploy + 26 slots (David 8:3x AM ET "go ahead and push") - targeted E/M Legendary Full Art / Holo (0 fills in ~119 slot-h) capped at 2 combined and planned last; excess open ones rotate out one cancel at a time under the shared cancel budget (>= 3 h old, unfilled, only when a better stream is slot-blocked); em-leg-std takes up to 2 more active-tape prints (4 -> 6) below the 16-print harvest pool; buy-order slots 20 -> 26 with slots 21-26 reserved for active-tape targeted Legendary Icons and the generic E/M Legendary Holo / Full Art streams; a server open-order-limit reply at >= 20 open learns the cap for 24 h (effectiveMaxOpen, in Copy Diag) and every slot count / all-slots-listed gate follows it; Browse book probe settles up to 8 s more on a late render; By card same-name search (Megalovania) reads the selected level from its card instead of waiting for an item read the site had cached. Pricing, ladders, coverage 22,000o, Icon 2-10, cap guard and all hard locks unchanged.
 // v16.1.2 (Dec 24 2026): hotfix - a filled targeted buy order marks its exact print owned at once (in-memory holdings + persisted 24 h filled-print ledger), so the same print is never re-ordered before the next full Collection read (live: The Yangire 110500920 re-placed after its fill); targeted candidate pools and the targeted placer both refuse an owned or recently filled print.
@@ -43,7 +44,7 @@
   if (window.__gdOpenerRunning) return;
   window.__gdOpenerRunning = true;
 
-  const VERSION = '16.2.1';
+  const VERSION = '16.2.2';
   const HUD_ID = 'gdao-v15-hud';
   const SOURCE_URL = 'https://raw.githubusercontent.com/8htysix/k7q2-notes/main/main.user.js';
 
@@ -985,6 +986,12 @@ function gdStateHardening(env) {
     lastOrderPost: null,
     marketBids: null,
     bidsAt: 0,
+    bidsRefreshTryAt: 0,     // v16.2.2: last refresh_market_bids attempt
+    bidsRefreshBefore: 0,    // S.bidsAt when that attempt started
+    bidsRefreshMisses: 0,    // consecutive attempts that did not advance S.bidsAt
+    bidsRefreshTries: 0,
+    bidsRefreshOk: 0,
+    bidsRefreshJitterMs: 0,
     liveAuctions: [],
     auctionsAt: 0,
     aucCache: new Map(),       // v15.3.0: auction rows merged by id (an item drawer read never wipes the list)
@@ -3899,6 +3906,10 @@ function gdStateHardening(env) {
     if (cfg.buyOrdersOn && !ordersFresh(now) && now >= (S.ordersSyncNextAt || 0)) {
       return { action: 'sync_orders', why: !S.ordersAt ? 'open buy orders never synced - reading Orders tab' : S.ordersNeedSync ? 'confirming open buy orders after a placement - reading Orders tab' : 'open buy orders read is stale - reading Orders tab' };
     }
+    // v16.2.2: refresh stale per-card bid data before outbid cancels / placement read it (after sync, snipe and cap guard).
+    if (cfg.buyOrdersOn && ordersFresh(now) && bidsRefreshDue(now)) {
+      return { action: 'refresh_market_bids', why: 'per-card bid data ' + (Number(S.bidsAt) > 0 ? diagAge(S.bidsAt, now) : 'never read') + ' with targeted orders open - re-reading Collection page' };
+    }
     if (cfg.buyOrdersOn && ordersFresh(now) && now >= (S.dupCancelNextAt || 0)) {
       const cp = orderCancelPlan(now);
       if (cp) return { action: 'cancel_order', plan: cp, why: cancelPlanWhy(cp) };
@@ -6273,6 +6284,73 @@ function gdStateHardening(env) {
     return ok;
   }
 
+  // v16.2.2: per-card bid data for open targeted orders comes from the passive /api/market/bids capture (S.marketBids / S.bidsAt,
+  // TARGET_TOP_MAX_AGE_MS 30 min). Live site bundles (Dec 25 2026): that read is made by the Collection page when it mounts (and by
+  // the Collection sell sheet); the Exchange Sell tab loads only /api/market/sellable + sell orders, and Browse loads listings.
+  // While SBO/DQS is idle nothing re-opens Collection, so the read ages out and targeted rows show "No card bid data" and
+  // targetedOutbidCancelPlan cannot see outbids. refresh_market_bids re-opens Collection read-only (nav links only).
+  const BIDS_REFRESH_AGE_MS = 20 * 60000;
+  const BIDS_REFRESH_JITTER_MS = 2 * 60000;
+  const BIDS_REFRESH_BACKOFF_MS = [5 * 60000, 10 * 60000, 15 * 60000];
+  function bidsRefreshBackoffLeft(now) {
+    const tries = Number(S.bidsRefreshTryAt) || 0;
+    if (!tries) return 0;
+    // An attempt whose outcome was never recorded (step cut off) counts as a miss.
+    const misses = Math.max(Number(S.bidsRefreshMisses) || 0, (Number(S.bidsAt) || 0) > (Number(S.bidsRefreshBefore) || 0) ? 0 : 1);
+    if (!misses) return 0;
+    const wait = BIDS_REFRESH_BACKOFF_MS[Math.min(misses, BIDS_REFRESH_BACKOFF_MS.length) - 1];
+    return Math.max(0, tries + wait - now);
+  }
+  function bidsRefreshDue(now) {
+    if (!cfg.buyOrdersOn) return false;
+    if (!Array.isArray(S.openOrders) || !S.openOrders.some((o) => o && isTargetedOrder(o))) return false;
+    const at = Number(S.bidsAt) || 0;
+    if (at > 0 && now - at < BIDS_REFRESH_AGE_MS + (Number(S.bidsRefreshJitterMs) || 0)) return false;
+    return bidsRefreshBackoffLeft(now) === 0;
+  }
+  // The Collection page is recognised by its own search box (no location read).
+  function onCollectionPage() {
+    return !!dqsCollectionSearch() || $$('input[placeholder="Search your collection"], input[aria-label^="Search by level"]').some((i) => !i.closest('#' + HUD_ID) && shown(i));
+  }
+  async function executeRefreshMarketBids() {
+    const t0 = Number(S.bidsAt) || 0;
+    S.bidsRefreshTryAt = Date.now();
+    S.bidsRefreshBefore = t0;
+    S.bidsRefreshTries = (Number(S.bidsRefreshTries) || 0) + 1;
+    let ok = false, why = '';
+    try {
+      if (onCollectionPage()) {
+        // Already mounted: the Collection page only reads /api/market/bids when it mounts, so leave and come back.
+        const navLink = (re) => $$('a, button').find((el) => !el.closest('#' + HUD_ID) && shown(el) && re.test(txt(el))) || null;
+        const away = navLink(/^Market$/i) || navLink(/^(Home|GD Gacha)$/i);
+        if (!away || !(await hpress(away))) why = 'could not leave the Collection page';
+        else if (!(await waitFor(() => !onCollectionPage(), 8000))) why = 'Collection page did not close';
+        else await pace(600, 1200);
+      }
+      if (!why) {
+        if (!(await goCollection())) why = 'Collection page not reachable';
+        else {
+          await waitFor(() => (Number(S.bidsAt) || 0) > t0, 6000);
+          ok = (Number(S.bidsAt) || 0) > t0;
+          if (!ok) why = 'Collection page did not deliver /api/market/bids';
+        }
+      }
+    } catch (e) { diagError('bids-refresh', e); why = String(e && e.message || e); }
+    if (ok) {
+      S.bidsRefreshMisses = 0;
+      S.bidsRefreshOk = (Number(S.bidsRefreshOk) || 0) + 1;
+      S.bidsRefreshJitterMs = rnd(0, BIDS_REFRESH_JITTER_MS);
+      const mb = S.marketBids;
+      diagTrace('bids', 'market bids refreshed via Collection page (' + (mb && mb.items && typeof mb.items === 'object' ? Object.keys(mb.items).length : 0) + ' item bids)');
+    } else {
+      S.bidsRefreshMisses = (Number(S.bidsRefreshMisses) || 0) + 1;
+      const wait = BIDS_REFRESH_BACKOFF_MS[Math.min(S.bidsRefreshMisses, BIDS_REFRESH_BACKOFF_MS.length) - 1];
+      if (/not reachable/.test(why)) diagSelMiss('bids', why);
+      diagTrace('bids', 'market bids refresh missed: ' + why + ' - retry in ' + Math.round(wait / 60000) + ' min');
+    }
+    return ok;
+  }
+
   async function goExchangeSeg(label) {
     if (!(await goMarket(null))) return false;
     const ex = byText(document, 'button[aria-pressed]', /^Exchange$/);
@@ -7813,6 +7891,7 @@ function gdStateHardening(env) {
       else if (plan.action === 'cap_guard') await executeCapGuard();
       else if (plan.action === 'place_order' && plan.opp) await executePlaceOrder(plan.opp);
       else if (plan.action === 'sync_orders') await executeSyncOrders();
+      else if (plan.action === 'refresh_market_bids') await executeRefreshMarketBids();
       else if (plan.action === 'cancel_order' && plan.plan) await executeCancelOrder(plan.plan);
       else if (plan.action === 'auction_scan') await executeAuctionScan();
       else if (plan.action === 'probe_book' && plan.bucket) await executeBookProbe(plan.bucket);
@@ -8033,7 +8112,7 @@ function gdStateHardening(env) {
         ' | auction listings ' + (S.day.aucListed || 0) + '/' + AUC_DAY_CAP + ' | active quarantines ' + quar.length + (quar.length ? ' [' + quar.slice(0, 8).map(([k, t]) => k + ' ' + diagDur(Number(t) - now)).join(', ') + (quar.length > 8 ? ', ...' : '') + ']' : ''));
       L.push('Arms: sell=' + !!S.sellArm + ' sellNow=' + !!S.sellNowArm + ' order=' + !!S.orderArm + ' cancel=' + !!S.cancelArm + ' aucList=' + !!S.aucListArm + ' aucBid=' + !!S.aucBidArm + ' | Interlock blocks ' + S.interlockBlocked + ' | banned controls refused ' + S.tradeInRefused + ' | Rules/TOS gate ' + (agreeGate() ? 'OPEN' : 'closed'));
       L.push(lsFootprintLine(now));
-      L.push('Data: holdings ' + (S.colPartial ? 'PARTIAL' : S.holdings.length + ' stacks') + ' (read ' + diagAge(S.colAt, now) + ')' + (S.colPartial && S.holdMissing ? ', ' + S.holdMissing + ' rows missing versions' : '') + (S.colPartial && S.obs.lastHoldingsSyncFail ? ', last sync: ' + S.obs.lastHoldingsSyncFail : '') + ' | orders synced ' + diagAge(S.ordersAt, now) + (S.ordersNeedSync ? ' (re-read pending)' : '') + (S.obs.lastOrdersSyncFail && !ordersFresh(now) ? ' (last sync failed: ' + S.obs.lastOrdersSyncFail + ')' : '') + ' | bids ' + diagAge(S.bidsAt, now) + ' | auctions ' + diagAge(S.auctionsAt, now) + ' | catalog packs ' + Object.keys(S.catalog || {}).length + ' | sellable ' + (S.sellable ? 'yes' : 'no') + ' | update available ' + (S.updateAvail || 'no'));
+      L.push('Data: holdings ' + (S.colPartial ? 'PARTIAL' : S.holdings.length + ' stacks') + ' (read ' + diagAge(S.colAt, now) + ')' + (S.colPartial && S.holdMissing ? ', ' + S.holdMissing + ' rows missing versions' : '') + (S.colPartial && S.obs.lastHoldingsSyncFail ? ', last sync: ' + S.obs.lastHoldingsSyncFail : '') + ' | orders synced ' + diagAge(S.ordersAt, now) + (S.ordersNeedSync ? ' (re-read pending)' : '') + (S.obs.lastOrdersSyncFail && !ordersFresh(now) ? ' (last sync failed: ' + S.obs.lastOrdersSyncFail + ')' : '') + ' | bids ' + diagAge(S.bidsAt, now) + ' | bids refresh ' + (Number(S.bidsRefreshTries) || 0) + ' tries / ' + (Number(S.bidsRefreshOk) || 0) + ' ok / ' + (Number(S.bidsRefreshMisses) || 0) + ' miss' + (S.bidsRefreshTryAt ? ', last try ' + diagAge(S.bidsRefreshTryAt, now) : '') + (bidsRefreshBackoffLeft(now) > 0 ? ', backoff ' + diagDur(bidsRefreshBackoffLeft(now)) : '') + ' | auctions ' + diagAge(S.auctionsAt, now) + ' | catalog packs ' + Object.keys(S.catalog || {}).length + ' | sellable ' + (S.sellable ? 'yes' : 'no') + ' | update available ' + (S.updateAvail || 'no'));
     });
 
     L.push('');
@@ -8359,6 +8438,7 @@ function gdStateHardening(env) {
     if (a === 'daily_orbs') return 'Claiming free Daily Orbs';
     if (a === 'daily_pack') return 'Opening the free Daily pack';
     if (a === 'hydrate_holdings') return 'Reading your Collection';
+    if (a === 'refresh_market_bids') return 'Refreshing card bid data';
     if (a === 'sync_orders') return 'Syncing Orders';
     if (a === 'cancel_order') return /^rebalance/.test(why) ? 'Moving a buy order to a faster-filling slot' : /^cancel overpriced|^cancel underpriced/.test(why) ? 'Re-pricing a buy order' : 'Cleaning up buy orders';
     if (a === 'auction_scan') return 'Checking auctions ending soon';
@@ -12730,6 +12810,7 @@ async function executeAuctionSnipe(cand) {
       burnsGenericPool, bucketPoolKeys, aucIsOpen, aucEndsAt, ingestAuctionRows, aucMinBidOf, ceil3sig, auctionScanDue, executeAuctionScan, setAuctionSortEnding, noteCancelDone, cancelPlanWhy, R_COMBO,
       sboItemDrawer, dailyPackListFresh, plainItemKey, seriesOf, aucSearchQuery, aucPickDetail, dqsRowsFor, dqsCollectionSearch, dqsPickTable, dqsGateReason, dayNetPts, liveTotalOf, nextDayState, hudTodayText, snipeRejectSummary, applyHoldingsRows, oppOf,
       noteOrderFills, isRecentlyFilledPrint, targetedOrderPrintKey, filledPrintLedger, reapplyFilledPrints,
+      bidsRefreshDue, bidsRefreshBackoffLeft, executeRefreshMarketBids, goCollection,
       FISH_BASE_OPEN, OPEN_CAP_LEARN_TTL_MS, DEAD_TGT_IDS, DEAD_TGT_MAX, selectDqsBatch, DEAD_TGT_ROT_MIN_AGE_MS, PROBE_SETTLE_MS, effectiveMaxOpen, baseOpenCap, openCapLearned, isOpenCapError, noteOpenCapLimit,
       isPremiumStream, isPremiumOrder, isDeadTgtStream, slotRoom, slotRoomFor, deadTgtRotatePlan, v1620SlotDiag, emLegStdMod, hitIsOn, panelLevelKey, v16IconCapNow,
     };
