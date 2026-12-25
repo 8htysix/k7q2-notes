@@ -1,7 +1,8 @@
 // ==UserScript==
 // @name         GD Gacha - Auto Opener (Points + Signed)
 // @namespace    http://tampermonkey.net/
-// @version      16.1.1
+// @version      16.1.2
+// v16.1.2 (Dec 24 2026): hotfix - a filled targeted buy order marks its exact print owned at once (in-memory holdings + persisted 24 h filled-print ledger), so the same print is never re-ordered before the next full Collection read (live: The Yangire 110500920 re-placed after its fill); targeted candidate pools and the targeted placer both refuse an owned or recently filled print.
 // v16.1.1 (Dec 24 2026): hotfix - at regen >= 4,900 the drain lifts the 4,000o top-up band and lets >= 0.80/o buys use the wallet down to live bids + max(1,500, largest open order) so cap guard unpins regen (band kept below the pin); 3 competing-top-above-cap placement failures in a row hold that targeted bucket 15 min (orderfail:targeted:<bucket>); cap guard refreshes a stale Tier-1 book before a Tier-2 placement.
 // v16.1.0 (Dec 24 2026): max points + max fill frequency (David 12:32 / 12:35 PM ET; 4:00 PM ET live test: quick-sell orbs land in the balance at once) on the v16.0.3 hotfix - Legendary Icons ranked by recent seller flow (captured sale tapes, 24 h + 72 h, sales <= 2,451o; unmeasured prints only while no measured print sells) with a sit penalty for unfilled slot-hours (6 h halves the rate); an unfilled Icon open >= 60 min is rotated to a >= 1.5x higher-flow Icon at <= its price + 100 (72 h concede, cancel budget); the Icon book probe opens unmeasured candidates first; 2-10 targeted Icons: Icon #3 opens at cash >= 4,000 and each further Icon needs 2,400o more of cash + duplicate quick-sell reserve (extras are never cancelled when the reserve shrinks, only not re-placed); open orders may run ahead of cash by 8 h regen + the duplicate reserve (<= 22,000o; 3,500o without direct sale credit; cfg.coverageOn = false restores the v16.0.1 wallet rule); DQS / SBO keep the wallet in the 4,000-4,200 band while an Icon-size order is open (top-up loss <= min(recycle cap, 0.85 pts/orb), never a last copy, no sale over 5,000, sessions trimmed to the copies that raise the most orbs per slot) and DQS funds a >= 0.88/o drain buy above the budget; drain single buy up to wallet - bids - max(1,500, largest open order + 600), below the pin never under committed - coverage, cheapest first on every view; generic E/M Legendary Holo 495o / Full Art 540o while no competing bid, 2 Holo streams; E/M Mythic Holo / Full Art generic stay retired; HUD order rows judge a card-specific order against that card's own competing top and show the card name (the 'Above floor' display bug); cfg.saleCreditDirect = false closes every sale-funded mode if the site ever moves sale proceeds to the refill queue; Copy Diag keeps book-vanish records and own auction-lot settle wallet reads.
 // v16.0.3 (Dec 24 2026): hotfix - per-card DQS / SBO sell only to fund a buy-order slot the wallet cannot fund (no more pre-fund / regen >= 3,000 / pin-forecast deadlock; paused only while regen is pinned >= 4,900, all 20 slots listed or the wallet already funds them); Hard & Insane Legendary Standard targeted orders check that print's fresh competing top before placing; an opened-level name mismatch holds only that print; drain may overspend past committed orders from regen 4,400 (0, ramping to 800o below 4,900; non-regen + 800 at >= 4,900), never below live bids + the largest open order.
@@ -40,7 +41,7 @@
   if (window.__gdOpenerRunning) return;
   window.__gdOpenerRunning = true;
 
-  const VERSION = '16.1.1';
+  const VERSION = '16.1.2';
   const HUD_ID = 'gdao-v15-hud';
   const SOURCE_URL = 'https://raw.githubusercontent.com/8htysix/k7q2-notes/main/main.user.js';
 
@@ -1272,6 +1273,7 @@ function gdStateHardening(env) {
       const day = S.day;
       if (!day.fillSeen || typeof day.fillSeen !== 'object' || Array.isArray(day.fillSeen)) day.fillSeen = {};
       const seen = day.fillSeen;
+      const seenBeforeFills = Object.assign({}, seen);   // v16.1.2: fill deltas as they were before this read
       let changed = false;
       const all = (open || []).concat(closed);
       // One-time repair of v15.0.0 day state that counted fills but never credited points.
@@ -1327,6 +1329,7 @@ function gdStateHardening(env) {
       if (ids.length > 300) for (const id of ids.slice(0, ids.length - 300)) delete seen[id];
       if (noteOrderClosures(closed)) changed = true;
       if (changed) saveDay();
+      noteTargetedFillsOwned(data, seenBeforeFills);
     } catch (e) { diagError('day-fills', e); }
   }
   // v15.3.0 (Q3): 7-day own-fill evidence per bucket (max 20), persisted with the books.
@@ -1649,12 +1652,14 @@ function gdStateHardening(env) {
       S.holdMissing = missing;
       // Keep the last complete score on the panel; never publish a version-less score as the live total.
       if (S.day.ptsStartVerified === true && S.day.ptsNow !== null) { /* keep */ }
+      reapplyFilledPrints();
       diagTrace('holdings', 'partial holdings read: ' + missing + '/' + rows.length + ' rows missing version metadata');
       return false;
     }
     S.colPartial = false;
     S.holdMissing = 0;
     S.pendingHoldings = null;
+    reapplyFilledPrints();
     anchorDayScore(score);
     return true;
   }
@@ -1703,6 +1708,8 @@ function gdStateHardening(env) {
   }
 
   function forgetSoldCopies(soldUids, soldKeys) {
+    const ledgerBefore = new Map();   // v16.1.2: real (Collection-backed) copies of ledger prints before this disposal
+    try { for (const pk of Object.keys(filledPrintLedger(Date.now()))) { const h = S.holdingsByPrint instanceof Map ? S.holdingsByPrint.get(pk) : null; if (h && !h.filledLedger) ledgerBefore.set(pk, true); } } catch (_) {}
     const uidSet = new Set((soldUids || []).map(String));
     const keyCounts = new Map();
     if (Array.isArray(soldKeys)) {
@@ -1740,6 +1747,16 @@ function gdStateHardening(env) {
       else S.holdingsByPrint.set(pk, { card: c, n: c.n });
       S.holdingsByUid.set(c.uid, c);
     }
+    try {
+      const m = filledPrintLedger(Date.now());
+      let ch = false;
+      for (const pk of ledgerBefore.keys()) {
+        const h = S.holdingsByPrint.get(pk);
+        if ((!h || h.filledLedger) && m[pk]) { const at = Number(typeof m[pk] === 'object' ? m[pk].at : m[pk]) || Date.now(); m[pk] = { at, gone: Date.now() }; ch = true; }
+      }
+      if (ch) saveObs();
+    } catch (_) {}
+    reapplyFilledPrints();
     return removed;
   }
 
@@ -2483,6 +2500,111 @@ function gdStateHardening(env) {
     { id: 'em-leg-std',    set: 'easy-medium', setLbl: 'Easy & Medium', rarity: 'legendary', combo: '',              verLbl: 'Standard',       diff: 'Easy',    qs: 75,   pts: cardBasePts({ rarity: 'legendary', modifiers: [] }),                 generic: false, targeted: true,  tier: 2, needPrintTop: true, targetedMax: 4 },
     { id: 'hi-leg-std',    set: 'hard-insane', setLbl: 'Hard & Insane', rarity: 'legendary', combo: '',              verLbl: 'Standard',       diff: 'Hard',    qs: 150,  pts: cardBasePts({ rarity: 'legendary', modifiers: [] }),                 generic: false, targeted: true,  tier: 2, verifyPrintTop: true },
   ];
+
+  // v16.1.2: post-fill duplicate guard. A filled targeted (plain| / special|) buy order marks its exact unsigned print owned
+  // right away: in S.holdingsByPrint / S.holdingsByKey, and in the persisted ledger S.obs.filledPrints (pk -> { at, gone }),
+  // which survives a reload and a stale / partial Collection read for 24 h. Our own SBO / DQS disposal of the last copy sets gone.
+  const FILLED_PRINT_MAX_AGE_MS = 24 * 3600000;
+  const FILLED_PRINT_MAX = 200;
+  function filledPrintLedger(now) {
+    if (!S.obs || typeof S.obs !== 'object') S.obs = {};
+    let m = S.obs.filledPrints;
+    if (!m || typeof m !== 'object' || Array.isArray(m)) m = S.obs.filledPrints = {};
+    const t = Number(now) || Date.now();
+    const atOf = (pk) => Number(m[pk] && typeof m[pk] === 'object' ? m[pk].at : m[pk]) || 0;
+    for (const pk of Object.keys(m)) {
+      const at = atOf(pk);
+      if (pk === '__proto__' || !(at > 0) || t - at > FILLED_PRINT_MAX_AGE_MS) delete m[pk];
+    }
+    const keys = Object.keys(m);
+    if (keys.length > FILLED_PRINT_MAX) {
+      keys.sort((a, b) => atOf(a) - atOf(b));
+      for (const pk of keys.slice(0, keys.length - FILLED_PRINT_MAX)) delete m[pk];
+    }
+    return m;
+  }
+  // Exact print key "<key>:<rarity>:<combo>:-
+  function targetedOrderPrintKey(o) {
+    if (!o || typeof o.item !== 'string') return null;
+    const p = o.item.split('|');
+    if ((p[0] !== 'plain' && p[0] !== 'special') || !p[1]) return null;
+    if (p.length >= 4 && Number(p[3]) > 1) return null;
+    const combo = String(p[2] || '').split('+').filter(Boolean).map((x) => (x === 'holo' ? 'foil' : x)).join('+');
+    const key = String(p[1]);
+    let rarity = (o.card && typeof o.card.rarity === 'string' && o.card.rarity) || '';
+    if (!rarity) { const b = BUY_BUCKETS.find((x) => x.targeted && x.combo === combo && orderMatchesBucket(o, x)); if (b) rarity = b.rarity; }
+    if (!rarity) { const rs = [...new Set(BUY_BUCKETS.filter((x) => x.targeted && x.combo === combo).map((x) => x.rarity))]; if (rs.length === 1) rarity = rs[0]; }
+    if (!rarity) { const owned = (Array.isArray(S.holdings) ? S.holdings : []).find((c) => c && String(c.key) === key && c.rarity); if (owned) rarity = owned.rarity; }
+    if (!rarity) return null;
+    return key + ':' + rarity + ':' + combo + ':-';
+  }
+  function creditFilledPrintToHoldings(pk) {
+    if (!(S.holdingsByPrint instanceof Map)) S.holdingsByPrint = new Map();
+    if (!(S.holdingsByKey instanceof Map)) S.holdingsByKey = new Map();
+    if (S.holdingsByPrint.has(pk)) return;
+    const bits = pk.split(':');
+    S.holdingsByPrint.set(pk, { card: { key: bits[0], rarity: bits[1], modifiers: bits[2] ? bits[2].split('+') : [], name: bits[0], uid: 'fill:' + pk }, n: 1, filledLedger: true });
+    S.holdingsByKey.set(bits[0], (Number(S.holdingsByKey.get(bits[0])) || 0) + 1);
+  }
+  const ledgerAt = (e) => Number(e && typeof e === 'object' ? e.at : e) || 0;
+  const ledgerGone = (e) => !!(e && typeof e === 'object' && e.gone);
+  function noteFilledPrint(pk, at, isNewFill) {
+    if (!pk) return false;
+    const now = Date.now();
+    const m = filledPrintLedger(now);
+    const e = m[pk];
+    const t = Number(at) > 0 ? Math.min(now, Number(at)) : now;
+    // Disposed by our own sale: only a fill that happened after the disposal marks it again.
+    if (ledgerGone(e) && !(isNewFill && t > Number(e.gone))) return false;
+    m[pk] = { at: ledgerGone(e) ? t : Math.max(ledgerAt(e), t), gone: 0 };
+    creditFilledPrintToHoldings(pk);
+    return true;
+  }
+  function isRecentlyFilledPrint(pk, now) {
+    if (!pk) return false;
+    const e = filledPrintLedger(now)[pk];
+    return !!e && !ledgerGone(e);
+  }
+  // After any holdings rebuild: ledger prints still count as owned unless our own sale disposed them.
+  function reapplyFilledPrints() {
+    try {
+      const m = filledPrintLedger(Date.now());
+      for (const pk of Object.keys(m)) if (!ledgerGone(m[pk])) creditFilledPrintToHoldings(pk);
+    } catch (_) {}
+  }
+  // Orders-tab rows: every targeted order with filled > 0 (new fill, or an already counted / closed filled row).
+  function noteTargetedFillsOwned(data, seenBefore) {
+    try {
+      if (!data || typeof data !== 'object') return;
+      const now = Date.now();
+      const seen = seenBefore && typeof seenBefore === 'object' ? seenBefore : {};
+      let changed = false;
+      const rows = (Array.isArray(data.open) ? data.open.map((o) => [o, false]) : []).concat(Array.isArray(data.closed) ? data.closed.map((o) => [o, true]) : []);
+      for (const [o, closed] of rows) {
+        if (!o || typeof o !== 'object' || String(o.side || 'buy') !== 'buy') continue;
+        const filled = Math.max(0, Math.floor(Number(o.filled) || 0));
+        if (!(filled > 0)) continue;
+        const pk = targetedOrderPrintKey(o);
+        if (!pk) continue;
+        const id = o.id === undefined || o.id === null ? '' : String(o.id);
+        const known = id && Object.prototype.hasOwnProperty.call(seen, id);
+        const isNewFill = known ? filled > Math.max(0, Math.floor(Number(seen[id]) || 0)) : false;
+        let at = Date.parse(o.lastFillAt || '') || (closed ? Date.parse(o.closedAt || '') : 0) || Date.parse(o.updatedAt || '') || 0;
+        if (!at && isNewFill) at = now;
+        if (!at && !closed) at = Date.parse(o.createdAt || o.created || '') || 0;
+        if (!at && known === false && closed) {
+          // First sight of a closed filled row without a close time: only if it was created inside the horizon.
+          at = Date.parse(o.createdAt || o.created || '') || 0;
+        }
+        if (!at) continue;                                   // undated old row: never guess it is recent
+        if (now - at > FILLED_PRINT_MAX_AGE_MS) continue;     // older than the ledger horizon
+        const before = JSON.stringify(filledPrintLedger(now)[pk] || null);
+        const did = noteFilledPrint(pk, at, isNewFill || known === false);
+        if (did && JSON.stringify(filledPrintLedger(now)[pk] || null) !== before) changed = true;
+      }
+      if (changed) saveObs();
+    } catch (e) { try { diagError('filled-prints', e); } catch (_) {} }
+  }
   // v15.3.0 per-level seller arrival constants r_combo (fills / level / hour), fitted on the Dec 23 2026 generic fills over the
   // 60 E/M zero-copy and 8 Extreme zero-copy icon levels; cfg.rCombo overrides per bucket id. No E/M golden supply exists (removed).
   const UNKNOWN_POOL_LEVELS = 10;
@@ -2713,7 +2835,7 @@ function gdStateHardening(env) {
     for (let i = 0; i < pool.length; i++) {
       const k = pool[i];
       const pk = k + ':' + bucket.rarity + ':' + bucket.combo + ':-';
-      const hasExact = S.holdingsByPrint.has(pk);
+      const hasExact = S.holdingsByPrint.has(pk) || isRecentlyFilledPrint(pk, Date.now());   // v16.1.2: exact unsigned print only
       const hasAny = S.holdingsByKey.has(k);
       if (!hasExact) {
         unownedExact++;
@@ -5164,7 +5286,7 @@ function gdStateHardening(env) {
       return !!b && (ctx.orderMatchesBucket ? !!ctx.orderMatchesBucket(o, b) : true);
     }
     const openStd = () => (Array.isArray(S.openOrders) ? S.openOrders : []).filter((o) => isStdOrder(o));
-    const ownsPrint = (key) => !!(S.holdingsByPrint && S.holdingsByPrint.has && S.holdingsByPrint.has(String(key) + ':legendary::-'));
+    const ownsPrint = (key) => !!(S.holdingsByPrint && S.holdingsByPrint.has && S.holdingsByPrint.has(String(key) + ':legendary::-')) || isRecentlyFilledPrint(String(key) + ':legendary::-', Date.now());
 
     // ── per-print book (never the generic bucket book) ──
     function mineOn(item) { return (Array.isArray(S.openOrders) ? S.openOrders : []).filter((o) => o && String(o.item || '') === item).map((o) => Math.floor(num(o.price))); }
@@ -5796,6 +5918,7 @@ function gdStateHardening(env) {
     if (S.openOrders.length >= FISH_MAX_OPEN) { diagSkip('orders', 'all ' + FISH_MAX_OPEN + ' slots open'); return false; }
     if (opp.mode === 'generic' && genericOpenOrders(opp.bucket).length >= streamCapOf(opp.bucket)) { diagSkip('orders', 'generic stream ' + opp.bucket.id + ' already at its cap ' + streamCapOf(opp.bucket) + ' (re-counted before placing)'); return false; }
     if (opp.mode === 'targeted' && opp.targetKey && S.openOrders.some((o) => o && String(o.item || '') === 'plain|' + opp.targetKey + '|' + opp.bucket.combo + '|1')) { diagSkip('targeted', 'print already has an open order (re-counted before placing)'); return false; }
+    if (opp.mode === 'targeted' && opp.targetKey && opp.bucket) { const fpk = String(opp.targetKey) + ':' + opp.bucket.rarity + ':' + opp.bucket.combo + ':-'; if ((S.holdingsByPrint instanceof Map && S.holdingsByPrint.has(fpk)) || isRecentlyFilledPrint(fpk, Date.now())) { diagSkip('targeted', 'print already owned or filled in the last 24 h (post-fill dupe guard): ' + fpk); return false; } }   // v16.1.2
     if (!walletCoversCommitted(opp.bid)) { diagSkip('orders', 'wallet would be over-committed by this order'); return false; }
     // v15.0.4: never place while the real open-order list is unknown or stale, when 4 are open, or on a bucket already open.
     if (!ordersFresh(Date.now())) { S.ordersNeedSync = true; diagSkip('orders', 'open orders not synced'); diagTrace('orders', 'placement held: open buy orders not synced yet'); return false; }
@@ -8265,6 +8388,7 @@ function gdStateHardening(env) {
     installDiagErrorHooks();
     clearOrderFailOnVersionChange();
     quarBootSweep(Date.now());
+    reapplyFilledPrints();   // v16.1.2
     if (document.body) buildHud();
     else document.addEventListener('DOMContentLoaded', buildHud, { once: true });
     GDH().electLeader(window.__GD_TEST_MODE__ ? null : startScheduler);   // Web Locks leader (storage-lease fallback); passive tabs never schedule
@@ -12449,6 +12573,7 @@ async function executeAuctionSnipe(cand) {
       provenFillOf, soldInfoOf, lfEscapeBidOf, lfCurve, sparseBucket, targetedBidFor, itemTopExMine, genericRateOf, targetedRateOf, noteOwnFill, noteOrderClosures, noteSlotSample, dayClosures, shortOrderBlocks,
       burnsGenericPool, bucketPoolKeys, aucIsOpen, aucEndsAt, ingestAuctionRows, aucMinBidOf, ceil3sig, auctionScanDue, executeAuctionScan, setAuctionSortEnding, noteCancelDone, cancelPlanWhy, R_COMBO,
       sboItemDrawer, dailyPackListFresh, plainItemKey, seriesOf, aucSearchQuery, aucPickDetail, dqsRowsFor, dqsCollectionSearch, dqsPickTable, dqsGateReason, dayNetPts, liveTotalOf, nextDayState, hudTodayText, snipeRejectSummary, applyHoldingsRows, oppOf,
+      noteOrderFills, isRecentlyFilledPrint, targetedOrderPrintKey, filledPrintLedger, reapplyFilledPrints,
     };
   }
 
