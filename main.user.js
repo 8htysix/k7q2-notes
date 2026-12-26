@@ -1,7 +1,8 @@
 // ==UserScript==
 // @name         GD Gacha - Auto Opener (Points + Signed)
 // @namespace    http://tampermonkey.net/
-// @version      16.2.2
+// @version      16.2.3
+// v16.2.3 (Dec 26 2026): nightly deep-dive bug fixes - per-card bid data no longer expires while cap guard is active (refresh_market_bids now runs ahead of cap_guard when due, still after snipes, rest and 429 backoff; live "No card bid data" at regen 4,399); generic buy-order cancels (reprice / duplicate / generic_off) match the live glued Orders card cell "Legendary Holo cardsEasy & Medium · New levels only" (the "cards" word-boundary check rejected every generic row: reprice cancel "order row not found" x18, backoff x5); Copy Diag "Icon fills 24 h" counts filled leg-icon orders from the closed-order ring (was always 0; dead list + never-called recorder deleted); the icon_sitter rotation cancel logs as "rotate Icon ..." instead of "cancel duplicate"; with an own generic fill, a competing bid below min-clear (it nets a seller no more than quick-sell) no longer counts as a competing top, so a 67o bid stops pulling the evidence-backed generic E/M Holo 495 / Full Art 540 down to 383 / 460 (the reprice those cancels were chasing). Slots, sizing and every hard lock unchanged.
 // v16.2.2 (Dec 25 2026): hotfix - stale per-card bid data ("No card bid data" on open targeted orders while SBO/DQS is idle): when >= 1 targeted buy order is open and the passive /api/market/bids read is missing or >= 20 min old (+0-2 min jitter), a read-only refresh_market_bids step opens the Collection page (the live site loads /api/market/bids when the Collection page mounts; the Exchange Sell tab only loads /api/market/sellable), leaving and re-entering Collection when it is already open, and waits up to 6 s for the site's own bids read; a miss backs off 5 -> 10 -> 15 min, a fresh read resets it. Runs after order sync, before outbid cancels; never during rest, a 429 backoff or ahead of an imminent snipe / cap guard. No clicks besides nav links. Copy Diag Data line shows bids-refresh tries / ok / misses. All hard locks unchanged.
 // v16.2.1 (Dec 25 2026): hotfix - DQS top-up loop: Collection search gets the card name trimmed (live q=COPYCAT+ found nothing), a top-up / arbitrage session carries backup candidates (up to 12, same trim score) so a not-found / locked / ambiguous / list-only card is replaced in the SAME session, picks stop at the orbs needed and never oversell past them, not-found cards are quarantined 6 h when other rows appeared and 30 min even when none did, ambiguous rows quarantined 6 h; targeted E/M Legendary Full Art / Holo retired (DEAD_TGT_MAX 2 -> 0: none planned or placed, open ones rotate out under the existing >= 3 h rotation rule). All hard locks unchanged.
 // v16.2.0 (Dec 25 2026): slot redeploy + 26 slots (David 8:3x AM ET "go ahead and push") - targeted E/M Legendary Full Art / Holo (0 fills in ~119 slot-h) capped at 2 combined and planned last; excess open ones rotate out one cancel at a time under the shared cancel budget (>= 3 h old, unfilled, only when a better stream is slot-blocked); em-leg-std takes up to 2 more active-tape prints (4 -> 6) below the 16-print harvest pool; buy-order slots 20 -> 26 with slots 21-26 reserved for active-tape targeted Legendary Icons and the generic E/M Legendary Holo / Full Art streams; a server open-order-limit reply at >= 20 open learns the cap for 24 h (effectiveMaxOpen, in Copy Diag) and every slot count / all-slots-listed gate follows it; Browse book probe settles up to 8 s more on a late render; By card same-name search (Megalovania) reads the selected level from its card instead of waiting for an item read the site had cached. Pricing, ladders, coverage 22,000o, Icon 2-10, cap guard and all hard locks unchanged.
@@ -44,7 +45,7 @@
   if (window.__gdOpenerRunning) return;
   window.__gdOpenerRunning = true;
 
-  const VERSION = '16.2.2';
+  const VERSION = '16.2.3';
   const HUD_ID = 'gdao-v15-hud';
   const SOURCE_URL = 'https://raw.githubusercontent.com/8htysix/k7q2-notes/main/main.user.js';
 
@@ -3025,14 +3026,19 @@ function gdStateHardening(env) {
     let base, basis;
     // v15.3.2: an own fill is evidence, not a floor - with a fresh competing top the bid is that top + 1 (live 14:27 ET our own
     // 2,531o icon fill ratcheted the base above the 2,300o top); with no competitor the lowest own fill stands.
-    if (proven > 0) { base = topEx > 0 ? Math.max(topEx + 1, base0.minClear) : proven; basis = topEx > 0 ? 'own fill, top+1' : 'own fill'; }
+    // v16.2.3: on the noTopBid streams (generic E/M Legendary Holo / Full Art) with an own generic fill, a competing bid below min-clear nets a seller no more
+    // than quick-sell, so it never takes a seller from us and is not a competing top (live Dec 25-26: a 67o bid dropped the generic
+    // 495 / 540 to min-clear 383 / 460 and queued reprice cancels on the evidence-backed orders). Every other bucket is unchanged.
+    const compTop = bucket.noTopBid > 0 && topEx < base0.minClear ? 0 : topEx;
+    base0.compTop = compTop;
+    if (proven > 0) { base = compTop > 0 ? Math.max(compTop + 1, base0.minClear) : proven; basis = compTop > 0 ? 'own fill, top+1' : (topEx > 0 ? 'own fill (top ' + topEx + 'o under min-clear)' : 'own fill'); }
     else if (minFill > 0) { base = topEx > 0 ? Math.max(minFill, topEx + 1) : minFill; basis = 'sale'; }
     else if (cfg.minClearSparseOn !== false && bucket.generic && bucket.sparseMinClear === true && sparseBucket(bucket, items, now, bk)) { base = Math.max(base0.minClear, topEx > 0 ? topEx + 1 : 0); basis = 'min-clear (sparse)'; }
     else return Object.assign(base0, { bid: 0, ppo: 0, eligible: false, why: 'no own fill and no recent real sale above QS ' + bucket.qs + 'o after fee - not guessing a bid' });
     // v16.1: with no competing bid the site's Sell sheet routes a card to our order whenever its net beats quick-sell, whatever the
     // price (E/M holo @495 filled 0.307/slot-h vs 0.177 @575, Dec 23). Generic E/M Legendary Holo / Full Art then bid noTopBid
     // (holo 495, FA 540; never under min-clear); a competing top brings back the own-fill / sale / top+1 basis above.
-    if (bucket.noTopBid > 0 && bucket.generic && !(topEx > 0) && src.fresh && base > bucket.noTopBid) { base = Math.max(base0.minClear, bucket.noTopBid); basis += ', no competing top -> ' + base; }
+    if (bucket.noTopBid > 0 && bucket.generic && !((proven > 0 ? compTop : topEx) > 0) && src.fresh && base > bucket.noTopBid) { base = Math.max(base0.minClear, bucket.noTopBid); basis += ', no competing top -> ' + base; }
     base0.basis = basis;
     if ((proven || minFill) > hardCeil && !(proven > 0)) {
       return Object.assign(base0, { bid: 0, livePrice: minFill, ppo: bucket.pts / minFill, eligible: false, why: 'lowest real sale ' + minFill + 'o = ' + (bucket.pts / minFill).toFixed(2) + '/o < floor ' + LIVE_FLOOR_PPO });
@@ -3898,7 +3904,12 @@ function gdStateHardening(env) {
       }
       if (bestSnipe) return { action: 'auc_snipe', cand: bestSnipe, why: 'snipe ' + bestSnipe.auc.card.name + ' @ ' + bestSnipe.minBid + 'o (' + bestSnipe.ppo.toFixed(2) + '/o, ' + Math.round(bestSnipe.leftMs / 1000) + 's left)' };
     }
+    // v16.2.3: per-card bid data expires after 30 min; cap guard used to return first and starve the refresh (live 00:10 ET: Cap Guard
+    // ACTIVE at regen 4,399 with bids 24 min old -> "No card bid data"). The read-only refresh now runs ahead of cap guard when due.
+    const bidsDue = cfg.buyOrdersOn && ordersFresh(now) && bidsRefreshDue(now);
+    const bidsPlan = (tail) => ({ action: 'refresh_market_bids', why: 'per-card bid data ' + (Number(S.bidsAt) > 0 ? diagAge(S.bidsAt, now) : 'never read') + ' with targeted orders open - re-reading Collection page' + tail });
     if (capGuardActive(now)) {
+      if (bidsDue) return bidsPlan(' (cap guard active)');
       const sur = drainBudget();
       return { action: 'cap_guard', why: 'regen ' + Math.round(Number(S.wallet.regen) || 0) + '/5000 — orders first, then surplus drain ' + sur.toLocaleString('en-US') + 'o at >= ' + drainFloorPts().toFixed(2) + '/o (off at ' + DRAIN_OFF_REGEN + ')' };
     }
@@ -3906,10 +3917,8 @@ function gdStateHardening(env) {
     if (cfg.buyOrdersOn && !ordersFresh(now) && now >= (S.ordersSyncNextAt || 0)) {
       return { action: 'sync_orders', why: !S.ordersAt ? 'open buy orders never synced - reading Orders tab' : S.ordersNeedSync ? 'confirming open buy orders after a placement - reading Orders tab' : 'open buy orders read is stale - reading Orders tab' };
     }
-    // v16.2.2: refresh stale per-card bid data before outbid cancels / placement read it (after sync, snipe and cap guard).
-    if (cfg.buyOrdersOn && ordersFresh(now) && bidsRefreshDue(now)) {
-      return { action: 'refresh_market_bids', why: 'per-card bid data ' + (Number(S.bidsAt) > 0 ? diagAge(S.bidsAt, now) : 'never read') + ' with targeted orders open - re-reading Collection page' };
-    }
+    // v16.2.2: refresh stale per-card bid data before outbid cancels / placement read it (after sync and snipe).
+    if (bidsDue) return bidsPlan('');
     if (cfg.buyOrdersOn && ordersFresh(now) && now >= (S.dupCancelNextAt || 0)) {
       const cp = orderCancelPlan(now);
       if (cp) return { action: 'cancel_order', plan: cp, why: cancelPlanWhy(cp) };
@@ -5636,6 +5645,7 @@ function gdStateHardening(env) {
       : 'cancel outbid targeted ' + at + ' (competing top ' + cp.top + 'o; not re-placed: ' + (cp.why || 'no qualifying bid on this print') + '; slot freed only once the cancel confirms)';
     if (cp.kind === 'generic_off') return 'cancel generic ' + at + ' (generic ' + (cp.bucket ? cp.bucket.id : '?') + ' stream is off - targeted orders only)';
     if (cp.kind === 'dead_tgt_rotate') return 'rotate out ' + at + ' (' + cp.why + ')';
+    if (cp.kind === 'icon_sitter') return 'rotate Icon ' + at + ' (' + cp.why + '; re-placed on ' + cp.best + ' at ' + cp.target + 'o)';
     if (cp.kind === 'rebalance') return 'rebalance ' + at + ' (' + Math.round(cp.victimScore) + ' pts/h) -> ' + cp.best + ' (' + Math.round(cp.bestScore) + ' pts/h)';
     return 'cancel duplicate ' + at + ' (' + cp.count + ' open of this spec' + (cp.open > FISH_MAX_OPEN ? '; ' + cp.open + ' open > ' + FISH_MAX_OPEN + ' slots' : '') + ')';
   }
@@ -5768,9 +5778,13 @@ function gdStateHardening(env) {
     if (!f || !cxlTailOk(f, v)) return false;
     const sp = orderSpecOf(v) || v;
     const card = f.card;
-    if (!/(^|[^a-z])cards([^a-z]|$)/.test(card)) return false;
     const rar = String(sp.rarity || '').toLowerCase().replace(/[^a-z]/g, '');
     if (!rar) return false;
+    // v16.2.3: the live generic row glues the set caption to "cards" ("legendary holo cardseasy & medium · new levels only", l86s
+    // row dump Dec 23 23:06 ET), so a word boundary after "cards" rejected every generic row. The cell must START with the
+    // rarity label, then optional version words, then "cards" (anything after it is the set caption, checked below).
+    const rarLblN = cxlNorm(RAR_LABEL[rar] || rar);
+    if (!new RegExp('^' + escRe(rarLblN) + ' (?:[a-z +]+ )?cards').test(card)) return false;
     if (f.rarAttr !== null) { if (f.rarAttr !== rar) return false; }
     else if (!new RegExp('(^|[^a-z])' + rar + '([^a-z]|$)').test(card)) return false;
     const verLbl = cxlNorm(ORDERS_SITE_VER[b.combo] !== undefined ? ORDERS_SITE_VER[b.combo] : b.verLbl);
@@ -10086,7 +10100,6 @@ function lamDiagLine(now) {
 // KEEPS unchanged: cashSpendable (snipes/drain buys spend immediately, so they still keep the largest open order payable),
 //   fundingCapacity (diag), shortOrderBlocks, the shared cancel budget (cancelBudgetWhy), recycleGateReason, drainSurplus (diag).
 // ADDS hooks:
-//   - fill ledger (L703 try block, after noteOwnFill): if (fb && fb.id === 'leg-icon' && isTargetedOrder(o)) v16NoteIconFill(Date.now(), o.id, k);
 //   - orderCancelPlan: after the targeted-outbid branch, before rebalance: const ic = v16IconShrinkCancelPlan(now, pl); if (ic) return ic;
 //     (kind 'icon_shrink' -> same executor path, Orders-tab single-row verification, 10 min sell hold, noteCancelDone)
 //   - Copy Diag: L.push(v16DiagLine(now));
@@ -10307,17 +10320,16 @@ function orderAffordable(bidPrice, lam, lane) {
   if (shortOrderBlocks()) return false;
   return walletCoversCommitted(bidPrice, lam, lane);
 }
-// Icon allocator state (persisted: k, collapse time, rolling Icon fill timestamps).
+// Icon allocator state (persisted: k, collapse time).
 let V16F_STATE = null;
 function v16IconState() {
   if (!V16F_STATE) {
     const r = lsRead(V16F_STATE_KEY, null);
-    V16F_STATE = { k: V16F_ICON_MIN, shrunkAt: 0, lowSince: 0, fills: [] };
+    V16F_STATE = { k: V16F_ICON_MIN, shrunkAt: 0, lowSince: 0 };
     if (r && typeof r === 'object') {
       V16F_STATE.k = Math.min(V16F_ICON_MAX, Math.max(V16F_ICON_MIN, Math.floor(Number(r.k) || V16F_ICON_MIN)));
       V16F_STATE.shrunkAt = Number(r.shrunkAt) || 0;
       V16F_STATE.lowSince = Number(r.lowSince) || 0;
-      V16F_STATE.fills = Array.isArray(r.fills) ? r.fills.map(Number).filter((t) => t > 0).slice(-20) : [];
     }
   }
   return V16F_STATE;
@@ -10329,13 +10341,13 @@ function v16IconCapNow(now) {
   if (t.k !== ist.k || t.shrunkAt !== ist.shrunkAt || t.lowSince !== ist.lowSince) { ist.k = t.k; ist.shrunkAt = t.shrunkAt; ist.lowSince = t.lowSince; v16SaveIconState(); }
   return Math.max(0, Math.min(V16F_ICON_MAX, Math.floor(Number(t.k) || V16F_ICON_MIN)));
 }
-function v16SaveIconState() { const s = v16IconState(); lsWrite(V16F_STATE_KEY, { k: s.k, shrunkAt: s.shrunkAt, lowSince: s.lowSince, fills: s.fills.slice(-20) }); }
-// One timestamp per newly filled unit (the fill ledger's persistent seen-map already suppresses reload replays).
-function v16NoteIconFill(now, id, n) {
-  const s = v16IconState();
-  for (let i = 0; i < Math.max(1, Math.floor(Number(n) || 1)); i++) s.fills.push(now);
-  s.fills = s.fills.filter((t) => now - t < 48 * 3600000).slice(-20);
-  v16SaveIconState();
+function v16SaveIconState() { const s = v16IconState(); lsWrite(V16F_STATE_KEY, { k: s.k, shrunkAt: s.shrunkAt, lowSince: s.lowSince }); }
+// v16.2.3: Legendary Icon fills in the last 24 h, read from the closed-order ring (noteOrderClosures records every closed buy order once
+// by id through its persisted seen ledger, so reloads never replay a fill). Diagnostics only.
+function v16IconFills24h(now) {
+  const t = Number(now) || Date.now();
+  return obsList('closureRing', 300).filter((e) => e && e.b === 'leg-icon' && e.st === 'filled' && t - Number(e.z) >= 0 && t - Number(e.z) < 86400000)
+    .reduce((n, e) => n + Math.max(1, Math.floor(Number(e.f) || 1)), 0);
 }
 // Adapter from buildStreams(now) to the lane plan. Returns { plan, opps } with opps in placement order (rankBuyOpportunities shape).
 function v16RankFromStreams(now, bs) {
@@ -10374,7 +10386,7 @@ function v16DiagLine(now) {
     const fs = v16FundState(), ist = v16IconState(), lp = S.v16LastPlan || {};
     const sg = v161SellGate(now, 'dqs'), ar = v161ArbWant(now);
     return 'v16 funding: cash ' + fs.cash + 'o | committed open ' + fs.committed + 'o | coverage ' + (fs.cash + fs.coverExtra) + 'o (wallet + 8 h regen ' + v161RegenCover() + 'o' + (cfg.saleCreditDirect === true ? ' + sale reserve ' + v161SaleReserve(now) + 'o' : ', no sale reserve: sales credit the refill queue') + '; new orders while committed + bid <= coverage) | sell ' + (sg.why ? 'closed (' + sg.why + ')' : 'OPEN ' + sg.mode + (sg.target ? ' to ' + sg.target + 'o' : '')) + ' | arb ' + (ar ? ar.price + 'o @' + ar.ppo.toFixed(2) + '/o' : '-') + ' | 2 h regen ' + fs.regen2h + 'o | largest open ' + fs.largestOpen + 'o | expected 2 h spend ' + fs.expSpend
-      + 'o | drain reserve ' + v16DrainReserveCore(fs) + 'o | Icons target ' + ist.k + ' (' + (lp.why || '-') + ') | Icon fills 24 h ' + ist.fills.filter((t) => now - t < 86400000).length + ' (no pace cap)'
+      + 'o | drain reserve ' + v16DrainReserveCore(fs) + 'o | Icons target ' + ist.k + ' (' + (lp.why || '-') + ') | Icon fills 24 h ' + v16IconFills24h(now) + ' (no pace cap)'
       + (lp.blocked && lp.blocked.length ? ' | blocked: ' + lp.blocked.map((b) => b.lane + ' ' + b.why).join('; ') : '');
   } catch (e) { return 'v16 funding: diag error ' + (e && e.message); }
 }
