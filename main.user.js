@@ -1,7 +1,8 @@
 // ==UserScript==
 // @name         GD Gacha - Auto Opener (Points + Signed)
 // @namespace    http://tampermonkey.net/
-// @version      17.1.1
+// @version      17.1.2
+// v17.1.2 (Dec 27 2026): 4 AM sprint hotfix on v17.1.1 - unopened first-copy Legendary Icons were never placed once the 20 non-premium slots were full (live 02:53-04:00 ET: placed G/T 0/0, Icons 1/4, 29/48 open, regen pinned 5,000): the placement re-check rebuilt the order from its stream without the Icon's tape flow, so the Icon read as a non-premium order, found no non-premium room and was dropped silently every tick; with that drop Cap Guard never reached its book probes or Surplus Drain (books 2-3 h stale). The order now carries its stream's flow (premium Icon room as ranked), and a refused re-check is logged as a targeted skip. Slots, sizing and every hard lock unchanged.
 // v17.1.1 (Dec 27 2026): nightly deep-dive fixes on v17.1.0 - (1) short-Icon DQS no longer all-or-nothing (live 23:31-23:56 ET Dec 26: 4 Icons short, deficit 1,649o, 12-candidate session could not cover it, so nothing sold): when a full-cover session is not possible it sells a paced partial chunk of 400-600o (duplicates only, <= 0.65 pts/orb, <= 300o QS copies, never a last copy), 10 min apart, at most 4 chunks per short episode, still regen <= 3,000 and current cash only; a full-cover session still ends the episode; (2) a targeted print whose fresh competing top is above its cap is held 30 min -> 1 h -> 2 h on repeats (8 h memory) and is logged as a skip, not a DOM/selector miss (live: same em-leg-std print re-opened every 30 min all night, 9 'misses' 00:37-02:03 ET)
 // v17.1.0 (Dec 26 2026): merged think-tank + bonus-dive build on the held v17.0.0 (David 9:53 PM ET) - Phase A while targetable first-copy Legendary Icons remain: floor 1.35, cap 48 (no step above), first-copy Icon target 4 (no 10/15/18 probe, no short-Icon cancel), flat v16 Icon ladder from 2,356o (2,302 rung removed), k=2 Icons strictly 0 (open ones cancelled), 2 + 2 generic E/M Legendary Holo / Full Art, em-leg-ff + owned-level Holo/FA probes, Tier 2 and k=2 Std / Mythic lanes removed, Standards <= 200o never cancelled while a slot is free; Phase B at targetable first-copy Icons = 0: floor 1.20, 4 k=2 Icon slots at flat 2,356o paused 48 h after 0 fills in 24 h of funded slot-time; Icon Buy-Now <= 2,451o (2,452-3,050o only from true surplus), Icon auction bids <= 2,451o in the last 120-300 s; DQS split into paced chunks (short-Icon top-up from current cash, never a last copy, median-of-3 > 1.25x QS guard; surplus <= 2,750o/day in 400-600o sessions >= 40 min apart); Daily Orbs smart hold to regen <= 3,500, hard 23:00 ET; Icon outbid check every 6 min, Icon reprices <= 2,451o outside the 3/h cancel cap, failed-cancel backoff <= 10 min (no escalation while short)
 // v17.0.0 (Dec 26 2026): dd350 blueprint + dd351 cap-48 deployable winner - first-copy Icon probe 10 -> 15 -> 18 (shorts allowed, no short-Icon cancel), k=2 Icon lane (25, 2,356o), Icon ladder 2,302 / 2,356 / 2,451 (34/33/33, 2,601 ceiling), always-on Icon Buy-Now capture (<= 2,850o any regen, <= 3,100o at regen >= 3,000, 540o keep) inside and outside Cap Guard with leftover-order cancel, drain-freeze release for >= 1.15/o + anti-cap 4,950 -> 4,600, wallet floor 2,400o (3,000o above cap 48), k=2 E/M Std 154o, H/I Mythic Std 852o probe, Extreme Holo+Icon / FA+Icon probe OFF, DQS short-Icon funding (<= 0.65 then <= 0.80, regen <= 3,000), sbo_drift quarantine, DQS Clear rollback, cancel-miss backoff cap 10 min, By card search reset, Extreme Leg Std spare auctions (>= 256o, 4/day), staged shape-gated cap 48 -> 100 -> 150 -> 200. Tape cache gdao:v16:riq preserved.
@@ -51,7 +52,7 @@
   if (window.__gdOpenerRunning) return;
   window.__gdOpenerRunning = true;
 
-  const VERSION = '17.1.1';
+  const VERSION = '17.1.2';
   const HUD_ID = 'gdao-v15-hud';
   const SOURCE_URL = 'https://raw.githubusercontent.com/8htysix/k7q2-notes/main/main.user.js';
 
@@ -3794,7 +3795,7 @@ function gdStateHardening(env) {
   }
   function oppOf(s) {
     const sp = Number(s.pts) > 0 ? s.pts : s.bucket.pts;
-    return { mode: s.mode, bucket: s.bucket, bid: s.bid, pts: sp, ppo: sp / s.bid, livePpo: sp / s.bid, unowned: s.unowned, targetKey: s.targetKey, targetName: s.targetName, ev: s.score, lam: s.lam, open: openOrderCountFor(s.bucket), stream: s.key, v17std201: s.v17std201 === true };
+    return { mode: s.mode, bucket: s.bucket, bid: s.bid, pts: sp, ppo: sp / s.bid, livePpo: sp / s.bid, unowned: s.unowned, targetKey: s.targetKey, targetName: s.targetName, ev: s.score, lam: s.lam, flow: s.flow || null, open: openOrderCountFor(s.bucket), stream: s.key, v17std201: s.v17std201 === true };   // v17.1.2: flow kept so isPremiumStream(opp) matches its stream
   }
   // Placement order: the best-scoring stream of D that is not open yet (fresh book, cap free); unaffordable entries stay listed
   // (affordable:false) and are skipped by the scheduler.
@@ -6495,7 +6496,9 @@ function gdStateHardening(env) {
   // Live UI Executor 2: Place Buy Order (Generic skipOwned OR Targeted print order), fail-closed at every step
   async function executePlaceOrder(opp) {
     const v17IconK1 = !!opp && opp.mode === 'targeted' && !!opp.bucket && opp.bucket.id === 'leg-icon' && opp.v17k2 !== true;
-    if (!opp || !(v17IconK1 ? v17IconPlaceOk(opp, Date.now()) : orderAffordable(opp.bid))) return false;
+    if (!opp) return false;
+    if (v17IconK1 && !v17IconPlaceOk(opp, Date.now())) { diagSkip('targeted', 'first-copy Icon placement re-check refused (target, owned, quarantine or premium slot room)'); return false; }   // v17.1.2: was silent
+    if (!v17IconK1 && !orderAffordable(opp.bid)) return false;
     if (!v17IconK1 && v17CheapPaused(opp, Date.now())) { diagSkip('orders', 'wallet floor ' + v17WalletFloor(Date.now()) + 'o: cheap placement paused (cash ' + v16Cash() + 'o)'); return false; }
     { const sf = v164ShapeFrozen(); if (sf) { diagSkip('orders', 'orders-read shape unverified - new placements frozen until a second read agrees'); diagTrace('orders', 'placement held: orders read ' + sf + ' (shape guard, waiting for a second read that agrees)'); return false; } }   // v16.4.0 (U7)
     // v15.3.1: every placement re-counts the currently open orders of its stream right before acting (generic stream cap
