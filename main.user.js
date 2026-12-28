@@ -1,7 +1,8 @@
 // ==UserScript==
 // @name         GD Gacha - Auto Opener (Points + Signed)
 // @namespace    http://tampermonkey.net/
-// @version      17.2.1
+// @version      17.2.2
+// v17.2.2 (Dec 28 2026): 2 AM nightly deep dive - Tier 2 book probes that keep failing on a bucket with no open order back off further: 90 s, 3 min, 10 min, then 30 min (fails 4-5) and 60 min (6+), reset by the next good read (live v17.2.1 22:25-02:04 ET: the planning-only E/M Legendary Foil + Full art book, ineligible on real sales at 1.15/o and in no open order, failed 'no Foil + Full art tiles on the Full art Browse page' 17 times, one wasted Browse filter visit about every 10 min, 16 of 19 DOM misses). Tier 1 buckets and buckets with an open order keep the 90 s / 3 min / 10 min retry. No order, cancel, price or network change. Hard locks unchanged.
 // v17.2.1 (Dec 27 2026): 10 PM sprint - Copy Diag [v17.2 #1] fix: the live /api/market/bids map holds other users' best bid per print, not ours (Dec 27 live diags: 0 targeted orders ever ranked #1 across 9 snapshots, 21-36 em-leg-std 'unknown' each), so a targeted order now ranks '#1' when the map's best is below our price or the print is absent, 'tied' when it equals our price, 'outbid' when above; 'unknown' only for a stale map (> 30 min) or one read before the order existed. Read-only diagnostic: no order, cancel, price, or network change. Hard locks unchanged.
 // v17.2.0 (Dec 27 2026): 3 PM sprint (David, Dec 27 2026 afternoon: "lower the floor rather than dumping into cap guard", "1.2?", "It needs to be #1 as much as possible") - (1) one buy-order floor 1.20/o (was 1.35): E/M Legendary Standards cap 185 -> 208o (201o over a 200o rival top is a normal bid, the Phase-A-only std201 lane is gone), hi-leg-std / generic buckets priced up to floor(pts / 1.20) (E/M Mythic Std 750-800o top -> 751-801o), >= 1.35/o streams plan and place before any 1.20-1.34/o stream, tight-cash orb shadow 1.35 -> 1.15 so 1.20-1.34/o streams score above 0, and a 1.20-1.34/o order is placed only while the funding line still has room for it + 540o (one Holo / Full Art re-open); Icons keep the 2,451o ceiling; (2) Copy Diag [v17.2 #1] line: #1 / tied / outbid / unknown for every open buy order, overall and by bucket, from the live /api/market/bids map (targeted) and the fresh book (generic); (3) outbid E/M Legendary Standards <= 200o are repriced to top + 1 inside the 208o cap (still never cancelled just for being buried while a slot is free), shared 3/h cancel budget; (4) slots past 35/48: the overflow above the 20 non-premium base takes any non-premium stream (hi-leg-std, generic E/M Mythic Std), not only em-leg-std; off the regen pin (while pinned the v16.4.0 em-leg-std-only overflow of 6, held at the open count, stays); the slow-lane gate now places weak em-leg-std harvest prints after every other stream instead of dropping them; cheap-cover weighting covers orders <= 208o; (5) Surplus Drain pinned-only fallback 0.50/o: only at regen >= 4,900 and only when no >= 0.65/o listing is in budget (normal floor unchanged). Hard locks unchanged.
 // v17.1.2 (Dec 27 2026): 4 AM sprint hotfix on v17.1.1 - unopened first-copy Legendary Icons were never placed once the 20 non-premium slots were full (live 02:53-04:00 ET: placed G/T 0/0, Icons 1/4, 29/48 open, regen pinned 5,000): the placement re-check rebuilt the order from its stream without the Icon's tape flow, so the Icon read as a non-premium order, found no non-premium room and was dropped silently every tick; with that drop Cap Guard never reached its book probes or Surplus Drain (books 2-3 h stale). The order now carries its stream's flow (premium Icon room as ranked), and a refused re-check is logged as a targeted skip. Slots, sizing and every hard lock unchanged.
@@ -54,7 +55,7 @@
   if (window.__gdOpenerRunning) return;
   window.__gdOpenerRunning = true;
 
-  const VERSION = '17.2.1';
+  const VERSION = '17.2.2';
   const HUD_ID = 'gdao-v15-hud';
   const SOURCE_URL = 'https://raw.githubusercontent.com/8htysix/k7q2-notes/main/main.user.js';
 
@@ -4103,10 +4104,13 @@ function gdStateHardening(env) {
     return true;
   }
 
-  // Failed probes retry with a growing backoff: 90 s, 3 min, then 10 min (never stuck forever).
-  function probeBackoffMs(bk) {
+  // Failed probes retry with a growing backoff: 90 s, 3 min, then 10 min (never stuck forever). v17.2.2: a Tier 2 bucket with no open
+  // order that keeps failing (a sparse planning-only book, e.g. E/M Legendary Foil + Full art) waits 30 min after fails 4-5 and 60 min
+  // from fail 6; a successful read resets fails to 0. Tier 1 buckets and buckets with an open order keep the 10 min ceiling.
+  function probeBackoffMs(bk, bucket) {
     const f = Math.max(1, Number(bk && bk.fails) || 1);
-    return f <= 1 ? 90 * 1000 : f === 2 ? 3 * 60000 : 10 * 60000;
+    if (f <= 3 || !bucket || bucket.tier !== 2 || bucketHasOpenOrder(bucket)) return f <= 1 ? 90 * 1000 : f === 2 ? 3 * 60000 : 10 * 60000;
+    return f <= 5 ? 30 * 60000 : 60 * 60000;
   }
   function idleStatusText(now) {
     const open = S.openOrders.length;
@@ -4166,7 +4170,7 @@ function gdStateHardening(env) {
         const b = BUY_BUCKETS[i];
         if (b.tier !== tier) continue;
         const bk = S.books[b.id];
-        const cooling = bk && bk.failAt && (!bk.at || bk.failAt > bk.at) && (now - bk.failAt) < probeBackoffMs(bk);
+        const cooling = bk && bk.failAt && (!bk.at || bk.failAt > bk.at) && (now - bk.failAt) < probeBackoffMs(bk, b);
         if (!cooling && (!bk || (now - (bk.at || 0)) > bookTtlFor(b))) return b;
       }
     }
@@ -8841,7 +8845,7 @@ function gdStateHardening(env) {
     safe('BookProbe', () => {
       const bookPct = S.obs.bookChecks ? Math.round((100 * S.obs.bookOk) / S.obs.bookChecks) : 0;
       L.push('[Book Probe] runs ' + S.obs.bookChecks + ' | ok ' + S.obs.bookOk + ' (' + bookPct + '%) | failed ' + (S.obs.bookChecks - S.obs.bookOk) + ' | live quotes captured ' + diagC('probe', 'quotes') + ' | TTL ' + Math.round(cfg.bookTtlMs / 60000) + 'm');
-      L.push('   last failure: ' + (S.obs.lastProbeFail ? S.obs.lastProbeFail.bucket + ' — ' + S.obs.lastProbeFail.why + ' (' + diagAge(S.obs.lastProbeFail.at, now) + ')' : 'none') + ' | retry backoff 90s/3m/10m');
+      L.push('   last failure: ' + (S.obs.lastProbeFail ? S.obs.lastProbeFail.bucket + ' — ' + S.obs.lastProbeFail.why + ' (' + diagAge(S.obs.lastProbeFail.at, now) + ')' : 'none') + ' | retry backoff 90s/3m/10m (Tier 2 with no open order: 30m after 4 fails, 60m after 6)');
     });
     safe('Targeted', () => {
       const tb = bucketOptions(now).filter((x) => x.b.targeted);
