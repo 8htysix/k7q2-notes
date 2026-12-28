@@ -1,7 +1,8 @@
 // ==UserScript==
 // @name         GD Gacha - Auto Opener (Points + Signed)
 // @namespace    http://tampermonkey.net/
-// @version      17.2.2
+// @version      17.3.0
+// v17.3.0 (Dec 28 2026): David 9:17 AM ET (Broken Signal / Spectre / glungus placed at 2,356o and shown Outbid at once, Icons sitting Outbid for hours) - (1) first-copy Legendary Icons now bid up to the 1.20/o floor floor(4055 / 1.20) = 3,379o (was a flat 2,451o: v171TargetableK1, v16 ladder hardCeilOf / TIER_CEIL, OB-2 obCeil, executor cap, fast reprice, Icon tape flow cap), ladder 2,356 -> tie guard -> walls 2,401 / 2,451 -> then top + 1 up to the cap; >= 1.35/o Icons (<= 3,003o) keep placement priority 0, 1.20-1.34/o Icons go behind every >= 1.35/o stream and through the 1.20-1.34/o funding check; the buried-Icon cancel line moves 1.35 -> 1.20/o; (2) every targeted Icon placement (k=1 and k=2) now re-reads the print's own fresh ladder that opening the level already loads (verifyPrintTop, zero new requests): rival top >= our bid -> not placed and repriced from that ladder next tick, top + 1 above the cap -> print held, no read -> print held 30 min (never placed blind); (3) k=2 Icon lane bids max(2,356, top + 1) up to floor(2867 / 1.20) = 2,389o and reads the bids map when no item ladder is cached (was blind when no ladder); (4) cheap-lane wallet floor = max(2,400, highest open first-copy Icon); (5) Copy Diag [v17.2 #1] also ranks a targeted order outbid from its fresh item ladder. Buy-Now / auction Icon ceilings, generic leg-icon OFF, retired buckets and every hard lock unchanged.
 // v17.2.2 (Dec 28 2026): 2 AM nightly deep dive - Tier 2 book probes that keep failing on a bucket with no open order back off further: 90 s, 3 min, 10 min, then 30 min (fails 4-5) and 60 min (6+), reset by the next good read (live v17.2.1 22:25-02:04 ET: the planning-only E/M Legendary Foil + Full art book, ineligible on real sales at 1.15/o and in no open order, failed 'no Foil + Full art tiles on the Full art Browse page' 17 times, one wasted Browse filter visit about every 10 min, 16 of 19 DOM misses). Tier 1 buckets and buckets with an open order keep the 90 s / 3 min / 10 min retry. No order, cancel, price or network change. Hard locks unchanged.
 // v17.2.1 (Dec 27 2026): 10 PM sprint - Copy Diag [v17.2 #1] fix: the live /api/market/bids map holds other users' best bid per print, not ours (Dec 27 live diags: 0 targeted orders ever ranked #1 across 9 snapshots, 21-36 em-leg-std 'unknown' each), so a targeted order now ranks '#1' when the map's best is below our price or the print is absent, 'tied' when it equals our price, 'outbid' when above; 'unknown' only for a stale map (> 30 min) or one read before the order existed. Read-only diagnostic: no order, cancel, price, or network change. Hard locks unchanged.
 // v17.2.0 (Dec 27 2026): 3 PM sprint (David, Dec 27 2026 afternoon: "lower the floor rather than dumping into cap guard", "1.2?", "It needs to be #1 as much as possible") - (1) one buy-order floor 1.20/o (was 1.35): E/M Legendary Standards cap 185 -> 208o (201o over a 200o rival top is a normal bid, the Phase-A-only std201 lane is gone), hi-leg-std / generic buckets priced up to floor(pts / 1.20) (E/M Mythic Std 750-800o top -> 751-801o), >= 1.35/o streams plan and place before any 1.20-1.34/o stream, tight-cash orb shadow 1.35 -> 1.15 so 1.20-1.34/o streams score above 0, and a 1.20-1.34/o order is placed only while the funding line still has room for it + 540o (one Holo / Full Art re-open); Icons keep the 2,451o ceiling; (2) Copy Diag [v17.2 #1] line: #1 / tied / outbid / unknown for every open buy order, overall and by bucket, from the live /api/market/bids map (targeted) and the fresh book (generic); (3) outbid E/M Legendary Standards <= 200o are repriced to top + 1 inside the 208o cap (still never cancelled just for being buried while a slot is free), shared 3/h cancel budget; (4) slots past 35/48: the overflow above the 20 non-premium base takes any non-premium stream (hi-leg-std, generic E/M Mythic Std), not only em-leg-std; off the regen pin (while pinned the v16.4.0 em-leg-std-only overflow of 6, held at the open count, stays); the slow-lane gate now places weak em-leg-std harvest prints after every other stream instead of dropping them; cheap-cover weighting covers orders <= 208o; (5) Surplus Drain pinned-only fallback 0.50/o: only at regen >= 4,900 and only when no >= 0.65/o listing is in budget (normal floor unchanged). Hard locks unchanged.
@@ -55,7 +56,7 @@
   if (window.__gdOpenerRunning) return;
   window.__gdOpenerRunning = true;
 
-  const VERSION = '17.2.2';
+  const VERSION = '17.3.0';
   const HUD_ID = 'gdao-v15-hud';
   const SOURCE_URL = 'https://raw.githubusercontent.com/8htysix/k7q2-notes/main/main.user.js';
 
@@ -81,15 +82,16 @@
   const V165_SNIPE_MIN_PPO = 1.45;
   const V165_PROBE_TAPE_MAX_AGE_MS = 48 * 3600000;
   // v17.2.0 (Dec 27 2026, David afternoon "1.2?"): one buy-order floor 1.20/o in both phases; >= 1.35/o streams keep priority.
-  const V172_BUY_FLOOR = 1.20;                 // every buy order (bid <= floor(pts / 1.20)); Icons keep their 2,451o ceiling
+  const V172_BUY_FLOOR = 1.20;                 // every buy order (bid <= floor(pts / 1.20)); v17.3.0: Icons too (first copy 3,379o)
   const V172_PRIORITY_PPO = 1.35;              // streams >= 1.35/o plan and place before any 1.20-1.34/o stream
   const V172_TIGHT_SHADOW = 1.15;              // orb shadow while cash is tight (1.35 scored every 1.20-1.34/o stream <= 0)
   const V172_PIN_DRAIN_REGEN = 4900, V172_PIN_DRAIN_MIN_PPO = 0.50;   // Surplus Drain fallback: >= 0.50/o only at regen >= 4,900 with no >= 0.65/o listing in budget
   // v17.1.0 (Dec 26 2026, David 9:53 PM ET): Phase A / Phase B plan from the merged think-tank strategy. Modeled, not forecasts.
   const V171_ICON1_TARGET = 4;                 // first-copy (k=1) Legendary Icon orders: target 4 (no probe, no short-Icon cancel)
-  const V171_ICON_BID = 2356, V171_ICON_CEIL = 2451;
+  const V171_ICON_BID = 2356, V171_ICON_CEIL = Math.floor(4055 / V172_BUY_FLOOR);   // v17.3.0: first-copy Icon ceiling = 1.20/o floor (3,379o), was a flat 2,451o
   const V171_FLOOR_A = V172_BUY_FLOOR, V171_FLOOR_B = V172_BUY_FLOOR, V171_FLOOR_LEFTOVER = 1.15;   // 1.15 only for the surplus drain / leftover orbs
-  const V171_K2_SLOTS = 4, V171_K2_REPROBE_SLOTS = 2, V171_K2_BID = 2356;    // Phase B second-copy (k=2) Legendary Icons, flat 2,356o
+  const V171_K2_SLOTS = 4, V171_K2_REPROBE_SLOTS = 2, V171_K2_BID = 2356;    // Phase B second-copy (k=2) Legendary Icons, open 2,356o
+  const V171_K2_CEIL = 2389;                    // v17.3.0: k=2 Icon cap floor(2867.32 / 1.20); the lane bids max(2,356, top + 1) up to it
   const V171_K2_EVAL_H = 24, V171_K2_PAUSE_MS = 48 * 3600000;                // keep while >= 1 fill per 24 h of funded slot-time
   const V171_BUYNOW_NORMAL = 2451, V171_BUYNOW_SURPLUS = 3050, V171_BUYNOW_SURPLUS_REGEN = 3000, V171_ICON_RESERVE = 2356;
   const V171_AUC_ICON_CEIL = 2451, V171_AUC_ICON_MIN_MS = 120000, V171_AUC_ICON_MAX_MS = 300000;
@@ -2666,7 +2668,7 @@ function gdStateHardening(env) {
   // 5. UNIFIED CAPITAL ALLOCATOR & 11-BUCKET BUY-ORDER RANKER
   // ═══════════════════════════════════════════════════════════════════════════
   const BUY_BUCKETS = [
-    { id: 'leg-icon',      set: 'any',         setLbl: 'Any',           rarity: 'legendary', combo: 'icon',          verLbl: 'Icon',           diff: 'Extreme', qs: 2250, pts: cardBasePts({ rarity: 'legendary', modifiers: ['icon'] }),           generic: false, targeted: true,  tier: 1 },
+    { id: 'leg-icon',      set: 'any',         setLbl: 'Any',           rarity: 'legendary', combo: 'icon',          verLbl: 'Icon',           diff: 'Extreme', qs: 2250, pts: cardBasePts({ rarity: 'legendary', modifiers: ['icon'] }),           generic: false, targeted: true,  tier: 1, verifyPrintTop: true },   // v17.3.0: Icons re-read the print's fresh ladder before placing
     { id: 'em-leg-fa',     set: 'easy-medium', setLbl: 'Easy & Medium', rarity: 'legendary', combo: 'full-art',      verLbl: 'Full art',       diff: 'Easy',    qs: 450,  pts: cardBasePts({ rarity: 'legendary', modifiers: ['full-art'] }),       generic: true,  targeted: true,  tier: 1, noTopBid: 540 },
     { id: 'em-leg-holo',   set: 'easy-medium', setLbl: 'Easy & Medium', rarity: 'legendary', combo: 'foil',          verLbl: 'Foil',           diff: 'Easy',    qs: 375,  pts: cardBasePts({ rarity: 'legendary', modifiers: ['foil'] }),           generic: true,  targeted: true,  tier: 1, noTopBid: 495 },
     { id: 'em-myth-std',   set: 'easy-medium', setLbl: 'Easy & Medium', rarity: 'mythic',    combo: '',              verLbl: 'Standard',       diff: 'Easy',    qs: 375,  pts: cardBasePts({ rarity: 'mythic',    modifiers: [] }),                 generic: true,  targeted: true,  tier: 1 },
@@ -3397,7 +3399,7 @@ function gdStateHardening(env) {
   //   no tape: the old map rate x 0.6, never above 0.03/h (a measured print always outranks a guess);
   //   sit penalty: rate x 24 / (24 + unfilled slot-hours this print sat in the last 72 h).
   const V161_FLOW_KEY = 'gdao:v161:iconFlow';
-  const V161_FLOW_MAX_P = 2451, V161_TAPE_MAX_AGE_MS = 72 * 3600000, V161_TAPE_KEEP = 90, V161_TAPE_FRESH_MS = 6 * 3600000;
+  const V161_FLOW_MAX_P = V171_ICON_CEIL, V161_TAPE_MAX_AGE_MS = 72 * 3600000, V161_TAPE_KEEP = 90, V161_TAPE_FRESH_MS = 6 * 3600000;
   const V161_SIT_PRIOR_H = 6, V161_SIT_KEEP_MS = 72 * 3600000;
   const V161_NO_TAPE_MULT = 0.6, V161_NO_TAPE_MAX = 0.03;
   const V161_ROT_MIN_AGE_MS = 60 * 60000, V161_ROT_MULT = 1.5, V161_ROT_ADD = 0.01, V161_ROT_MIN_LAM = 0.03, V161_ROT_PRICE_SLACK = 100;
@@ -3834,7 +3836,7 @@ function gdStateHardening(env) {
     base.sort((a, b) => ((b.mode === 'targeted' && b.bucket.id === 'leg-icon' && b.v17k2 !== true) ? 1 : 0) - ((a.mode === 'targeted' && a.bucket.id === 'leg-icon' && a.v17k2 !== true) ? 1 : 0));
     const v17 = v17LaneStreams(now).filter((s) => streamPlaceable(s, now)).map((s) => Object.assign(oppOf(s), { premium: s.v17k2 === true, stdOverflow: isStdOverflowStream(s), v17k2: s.v17k2 === true, v17lane: s.v17lane, affordable: orderAffordable(s.bid) && slotRoom(s.v17k2 === true, now, undefined, isStdOverflowStream(s)) > 0 }));
     const all = base.concat(v17);
-    const pri = (x) => (x.mode === 'targeted' && x.bucket.id === 'leg-icon' ? (x.v17k2 === true ? 1 : 0) : x.bucket.id === 'em-leg-holo' || x.bucket.id === 'em-leg-fa' ? 2 : x.v17lane === 'stdk2' || x.v17lane === 'myth852' ? 5 : 3 + v172Tier(x));   // v17.2.0: 1.20-1.34/o after >= 1.35/o
+    const pri = (x) => (x.mode === 'targeted' && x.bucket.id === 'leg-icon' ? (x.v17k2 === true ? 1 : (v172Tier(x) === 0 ? 0 : 4)) : x.bucket.id === 'em-leg-holo' || x.bucket.id === 'em-leg-fa' ? 2 : x.v17lane === 'stdk2' || x.v17lane === 'myth852' ? 5 : 3 + v172Tier(x));   // v17.2.0: 1.20-1.34/o after >= 1.35/o
     return all.map((x, i) => [x, i]).sort((a, b) => (pri(a[0]) - pri(b[0])) || (a[1] - b[1])).map((p) => p[0]);
   }
   // Bids the empty slots would take (wallet-free plan), best score first.
@@ -6074,9 +6076,8 @@ function gdStateHardening(env) {
       const top = targetedCompetingTop(item, now);
       const price = Number(o.price) || 0;
       if (top === null || !(price > 0) || !(top > price)) continue;
-      // v17.2.0: Icons keep their v17.1.2 buried threshold floor(pts / 1.35) (they can never bid past the 2,451o ceiling);
-      // only non-Icon targeted prints follow the lowered 1.20/o floor.
-      const ceil = Math.floor((orderFillPtsEach(o) || bucketPtsFor(bucket, item.split('|')[1])) / (bucket.id === 'leg-icon' ? V172_PRIORITY_PPO : LIVE_FLOOR_PPO));
+      // v17.3.0: every targeted order (Icons included, now priced up to the 1.20/o floor) is buried only above floor(pts / 1.20).
+      const ceil = Math.floor((orderFillPtsEach(o) || bucketPtsFor(bucket, item.split('|')[1])) / LIVE_FLOOR_PPO);
       const key = item;
       // v16.3.0 (P5): a buried cheap targeted Standard (<= 200o) costs nothing to leave open; it is cancelled only when no non-premium slot
       // (overflow included) is free, so the shared 3/h cancel budget stays with the Icon reprices.
@@ -6552,11 +6553,11 @@ function gdStateHardening(env) {
     const price = Math.round(opp.bid);
     { const ph17 = v171Phase(Date.now()).phase;   // v17.1.0: the k=2 Icon lane needs Phase B; v17.2.0: every order uses the 1.20 floor
       if (opp.v17k2 === true && ph17 !== 'B') { diagSkip('targeted', 'Phase A: k=2 Icon lane stays off while targetable first-copy Icons remain'); return false; }
-      if (opp.v17k2 === true && (v17IconOrders().k2.length >= v171K2Target(Date.now()) || price > V171_K2_BID)) { diagSkip('targeted', 'k=2 Icon lane target ' + v171K2Target(Date.now()) + ' / 2,356o cap'); return false; }
+      if (opp.v17k2 === true && (v17IconOrders().k2.length >= v171K2Target(Date.now()) || price > V171_K2_CEIL)) { diagSkip('targeted', 'k=2 Icon lane target ' + v171K2Target(Date.now()) + ' / ' + V171_K2_CEIL + 'o cap'); return false; }
       const fl = opp.v17k2 === true ? V171_FLOOR_B : LIVE_FLOOR_PPO;
       if (!(price > 0) || (Number(opp.pts) > 0 ? opp.pts : opp.bucket.pts) / price < fl - 1e-9) return false;
       if (opp.v17k2 !== true && !v172LowTierRoomOk({ bucket: opp.bucket, pts: opp.pts, bid: price })) { diagSkip('orders', '1.20-1.34/o order held: funding kept for >= 1.35/o streams'); return false; } }
-    if (opp.bucket && opp.bucket.id === 'leg-icon' && price > V16F_ICON_CEIL) return false;
+    if (opp.bucket && opp.bucket.id === 'leg-icon' && price > V171_ICON_CEIL) return false;   // v17.3.0: 1.20/o ceiling (was 2,451o)
     const note = (why) => { S.lastError = 'order ' + opp.mode + ' ' + opp.bucket.id + ': ' + why; warn(S.lastError); diagSkip(opp.mode === 'targeted' ? 'targeted' : 'orders', why); diagTrace('orders', 'fail ' + opp.mode + ' ' + opp.bucket.id + ': ' + why); if (DIAG_SEL_MISS_RE.test(why)) diagSelMiss('orders', why); quarantine('orderfail:' + opp.mode + ':' + opp.bucket.id, 30 * 60000); };
     // GAC-169: a bid that fails the fee check is recorded (lastError, Copy Diag skip, 30 min quarantine) instead of a silent per-tick skip.
     if (!clearsQsAfterFee(opp.bucket, price)) { note('bid ' + price + 'o does not clear QS ' + opp.bucket.qs + 'o after fee (seller nets ' + sellerNet(price) + 'o)'); return false; }
@@ -6708,7 +6709,9 @@ function gdStateHardening(env) {
       // bid but inside the cap -> skip without a hold so the planner reprices from the fresh ladder on the next tick.
       if (opp.bucket.verifyPrintTop) {
         const pItem = itemOf(opp.bucket, opp.targetKey);
-        await waitFor(() => { const q = S.recentItemQuotes.get(pItem); return q && Number(q.at) >= tPick ? q : null; }, 4000);
+        const pRead = await waitFor(() => { const q = S.recentItemQuotes.get(pItem); return q && Number(q.at) >= tPick ? q : null; }, 4000);
+        // v17.3.0: an Icon needs the opened level's own ladder read (a bids map without the print is not proof of no rival bid).
+        if (opp.bucket.id === 'leg-icon' && !pRead) { const q5 = S.recentItemQuotes.get(pItem); if (!(q5 && Number(q5.at) > 0 && Date.now() - Number(q5.at) <= 5 * 60000)) { holdPrint30('no fresh competing top read for the Icon print (opened level ladder)'); return false; } }
         const pTop = targetedCompetingTop(pItem, Date.now());   // the open's own read, else a <= 30 min old ladder / bids map
         const pCeil = Math.floor(bucketPtsFor(opp.bucket, opp.targetKey) / LIVE_FLOOR_PPO);
         const pCap = emlsIsStd(opp.bucket) ? Math.min(pCeil, emLegStdMod().C.CAP) : pCeil;   // em-leg-std keeps its own cap (208o in v17.2.0)
@@ -11917,13 +11920,14 @@ function createGdV16TargetedIcons(ctx) {
   // v16 param lock (icons, DD20/DD51): flat 2,451o ceiling for tiers A/B/C (4055 / 2451 = 1.654 >= 1.65 pts/orb). Open at 2,356o
   // (OB-2 tie guard may push it to 2,357 / 2,358), then wall-jump 2,401 -> 2,451 only when a competitor sits at or above us.
   // Outbid above the ceiling: sit second 6 h, then cancel + rotate, and concede that print for 72 h. <= 6 icon cancels / ET day.
-  const ICON_CEIL = 2451, ICON_CEIL_MIN_PPO = 1.65;
+  // v17.3.0: the flat 2,451o lock is lifted - first-copy Icons bid up to the 1.20/o floor floor(4055 / 1.20) = 3,379o.
+  const ICON_CEIL = Math.floor(LEG_ICON_PTS / V172_BUY_FLOOR), ICON_CEIL_MIN_PPO = V172_BUY_FLOOR;
   const ICON_WALLS = Object.freeze([2401, 2451]);
   const ICON_TIE_GUARD_MAX = 2;               // 2356 taken -> 2357 -> 2358, never further without a wall jump
   const TIER_CEIL = Object.freeze({ A: ICON_CEIL, B: ICON_CEIL, C: ICON_CEIL });
   const TIER_RANK = Object.freeze({ A: 0, B: 1, C: 2 });
   const TIER_WEIGHT = Object.freeze({ A: 1.00, B: 0.97, C: 0.94 }); // sortKey tie-break weights (lock: est*(4055 - 1.35*P) x tier)
-  const EM_STD_CEIL = 165;                    // em-leg-std band [154, 165] (DD87 / lock holoFaStd.emLegStd; 250 / 165 = 1.515 pts/orb)
+  const EM_STD_CEIL = 208;                    // v17.3.0: matches the live em-leg-std cap (emLegStdMod C.CAP 208, 1.20/o; was a stale 165)
   const TGT_MIN_OPEN = 4, TGT_CAP = 6, TGT_RESERVED_FIRST = 2;
   const SLOT_GATE_BASE = 4500, SLOT_GATE_STEP = 1000, SLOT_COLLAPSE_CASH = 2000, SLOT_NO_REEXPAND_MS = 2 * 3600000;
   const SIT_SECOND_MS = 6 * 3600000, CONCEDE_MS = 72 * 3600000;
@@ -12064,7 +12068,7 @@ function createGdV16TargetedIcons(ctx) {
 
   // ---------- multiplier 3 + 4: pricing under the flat 2,451o lock, never against our own order ----------
   function hardCeilOf(bucket, key) {
-    const floorCeil = Math.floor(bucket.pts / FLOOR_PPO);
+    const floorCeil = Math.floor(bucket.pts / V172_BUY_FLOOR);   // v17.3.0: 1.20/o (was the pre-v17.2.0 1.35)
     if (bucket.id === 'em-leg-std') return Math.min(floorCeil, EM_STD_CEIL);
     if (bucket.id !== 'leg-icon') return Math.floor(bucket.pts / V172_BUY_FLOOR);   // v17.2.0: non-Icon targeted prints (hi-leg-std) use the 1.20 buy floor
     return Math.min(floorCeil, TIER_CEIL[tierOf(key)] || ICON_CEIL);
@@ -12075,7 +12079,7 @@ function createGdV16TargetedIcons(ctx) {
     if (cTop + 1 <= open) return open;
     if (cTop + 1 <= open + ICON_TIE_GUARD_MAX) return cTop + 1;
     for (const w of ICON_WALLS) if (w > cTop) return w;
-    return 0;
+    return cTop + 1;   // v17.3.0: above the last wall, top + 1 (the caller caps it at the 1.20/o ceiling)
   }
   // competing top must exclude our own order (ctx.competingTopExMine) so we never raise against ourselves.
   function targetedBid(bucket, key, now) {
@@ -12381,7 +12385,7 @@ const OB_WALL_HI_PRICE = 2000, OB_WALL_STEP_HI = 50, OB_WALL_STEP_LO = 25; // OB
 const OB_TGT_STD_NOCANCEL_O = 200;            // OB-9: never spend a cancel on a <= 200o targeted std order
 const OB_CANCEL_GAP_MS = 15 * 60000, OB_CANCEL_MAX_H = 3; // shared cancel budget (no daily cap - David, Dec 23 2026 3:58 PM ET)
 // v16 param lock (icons): flat 2,451o Legendary Icon ceiling for tiers A/B/C (>= 1.65 pts/orb); the tier-C 2,600o rule is dropped.
-const OB_ICON_CEIL = 2451, OB_ICON_CEIL_MIN_PPO = 1.65;
+const OB_ICON_CEIL = Math.floor(4055 / V172_BUY_FLOOR), OB_ICON_CEIL_MIN_PPO = V172_BUY_FLOOR;   // v17.3.0: 1.20/o Icon ceiling (was a flat 2,451o)
 const OB_TIER_CEIL = Object.freeze({ A: OB_ICON_CEIL, B: OB_ICON_CEIL, C: OB_ICON_CEIL });
 const OB_HOLO_CAP = 2, OB_HOLO_DROUGHT_MS = 6 * 3600000, OB_HOLO_STEP_O = 40;   // 2 x lockBase, +40o after 6 h dry
 const OB_EVIDENCE_MS = 7 * 86400000, OB_EVIDENCE_FRESH_MS = 72 * 3600000;       // clean own-fill window + decay
@@ -13877,7 +13881,12 @@ async function executeAuctionSnipe(cand) {
     return o;
   }
   function v17CapNow(now) { try { return effectiveMaxOpen(Number(now) || Date.now()); } catch (_) { return FISH_MAX_OPEN; } }
-  function v17WalletFloor() { return V17_WALLET_FLOOR_48; }
+  // v17.3.0: cheap lanes also keep cash for the highest open first-copy Icon (now up to 3,379o), never below 2,400o.
+  function v17WalletFloor() {
+    let top = 0;
+    try { for (const o of v17IconOrders().k1) { const p = Number(o && o.price) || 0; if (p > top && p <= V171_ICON_CEIL) top = p; } } catch (_) { top = 0; }
+    return Math.max(V17_WALLET_FLOOR_48, top);
+  }
   function v17IconBucket() { return BUY_BUCKETS.find((b) => b.id === 'leg-icon'); }
   function v17OrderKey(o) { return String(o && o.item || '').split('|')[1] || ''; }
   function v17OwnedN(bucket, key) {
@@ -14181,11 +14190,10 @@ async function executeAuctionSnipe(cand) {
     return null;
   }
 
+  // v17.3.0: fresh item ladder or fresh bids map (was: ladder only, so a print with no cached ladder was bid blind); null = neither.
   function v17FreshTop(item, now) {
-    const q = S.recentItemQuotes && S.recentItemQuotes.get ? S.recentItemQuotes.get(item) : null;
-    if (!q || !(Number(q.at) > 0) || now - Number(q.at) > 30 * 60000) return null;
-    const t = Math.floor(Number(targetedCompetingTop(item, now)) || 0);
-    return t;
+    const t = targetedCompetingTop(item, now);
+    return t === null ? null : Math.floor(Number(t) || 0);
   }
   function v17Mk(bucket, key, bid, flags) {
     const pts = bucketPtsFor(bucket, key);
@@ -14211,10 +14219,12 @@ async function executeAuctionSnipe(cand) {
       if (v17OwnedN(ib, k) !== 1 || isRecentlyFilledPrint(k + ':legendary:icon:-', t)) continue;
       if (isQuarantined('orderfail:print:' + item, t)) continue;
       const top = v17FreshTop(item, t);
-      if (top !== null && top + 1 > V171_K2_BID) continue;
       const pts = bucketPtsFor(ib, k);
-      if (!(pts / V171_K2_BID >= V171_FLOOR_B)) continue;
-      out.push(v17Mk(ib, k, V171_K2_BID, { v17k2: true, v17lane: 'k2icon', premium: true }));
+      const k2Ceil = Math.min(V171_K2_CEIL, Math.floor(pts / V171_FLOOR_B));
+      const bid = top !== null && top + 1 > V171_K2_BID ? top + 1 : V171_K2_BID;   // v17.3.0: top + 1 over a rival, never above the k=2 cap
+      if (bid > k2Ceil) continue;
+      if (!(pts / bid >= V171_FLOOR_B)) continue;
+      out.push(v17Mk(ib, k, bid, { v17k2: true, v17lane: 'k2icon', premium: true }));
       room--;
     }
     return out;
@@ -14326,6 +14336,7 @@ async function executeAuctionSnipe(cand) {
     if (!(price > 0)) return 'unknown';
     if (isTargetedOrder(o)) {
       const item = String(o.item), mb = S.marketBids, at = Number(S.bidsAt) || 0;
+      { const q3 = S.recentItemQuotes.get(item); if (q3 && t - (Number(q3.at) || 0) <= TARGET_TOP_MAX_AGE_MS && Math.floor(Number(itemTopExMine(item, t)) || 0) > price) return 'outbid'; }   // v17.3.0: the print's <= 30 min ladder (ours excluded) counts too
       if (!mb || !mb.items || typeof mb.items !== 'object' || !(at > 0) || t - at > TARGET_TOP_MAX_AGE_MS) return 'unknown';
       const age = orderAgeMs(o, t);
       if (age >= 0 && t - age > at) return 'unknown';   // the map predates this order
