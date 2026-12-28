@@ -1,7 +1,8 @@
 // ==UserScript==
 // @name         GD Gacha - Auto Opener (Points + Signed)
 // @namespace    http://tampermonkey.net/
-// @version      17.2.0
+// @version      17.2.1
+// v17.2.1 (Dec 27 2026): 10 PM sprint - Copy Diag [v17.2 #1] fix: the live /api/market/bids map holds other users' best bid per print, not ours (Dec 27 live diags: 0 targeted orders ever ranked #1 across 9 snapshots, 21-36 em-leg-std 'unknown' each), so a targeted order now ranks '#1' when the map's best is below our price or the print is absent, 'tied' when it equals our price, 'outbid' when above; 'unknown' only for a stale map (> 30 min) or one read before the order existed. Read-only diagnostic: no order, cancel, price, or network change. Hard locks unchanged.
 // v17.2.0 (Dec 27 2026): 3 PM sprint (David, Dec 27 2026 afternoon: "lower the floor rather than dumping into cap guard", "1.2?", "It needs to be #1 as much as possible") - (1) one buy-order floor 1.20/o (was 1.35): E/M Legendary Standards cap 185 -> 208o (201o over a 200o rival top is a normal bid, the Phase-A-only std201 lane is gone), hi-leg-std / generic buckets priced up to floor(pts / 1.20) (E/M Mythic Std 750-800o top -> 751-801o), >= 1.35/o streams plan and place before any 1.20-1.34/o stream, tight-cash orb shadow 1.35 -> 1.15 so 1.20-1.34/o streams score above 0, and a 1.20-1.34/o order is placed only while the funding line still has room for it + 540o (one Holo / Full Art re-open); Icons keep the 2,451o ceiling; (2) Copy Diag [v17.2 #1] line: #1 / tied / outbid / unknown for every open buy order, overall and by bucket, from the live /api/market/bids map (targeted) and the fresh book (generic); (3) outbid E/M Legendary Standards <= 200o are repriced to top + 1 inside the 208o cap (still never cancelled just for being buried while a slot is free), shared 3/h cancel budget; (4) slots past 35/48: the overflow above the 20 non-premium base takes any non-premium stream (hi-leg-std, generic E/M Mythic Std), not only em-leg-std; off the regen pin (while pinned the v16.4.0 em-leg-std-only overflow of 6, held at the open count, stays); the slow-lane gate now places weak em-leg-std harvest prints after every other stream instead of dropping them; cheap-cover weighting covers orders <= 208o; (5) Surplus Drain pinned-only fallback 0.50/o: only at regen >= 4,900 and only when no >= 0.65/o listing is in budget (normal floor unchanged). Hard locks unchanged.
 // v17.1.2 (Dec 27 2026): 4 AM sprint hotfix on v17.1.1 - unopened first-copy Legendary Icons were never placed once the 20 non-premium slots were full (live 02:53-04:00 ET: placed G/T 0/0, Icons 1/4, 29/48 open, regen pinned 5,000): the placement re-check rebuilt the order from its stream without the Icon's tape flow, so the Icon read as a non-premium order, found no non-premium room and was dropped silently every tick; with that drop Cap Guard never reached its book probes or Surplus Drain (books 2-3 h stale). The order now carries its stream's flow (premium Icon room as ranked), and a refused re-check is logged as a targeted skip. Slots, sizing and every hard lock unchanged.
 // v17.1.1 (Dec 27 2026): nightly deep-dive fixes on v17.1.0 - (1) short-Icon DQS no longer all-or-nothing (live 23:31-23:56 ET Dec 26: 4 Icons short, deficit 1,649o, 12-candidate session could not cover it, so nothing sold): when a full-cover session is not possible it sells a paced partial chunk of 400-600o (duplicates only, <= 0.65 pts/orb, <= 300o QS copies, never a last copy), 10 min apart, at most 4 chunks per short episode, still regen <= 3,000 and current cash only; a full-cover session still ends the episode; (2) a targeted print whose fresh competing top is above its cap is held 30 min -> 1 h -> 2 h on repeats (8 h memory) and is logged as a skip, not a DOM/selector miss (live: same em-leg-std print re-opened every 30 min all night, 9 'misses' 00:37-02:03 ET)
@@ -53,7 +54,7 @@
   if (window.__gdOpenerRunning) return;
   window.__gdOpenerRunning = true;
 
-  const VERSION = '17.2.0';
+  const VERSION = '17.2.1';
   const HUD_ID = 'gdao-v15-hud';
   const SOURCE_URL = 'https://raw.githubusercontent.com/8htysix/k7q2-notes/main/main.user.js';
 
@@ -14312,8 +14313,9 @@ async function executeAuctionSnipe(cand) {
 
   // ── v17.2.0 live #1 share ──
   // Every open buy order: '#1' (best bid on its item is ours), 'tied' (another bid at our price), 'outbid' (a higher bid), 'unknown'
-  // (no fresh data, or the bids map was read before the order existed). Targeted: the live /api/market/bids map (best bid incl. ours,
-  // <= 30 min old) plus the captured /market/item ladder for ties; generic: the bucket's fresh book top (ours excluded). Read only.
+  // (no fresh data, or the bids map was read before the order existed). Targeted: the live /api/market/bids map (<= 30 min old), which
+  // holds other users' best bid per print and never our own (v17.2.1, live Dec 27: no targeted order ever matched it); a print absent
+  // from a fresh map has no rival bid. Generic: the bucket's fresh book top (ours excluded). Read only.
   function v172BidRank(o, now) {
     const t = Number(now) || Date.now();
     const price = Math.floor(Number(o && o.price) || 0);
@@ -14323,16 +14325,8 @@ async function executeAuctionSnipe(cand) {
       if (!mb || !mb.items || typeof mb.items !== 'object' || !(at > 0) || t - at > TARGET_TOP_MAX_AGE_MS) return 'unknown';
       const age = orderAgeMs(o, t);
       if (age >= 0 && t - age > at) return 'unknown';   // the map predates this order
-      const best = Math.floor(Number(mb.items[item]) || 0);
-      if (best > price) return 'outbid';
-      if (best < price) return 'unknown';
-      const q = S.recentItemQuotes && S.recentItemQuotes.get ? S.recentItemQuotes.get(item) : null;
-      if (q && Array.isArray(q.buys) && t - (Number(q.at) || 0) <= TARGET_TOP_MAX_AGE_MS) {
-        const mine = S.openOrders.filter((x) => x && String(x.item || '') === item).length;
-        const same = q.buys.filter((b) => Math.floor(Number(b && b.price) || 0) === price).length;
-        if (same > mine) return 'tied';
-      }
-      return '#1';
+      const best = Math.floor(Number(mb.items[item]) || 0);   // rival best bid (0 = no rival bid)
+      return best > price ? 'outbid' : best === price ? 'tied' : '#1';
     }
     const b = genericBucketOf(o);
     const bk = b ? bookFreshFor(b, t) : null;
