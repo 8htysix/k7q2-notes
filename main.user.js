@@ -1,7 +1,8 @@
 // ==UserScript==
 // @name         GD Gacha - Auto Opener (Points + Signed)
 // @namespace    http://tampermonkey.net/
-// @version      17.3.1
+// @version      17.3.2
+// v17.3.2 (Dec 29 2026): 10 AM sprint - targeted outbid reprices wait until the wallet covers the replacement bid (live 09:52-10:00 ET: Green Bullet Icon showed "Not enough orbs"; 11 cancel misses, about one a minute); targeted cancel-miss details are a separate trace entry.
 // v17.3.1 (Dec 29 2026): 2 AM nightly deep dive bug fixes from live v17.3.0 - (1) std_sitter cancels never matched a row (0 confirmed in every archived snapshot; 32 'order row not found' today): the planner built the plan with bucket null and targetedRowMatches refuses any plan without a bucket, so it now carries the victim's own E/M or H/I Legendary Standard bucket; an order that still misses its row 3 times in a row is not re-planned as a sitter for 2 h; (2) a targeted cancel miss now also dumps the victim (catalog name, item, bucket rarity) and up to 4 Orders rows that carry that name (row-matcher diagnostics); (3) 'Place buy order unavailable' while cash < bid holds only that bucket's bids above cash until the wallet covers them (at most 30 min) instead of the 30 min whole-bucket hold, so cheaper prints stay placeable and an Icon re-opens as soon as regen covers it; any other placement failure keeps the 30 min hold; (4) the planning-only E/M Legendary Holo + Full art book (ineligible at 1.15/o, never placed, 0 fills) is no longer probed while it has no open order (its 'no Foil + Full art tiles' misses were wasted navigation); (5) a DQS step that rolled back through Clear now stops the batch cleanly instead of continuing with picks the Clear already wiped. Buy floor, Icon target 4, 48 cap, generic leg-icon OFF, retired buckets and every hard lock unchanged.
 // v17.3.0 (Dec 28 2026): David 9:17 AM ET (Broken Signal / Spectre / glungus placed at 2,356o and shown Outbid at once, Icons sitting Outbid for hours) - (1) first-copy Legendary Icons now bid up to the 1.20/o floor floor(4055 / 1.20) = 3,379o (was a flat 2,451o: v171TargetableK1, v16 ladder hardCeilOf / TIER_CEIL, OB-2 obCeil, executor cap, fast reprice, Icon tape flow cap), ladder 2,356 -> tie guard -> walls 2,401 / 2,451 -> then top + 1 up to the cap; >= 1.35/o Icons (<= 3,003o) keep placement priority 0, 1.20-1.34/o Icons go behind every >= 1.35/o stream and through the 1.20-1.34/o funding check; the buried-Icon cancel line moves 1.35 -> 1.20/o; (2) every targeted Icon placement (k=1 and k=2) now re-reads the print's own fresh ladder that opening the level already loads (verifyPrintTop, zero new requests): rival top >= our bid -> not placed and repriced from that ladder next tick, top + 1 above the cap -> print held, no read -> print held 30 min (never placed blind); (3) k=2 Icon lane bids max(2,356, top + 1) up to floor(2867 / 1.20) = 2,389o and reads the bids map when no item ladder is cached (was blind when no ladder); (4) cheap-lane wallet floor = max(2,400, highest open first-copy Icon); (5) Copy Diag [v17.2 #1] also ranks a targeted order outbid from its fresh item ladder. Buy-Now / auction Icon ceilings, generic leg-icon OFF, retired buckets and every hard lock unchanged.
 // v17.2.2 (Dec 28 2026): 2 AM nightly deep dive - Tier 2 book probes that keep failing on a bucket with no open order back off further: 90 s, 3 min, 10 min, then 30 min (fails 4-5) and 60 min (6+), reset by the next good read (live v17.2.1 22:25-02:04 ET: the planning-only E/M Legendary Foil + Full art book, ineligible on real sales at 1.15/o and in no open order, failed 'no Foil + Full art tiles on the Full art Browse page' 17 times, one wasted Browse filter visit about every 10 min, 16 of 19 DOM misses). Tier 1 buckets and buckets with an open order keep the 90 s / 3 min / 10 min retry. No order, cancel, price or network change. Hard locks unchanged.
@@ -57,7 +58,7 @@
   if (window.__gdOpenerRunning) return;
   window.__gdOpenerRunning = true;
 
-  const VERSION = '17.3.1';
+  const VERSION = '17.3.2';
   const HUD_ID = 'gdao-v15-hud';
   const SOURCE_URL = 'https://raw.githubusercontent.com/8htysix/k7q2-notes/main/main.user.js';
 
@@ -6093,13 +6094,13 @@ function gdStateHardening(env) {
       const key2 = item.split('|')[1];
       if (bucket.id === 'leg-icon') {
         const rp = v16TiMod().repriceFor(bucket, key2, price, now);
-        if (rp.action === 'reprice' && rp.bid > price && rp.bid <= ceil && clearsQsAfterFee(bucket, rp.bid)) return { kind: 'targeted_outbid', key, victim: o, bucket, target: rp.bid, top, ceil, targeted: true };
+        if (rp.action === 'reprice' && rp.bid > price && rp.bid <= ceil && clearsQsAfterFee(bucket, rp.bid)) { if (!(v16Cash() >= rp.bid)) continue; return { kind: 'targeted_outbid', key, victim: o, bucket, target: rp.bid, top, ceil, targeted: true } }
         if (rp.action === 'cancel') return { kind: 'targeted_outbid_above_floor', key, victim: o, bucket, target: 0, top, ceil, targeted: true, rotate: true, why: rp.why || '' };
         continue;   // keep / sit second: no cancel
       }
       const bk = S.books[bucket.id];
       const tb = targetedBidFor(bucket, key2, now, bk && typeof bk === 'object' ? bk : null);
-      if (tb.bid > price && tb.bid <= ceil && clearsQsAfterFee(bucket, tb.bid)) return { kind: 'targeted_outbid', key, victim: o, bucket, target: tb.bid, top, ceil, targeted: true };
+      if (tb.bid > price && tb.bid <= ceil && clearsQsAfterFee(bucket, tb.bid)) { if (!(v16Cash() >= tb.bid)) continue; return { kind: 'targeted_outbid', key, victim: o, bucket, target: tb.bid, top, ceil, targeted: true } }
       if (!(tb.bid > 0)) { if (keepCheap || steady) continue; return { kind: 'targeted_outbid_above_floor', key, victim: o, bucket, target: 0, top, ceil, targeted: true, why: tb.why || '' }; }
     }
     return null;
@@ -6423,7 +6424,7 @@ function gdStateHardening(env) {
       const head = 'victim ' + String((v && v.item) || '?') + ' name "' + (nm || '?') + '" bucket ' + (b ? b.id + '/' + b.rarity : 'none');
       if (!nm) return head + ' (no catalog name)';
       const hits = cxlRows().filter((tr) => { const f = cxlRowFacts(tr); return !!f && String(f.card || '').includes(nm); });
-      return (head + ' | name rows ' + hits.length + (hits.length ? ': ' + hits.slice(0, 4).map((tr) => rowCells(tr).slice(0, 4).map((x) => x.slice(0, 50)).join(' / ')).join(' ;; ') : '')).slice(0, 600);
+      return ('name rows ' + hits.length + (hits.length ? ': ' + hits.slice(0, 4).map((tr) => rowCells(tr).slice(0, 4).map((x) => x.slice(0, 50)).join(' / ')).join(' ;; ') : '') + ' | ' + head).slice(0, 600);
     } catch (e) { return 'miss dump n/a (' + String(e && e.message || e) + ')'; }
   }
   function cxlNote(kind, vid, extra) {
@@ -6455,13 +6456,13 @@ function gdStateHardening(env) {
     const fail = (why, kind) => {
       const t = Date.now();
       const wait = noteCancelFail(vid, t, kind, !!plan.victim && v16Cash() < (Number(plan.victim.price) || 0));
-      const dump = kind === 'miss' ? cxlRowDump() + (tgt ? ' || ' + v1731MissDump(plan) : '') : '';
+      const dump = kind === 'miss' ? cxlRowDump() : '';
       if (kind === 'miss' && plan.kind === 'std_sitter') { const mn = Number((cancelFailsMap()[vid] || {}).n) || 0; if (mn >= V1731_SIT_MISS_N) { V1731_SIT_MISS_HOLD.set(vid, t + V1731_SIT_MISS_HOLD_MS); for (const [mk, mu] of V1731_SIT_MISS_HOLD) if (!(mu > t)) V1731_SIT_MISS_HOLD.delete(mk); diagTrace('orders', 'std_sitter ' + plan.key + ': row missed ' + mn + ' times in a row - not re-planned as a sitter for 2 h'); } }
       cxlNote(kind || 'fail', vid, found ? { why, pages: found.pages, scrolls: found.scrolls, settled: found.settled } : { why });
       S.lastError = 'cancel ' + plan.kind + ' ' + plan.key + ': ' + why;
       warn(S.lastError + ' (order ' + vid + ' retried in ' + Math.round(wait / 60000) + 'm; its slot stays counted as open)');
       diagSkip('orders', plan.kind + ' cancel: ' + why); diagTrace('orders', plan.kind + ' cancel failed: ' + why + ' - order ' + vid + ' held ' + Math.round(wait / 60000) + 'm, slot not freed');
-      if (dump) diagTrace('orders', 'cancel row dump (' + (found ? found.pages + ' page(s), ' + found.scrolls + ' scroll(s)' : 'no scan') + '): ' + dump);
+      if (dump) { if (tgt) diagTrace('orders', 'cancel target miss: ' + v1731MissDump(plan)); diagTrace('orders', 'cancel row dump (' + (found ? found.pages + ' page(s), ' + found.scrolls + ' scroll(s)' : 'no scan') + '): ' + dump); }
       if (DIAG_SEL_MISS_RE.test(why)) diagSelMiss('orders', why);
       S.dupCancelNextAt = t + CANCEL_GLOBAL_PAUSE_MS;
       return false;
@@ -14219,7 +14220,7 @@ async function executeAuctionSnipe(cand) {
       if (top === null || !(price > 0) || !(top > price)) continue;
       const ceil = Math.min(V171_ICON_CEIL, Math.floor((orderFillPtsEach(o) || bucketPtsFor(b, key2)) / LIVE_FLOOR_PPO));
       const rp = v16TiMod().repriceFor(b, key2, price, now);
-      if (rp.action === 'reprice' && rp.bid > price && rp.bid <= ceil && clearsQsAfterFee(b, rp.bid)) return { kind: 'targeted_outbid', key: item, victim: o, bucket: b, target: rp.bid, top, ceil, targeted: true, iconFast: true };
+      if (rp.action === 'reprice' && rp.bid > price && rp.bid <= ceil && clearsQsAfterFee(b, rp.bid)) { if (!(v16Cash() >= rp.bid)) continue; return { kind: 'targeted_outbid', key: item, victim: o, bucket: b, target: rp.bid, top, ceil, targeted: true, iconFast: true } }
     }
     return null;
   }
