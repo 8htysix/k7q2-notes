@@ -1,7 +1,8 @@
 // ==UserScript==
 // @name         GD Gacha - Auto Opener (Points + Signed)
 // @namespace    http://tampermonkey.net/
-// @version      17.3.2
+// @version      17.4.0
+// v17.4.0 (Dec 30 2026): 2 AM nightly deep dive - up to 3 zero-copy E/M Legendary Standard harvest orders only with free slots and Cap Guard active (Dec 29 evening: 39-44/48 open); reconciled closure diagnostics, persistent regen-waste, candidate rejection and k=2 readiness diagnostics; short wait for a late level title. Hard locks unchanged.
 // v17.3.2 (Dec 29 2026): 10 AM sprint - targeted outbid reprices wait until the wallet covers the replacement bid (live 09:52-10:00 ET: Green Bullet Icon showed "Not enough orbs"; 11 cancel misses, about one a minute); targeted cancel-miss details are a separate trace entry.
 // v17.3.1 (Dec 29 2026): 2 AM nightly deep dive bug fixes from live v17.3.0 - (1) std_sitter cancels never matched a row (0 confirmed in every archived snapshot; 32 'order row not found' today): the planner built the plan with bucket null and targetedRowMatches refuses any plan without a bucket, so it now carries the victim's own E/M or H/I Legendary Standard bucket; an order that still misses its row 3 times in a row is not re-planned as a sitter for 2 h; (2) a targeted cancel miss now also dumps the victim (catalog name, item, bucket rarity) and up to 4 Orders rows that carry that name (row-matcher diagnostics); (3) 'Place buy order unavailable' while cash < bid holds only that bucket's bids above cash until the wallet covers them (at most 30 min) instead of the 30 min whole-bucket hold, so cheaper prints stay placeable and an Icon re-opens as soon as regen covers it; any other placement failure keeps the 30 min hold; (4) the planning-only E/M Legendary Holo + Full art book (ineligible at 1.15/o, never placed, 0 fills) is no longer probed while it has no open order (its 'no Foil + Full art tiles' misses were wasted navigation); (5) a DQS step that rolled back through Clear now stops the batch cleanly instead of continuing with picks the Clear already wiped. Buy floor, Icon target 4, 48 cap, generic leg-icon OFF, retired buckets and every hard lock unchanged.
 // v17.3.0 (Dec 28 2026): David 9:17 AM ET (Broken Signal / Spectre / glungus placed at 2,356o and shown Outbid at once, Icons sitting Outbid for hours) - (1) first-copy Legendary Icons now bid up to the 1.20/o floor floor(4055 / 1.20) = 3,379o (was a flat 2,451o: v171TargetableK1, v16 ladder hardCeilOf / TIER_CEIL, OB-2 obCeil, executor cap, fast reprice, Icon tape flow cap), ladder 2,356 -> tie guard -> walls 2,401 / 2,451 -> then top + 1 up to the cap; >= 1.35/o Icons (<= 3,003o) keep placement priority 0, 1.20-1.34/o Icons go behind every >= 1.35/o stream and through the 1.20-1.34/o funding check; the buried-Icon cancel line moves 1.35 -> 1.20/o; (2) every targeted Icon placement (k=1 and k=2) now re-reads the print's own fresh ladder that opening the level already loads (verifyPrintTop, zero new requests): rival top >= our bid -> not placed and repriced from that ladder next tick, top + 1 above the cap -> print held, no read -> print held 30 min (never placed blind); (3) k=2 Icon lane bids max(2,356, top + 1) up to floor(2867 / 1.20) = 2,389o and reads the bids map when no item ladder is cached (was blind when no ladder); (4) cheap-lane wallet floor = max(2,400, highest open first-copy Icon); (5) Copy Diag [v17.2 #1] also ranks a targeted order outbid from its fresh item ladder. Buy-Now / auction Icon ceilings, generic leg-icon OFF, retired buckets and every hard lock unchanged.
@@ -58,7 +59,7 @@
   if (window.__gdOpenerRunning) return;
   window.__gdOpenerRunning = true;
 
-  const VERSION = '17.3.2';
+  const VERSION = '17.4.0';
   const HUD_ID = 'gdao-v15-hud';
   const SOURCE_URL = 'https://raw.githubusercontent.com/8htysix/k7q2-notes/main/main.user.js';
 
@@ -1400,6 +1401,7 @@ function gdStateHardening(env) {
           try {
             const fb = BUY_BUCKETS.find((b) => orderMatchesBucket(o, b));
             day.lastFill = { at: Date.now(), price, bucket: fb ? fb.id : '', pts: Math.round(addPts / k), copy: c0, n: k };
+            if (fb && fb.id === 'em-leg-std') v174PilotFill(o, k, addPts);
             // v15.3.0 (Q3): our own fills are the real clearing price of a bucket (listing-side sales alone priced holo at 575 vs our 495 fills).
             if (fb) noteOwnFill(fb, price, !isTargetedOrder(o), k, Date.now(), o.id);
           } catch (_) {}
@@ -5688,6 +5690,187 @@ function gdStateHardening(env) {
   // its price is cancelled under the shared cancel budget; next tick it is re-placed at the winning bid (targetedBidFor beats the
   // competing top by +1, listFirst escape included) when that stays within floor(pts / 1.35), otherwise the slot goes to the next
   // best stream (targetedBidFor returns 0 for a print whose competing top cannot be beaten inside the cap).
+  // -- v17.4.0: bounded zero-copy Standard pilot and passive telemetry --
+  const V174_PILOT_MAX = 3;
+  const v174Obj = (x) => !!x && typeof x === 'object' && !Array.isArray(x);
+  const v174N = (x) => { const n = Number(x); return Number.isFinite(n) && n > 0 ? n : 0; };
+  function v174State() {
+    if (!v174Obj(S.obs)) S.obs = {};
+    if (!v174Obj(S.obs.v174)) S.obs.v174 = {};
+    const v = S.obs.v174;
+    if (!v174Obj(v.pilot)) v.pilot = {};
+    const p = v.pilot;
+    for (const f of ['placed', 'fills', 'orbs', 'pts', 'slotMs', 'last']) p[f] = v174N(p[f]);
+    p.orders = (Array.isArray(p.orders) ? p.orders : []).filter((o) => v174Obj(o) && typeof o.item === 'string').slice(-10);
+    if (!v174Obj(v.regen)) v.regen = {};
+    v.savedAt = v174N(v.savedAt);
+    return v;
+  }
+  function v174CapOn(now) {
+    if (!cfg.capGuardOn || !S.wallet) return false;
+    const w = S.wallet, r = Number(w.regen), at = Number(w.at) || 0;
+    if (!Number.isFinite(r) || !(at > 0) || now - at > 10 * 60000) return false;
+    const on = isNightEt(now) ? DRAIN_ON_REGEN - DRAIN_NIGHT_DELTA : DRAIN_ON_REGEN;
+    if (r >= on) return true;
+    if (r <= DRAIN_OFF_REGEN) return false;
+    return S.capOn === true;
+  }
+  function v174PilotOpen() {
+    const m = emLegStdMod(), v = v174State();
+    const tracked = new Set(v.pilot.orders.map((o) => o.item));
+    return (Array.isArray(S.openOrders) ? S.openOrders : []).filter((o) => o && m.isStdOrder(o)
+      && (tracked.has(String(o.item)) || !m.ownsLevel(String(o.item).split('|')[1] || '')));
+  }
+  function v174PilotWhy(now) {
+    try {
+      const t = Number(now) || Date.now();
+      if (!holdingsComplete()) return 'holdings incomplete';
+      if (!v174CapOn(t)) return 'Cap Guard off';
+      if (!Array.isArray(S.openOrders) || S.openOrders.length >= effectiveMaxOpen(t)) return 'no free slot';
+      const p = v174State().pilot, h = p.slotMs / 3600000;
+      if (h >= 72 && p.fills / h < 0.01) return 'pilot stopped: poor live fill rate';
+      if (v174PilotOpen().length >= V174_PILOT_MAX) return 'pilot limit reached';
+      return '';
+    } catch (_) { return 'pilot state unavailable'; }
+  }
+  function v174PilotPlaced(item, price, now) {
+    try {
+      const p = v174State().pilot;
+      p.orders = p.orders.filter((o) => o.item !== item).concat([{ item, at: now, price }]).slice(-10);
+      p.placed++;
+      saveObs();
+    } catch (_) { /* telemetry must not affect placement */ }
+  }
+  function v174PilotFill(o, k, pts) {
+    try {
+      const v = S.obs && S.obs.v174;
+      if (!v174Obj(v) || !v174Obj(v.pilot) || !Array.isArray(v.pilot.orders)) return;
+      const p = v174State().pilot;
+      const i = p.orders.findIndex((x) => x.item === String(o.item || ''));
+      if (i < 0) return;
+      const created = Date.parse(o.createdAt || o.created || '') || 0;
+      if (created > 0 && created < Number(p.orders[i].at) - 60000) return;
+      p.orders.splice(i, 1);
+      p.fills += k;
+      p.orbs += k * (Number(o.price) || 0);
+      p.pts += Number(pts) || 0;
+      saveObs();
+    } catch (_) { /* telemetry only */ }
+  }
+  function v174Tick(now) {
+    const v = v174State(), p = v.pilot;
+    const dt = p.last > 0 ? now - p.last : 0;
+    p.last = now;
+    const openItems = new Set((Array.isArray(S.openOrders) ? S.openOrders : []).filter(Boolean).map((o) => String(o.item || '')));
+    for (const o of p.orders) {
+      if (openItems.has(o.item)) {
+        o.missingAt = 0;
+        if (dt > 0 && dt <= 120000) p.slotMs += dt;
+      } else if (ordersFresh(now) && !(Number(o.missingAt) > 0)) o.missingAt = now;
+    }
+    p.orders = p.orders.filter((o) => !(Number(o.missingAt) > 0 && now - Number(o.missingAt) > 10 * 60000));
+
+    const dk = etDayKey(now);
+    let r = v.regen;
+    if (r.day !== dk) r = v.regen = { day: dk, since: now, observedMs: 0, pinnedMs: 0, wasted: 0, gapMs: 0, last: 0, prev: null };
+    for (const f of ['observedMs', 'pinnedMs', 'wasted', 'gapMs', 'last']) r[f] = v174N(r[f]);
+    const w = S.wallet || {};
+    const cap = Number(w.cap) > 0 ? Math.min(REGEN_CAP, Number(w.cap)) : REGEN_CAP;
+    const fresh = Number(w.at) > 0 && now - Number(w.at) <= 5 * 60000 && Number.isFinite(Number(w.regen));
+    const reg = fresh ? Math.max(0, Number(w.regen)) : null;
+    const rate = v174N(w.perHour);
+    if (r.last > 0 && now > r.last) {
+      const gap = now - r.last;
+      if (gap <= 120000 && r.prev !== null && r.prev !== undefined && Number.isFinite(Number(r.prev)) && reg !== null) {
+        const prev = Number(r.prev), generated = rate * gap / 3600000;
+        r.observedMs += gap;
+        if (prev >= cap - 0.5 && reg >= cap - 0.5) {
+          r.pinnedMs += gap;
+          r.wasted += generated;
+        } else if (prev < cap - 0.5 && reg >= cap - 0.5 && rate > 0) {
+          const reached = Math.min(gap, Math.max(0, cap - prev) / rate * 3600000);
+          const pinned = gap - reached;
+          r.pinnedMs += pinned;
+          r.wasted += rate * pinned / 3600000;
+        }
+      } else r.gapMs += gap;
+    }
+    r.last = now;
+    r.prev = reg;
+    if (now - v.savedAt >= 120000 || now < v.savedAt) { v.savedAt = now; saveObs(); }
+  }
+  function v174ClosureLine() {
+    const c = dayClosures(), d = S.day || {};
+    const confirmedCancel = Object.values(v174Obj(d.cancels) ? d.cancels : {}).reduce((a, n) => a + v174N(n), 0);
+    const lh = c.lifeH.slice().sort((a, b) => a - b), med = lh.length ? lh[Math.floor(lh.length / 2)] : null;
+    return '   closures today: filled ' + c.filled + ' | expired ' + c.expired + (med !== null ? ' (median life ' + med + ' h)' : '')
+      + ' | failed ' + c.failed + ' | cancelled-by-us ' + Math.max(v174N(c.cancelledUs), confirmedCancel)
+      + ' (site closed rows ' + v174N(c.cancelledUs) + '; confirmed cancels today ' + confirmedCancel + ')'
+      + ' | cancelled-other ' + c.cancelledOther
+      + ' | Surplus Drain Buy now (not buy-order fills) ' + Math.max(v174N(c.buyNow), v174N(d.drainBuys))
+      + ' (site closed rows ' + v174N(c.buyNow) + '; confirmed drain buys today ' + v174N(d.drainBuys) + ')'
+      + ' | 7-day ring ' + obsList('closureRing', 300).length;
+  }
+  function v174K2Line(now) {
+    const ib = v17IconBucket();
+    if (!ib || !holdingsComplete() || !ordersFresh(now)) return '[v17.4 k=2 readiness] unknown (holdings or Orders not ready); trading rules unchanged';
+    const pool = bucketPoolKeys(ib);
+    if (!Array.isArray(pool) || !pool.length) return '[v17.4 k=2 readiness] unknown (Icon pool not loaded)';
+    const open = new Set(S.openOrders.filter(Boolean).map((o) => String(o.item || '')));
+    let owned = 0, ready = 0, ready115 = 0, buried = 0, unknown = 0, held = 0;
+    const names = [];
+    for (const k0 of pool) {
+      const k = String(k0);
+      if (k === AUC_NEVER_KEY || isZorin({ key: k }) || v17OwnedN(ib, k) !== 1) continue;
+      owned++;
+      const item = itemOf(ib, k);
+      if (open.has(item) || !levelNameOf(k) || isRecentlyFilledPrint(k + ':legendary:icon:-', now) || isQuarantined('orderfail:print:' + item, now)) { held++; continue; }
+      const top = v17FreshTop(item, now);
+      if (top === null) { unknown++; continue; }
+      const pts = bucketPtsFor(ib, k), ceil = Math.min(V171_K2_CEIL, Math.floor(pts / V171_FLOOR_B));
+      const bid = top + 1 > V171_K2_BID ? top + 1 : V171_K2_BID;
+      if (bid <= ceil && pts / bid >= V171_FLOOR_B) { ready++; if (names.length < 5) names.push(levelNameOf(k) + '@' + bid); }
+      else { buried++; if (bid <= Math.floor(pts / 1.15)) ready115++; }
+    }
+    const ph = v171TargetableK1(now);
+    return '[v17.4 k=2 readiness] ' + (ph.known ? 'Phase ' + (ph.n === 0 ? 'B' : 'A') + ', first-copy targetable ' + ph.n : 'phase unknown')
+      + ' | owned-once ' + owned + ' | would be #1 at <= ' + V171_K2_CEIL + 'o (' + V171_FLOOR_B.toFixed(2) + '/o): ' + ready
+      + (names.length ? ' [' + names.join(', ') + ']' : '')
+      + ' | buried ' + buried + ' (of these, #1 possible at 1.15/o: ' + ready115 + ', read-only)'
+      + ' | unknown top ' + unknown + ' | open/held/unnamed ' + held + ' | k=2 starts only when known first-copy targetable = 0';
+  }
+  function v174DiagLines(now, pl) {
+    const v = v174State(), p = v.pilot, r = v.regen, out = [];
+    const m = emLegStdMod();
+    out.push('[v17.4 zero-copy pilot] ' + (v174PilotWhy(now) || 'eligible') + ' | zero-copy open ' + v174PilotOpen().length + '/' + V174_PILOT_MAX
+      + ' | pilot placed ' + p.placed + ' | pilot buy-order fills ' + p.fills + ' (' + Math.round(p.orbs) + 'o -> ' + Math.round(p.pts) + ' pts)'
+      + ' | ' + (p.slotMs / 3600000).toFixed(1) + ' slot-h' + (p.slotMs > 0 ? ' ' + (p.fills / (p.slotMs / 3600000)).toFixed(3) + ' fills/slot-h' : '')
+      + ' | stops new pilot orders after >= 72 slot-h below 0.010 fills/slot-h');
+    if (r.day === etDayKey(now)) out.push('[v17.4 regen waste] today since ' + diagTs(r.since) + ' ET | estimated ' + (Math.round(v174N(r.wasted) * 10) / 10)
+      + 'o wasted | pinned ' + (v174N(r.pinnedMs) / 60000).toFixed(1) + ' min | observed ' + (v174N(r.observedMs) / 60000).toFixed(1)
+      + ' min | unobserved ' + (v174N(r.gapMs) / 60000).toFixed(1) + ' min (sampled estimate; earlier time unknown)');
+    else out.push('[v17.4 regen waste] no samples today yet');
+    try {
+      const b = BUY_BUCKETS.find((x) => x.id === 'em-leg-std');
+      if (b) {
+        const dg = { counts: {}, rows: [] };
+        const cs = m.candidates(now, bucketPoolStats(b), 0.8, dg);
+        const planned = new Set(((pl && pl.D) || []).filter((x) => x && !x.order && x.bucket && x.bucket.id === b.id).map((x) => itemOf(b, x.targetKey)));
+        for (const c of cs) {
+          if (planned.has(c.item)) continue;
+          const why = !c.ownedLevel && m.zeroGated(now) ? (v174PilotWhy(now) || 'pilot ordering / slot limit') : 'not selected by slot / funding / order plan';
+          dg.counts[why] = (dg.counts[why] || 0) + 1;
+          dg.rows.unshift((levelNameOf(c.key) || c.key) + '@' + c.bid + ': ' + why);
+        }
+        out.push('[v17.4 empty slots] ' + Math.max(0, effectiveMaxOpen(now) - S.openOrders.length) + ' free | em-leg-std rejections '
+          + (Object.keys(dg.counts).length ? Object.entries(dg.counts).map(([k, n]) => k + '=' + n).join(', ') : 'none')
+          + ' | detail ' + (dg.rows.length ? dg.rows.slice(0, 12).join('; ') : 'none'));
+      }
+    } catch (e) { out.push('[v17.4 empty slots] unreadable: ' + String(e && e.message || e)); }
+    try { out.push(v174K2Line(now)); } catch (e) { out.push('[v17.4 k=2 readiness] unreadable: ' + String(e && e.message || e)); }
+    return out;
+  }
+
   function createGdV16EmLegStd(ctx) {
     'use strict';
     const S = ctx.S;
@@ -5829,7 +6012,7 @@ function gdStateHardening(env) {
     // book, else a <= 6 h book, else the floor - the print's fresh top and tape are re-read at placement (verifyPrintTop).
     // v16.4.0 (U1): the probe goes to the untaped owned-level print with the best Dec 20-24 7-day-flow prior rank (ctx.probeRank; keys
     // only, no prices), then key order; out.probeQueue = untaped prints that could be probed (they count toward the pool).
-    function candidates(now, stats, c) {
+    function candidates(now, stats, c, dg) {
       const b = bucket();
       const out = [];
       out.probeQueue = 0;
@@ -5837,41 +6020,51 @@ function gdStateHardening(env) {
       const keys = stats && Array.isArray(stats.targetedKeys) ? stats.targetedKeys : [];
       const shadow = num(c) > 0 ? num(c) : 0.8;
       const zeroOk = zeroLevelsOk(now), wantProbe = probeDue(now) && bucketLive();
+      const pilot = !zeroOk && !!ctx.pilotWhy && !ctx.pilotWhy(now);
+      const rej = (k, why) => {
+        if (!dg) return;
+        dg.counts[why] = (dg.counts[why] || 0) + 1;
+        // Count every rejection; show individual examples, at most two of each kind.
+        if (dg.rows.length < 12 && dg.counts[why] <= 2) dg.rows.push(((ctx.levelNameOf && ctx.levelNameOf(k)) || k) + ': ' + why);
+      };
       const rankOf = (k) => { const r = ctx.probeRank ? Number(ctx.probeRank(k)) : Infinity; return Number.isFinite(r) && r >= 0 ? r : Infinity; };
       let probe = null, queue = 0;
       for (const k0 of keys) {
         const k = String(k0);
-        if (k === C.ZORIN_KEY || ownsPrint(k)) continue;
+        if (k === C.ZORIN_KEY || ownsPrint(k)) { rej(k, k === C.ZORIN_KEY ? 'protected print' : 'already owned print'); continue; }
         const item = itemOfKey(k);
         if ((Array.isArray(S.openOrders) ? S.openOrders : []).some((o) => o && String(o.item || '') === item)) continue;
-        if (ctx.levelNameOf && !ctx.levelNameOf(k)) continue;
-        if (ctx.isQuarantined && ctx.isQuarantined('orderfail:print:' + item, now)) continue;
+        if (ctx.levelNameOf && !ctx.levelNameOf(k)) { rej(k, 'level name unknown'); continue; }
+        if (ctx.isQuarantined && ctx.isQuarantined('orderfail:print:' + item, now)) { rej(k, 'print held'); continue; }
         let pr = priceFor(item, now);
         const exact = pr.bid > 0;
         if (!exact) {
-          if (pr.top !== undefined) continue;   // fresh per-print top above the cap
+          if (pr.top !== undefined) { rej(k, 'rival top above ' + C.CAP + 'o cap'); continue; }   // fresh per-print top above the cap
           pr = priceFor(item, now, C.PRICE_BOOK_MAX_AGE_MS);
-          if (!(pr.bid > 0)) { if (pr.top !== undefined) continue; pr = { bid: C.FLOOR, top: 0 }; }
+          if (!(pr.bid > 0)) { if (pr.top !== undefined) { rej(k, 'rival top above ' + C.CAP + 'o cap'); continue; } pr = { bid: C.FLOOR, top: 0 }; }
         }
-        if (!(pr.bid >= C.FLOOR && pr.bid <= C.CAP)) continue;
+        if (!(pr.bid >= C.FLOOR && pr.bid <= C.CAP)) { rej(k, 'price outside band'); continue; }
         const owned = ownsLevel(k0);
         const sellers = sellersBelow(item, pr.bid, now, C.TAPE_CAND_MAX_AGE_MS);
         if (sellers === null) {
           // untaped print: probe queue - owned levels only (zero-copy too once generic Holo / FA are dry); owned first, then prior rank
-          if (owned || zeroOk) queue++;
-          if (wantProbe && (owned || zeroOk)) {
+          if (owned || zeroOk || pilot) queue++;
+          if (wantProbe && (owned || zeroOk || pilot)) {
             const rank = owned ? rankOf(k) : Infinity;
             if (!probe || (owned && !probe.ownedLevel) || (owned === probe.ownedLevel && rank < probe.priorRank)) {
               probe = { key: k, item, bid: pr.bid, top: pr.top, info: ctx.soldInfoOf ? ctx.soldInfoOf(item, now) : null, listed: false, sales: 0, sellers: 0, lam: C.PROBE_LAM, score: C.PROBE_LAM * (num(b.pts) - shadow * pr.bid), fresh: true, ownedLevel: owned, probe: true, exact, priorRank: rank };
             }
           }
+          rej(k, owned || zeroOk || pilot ? 'no recent sale tape' : 'zero-copy level with no recent sale tape (core only)');
           continue;
         }
-        if (!(sellers > 0)) continue;
+        if (!(sellers > 0)) { rej(k, 'no seller below bid in 7 d'); continue; }
         const lam = sellers / 168;
         out.push({ key: k, item, bid: pr.bid, top: pr.top, info: ctx.soldInfoOf ? ctx.soldInfoOf(item, now) : null, listed: false, sales: sellers, sellers, lam, score: lam * (num(b.pts) - shadow * pr.bid), fresh: true, ownedLevel: owned, probe: false, exact });
       }
       out.sort((x, y) => ((x.ownedLevel ? 0 : 1) - (y.ownedLevel ? 0 : 1)) || (y.score - x.score) || (x.bid - y.bid) || (x.key < y.key ? -1 : x.key > y.key ? 1 : 0));
+      // Discover another zero-copy print only when no taped zero-copy candidate is waiting.
+      if (probe && !probe.ownedLevel && !zeroOk && out.some((x) => !x.ownedLevel && !x.probe)) probe = null;
       if (probe) out.push(probe);
       out.probeQueue = queue;
       return out;
@@ -5902,13 +6095,19 @@ function gdStateHardening(env) {
       const rank = (s) => (s.ownedLevel === false ? 2 : 0) + (s.probe === true ? 1 : 0);
       const queue = sorted.filter((s) => isStd(s) && !s.order).sort((a, b) => rank(a) - rank(b));   // stable: score order kept inside a tier
       let used = openStd().length;
+      let pilotLeft = !zeroOk && ctx.pilotWhy && ctx.pilotOpen && !ctx.pilotWhy(now) ? Math.max(0, V174_PILOT_MAX - ctx.pilotOpen().length) : 0;
       const head = [], tail = [];
       for (const s0 of sorted) {
         if (!isStd(s0) || s0.order) { head.push(s0); continue; }
         const s = queue.shift();
         if (used >= cap.total) continue;
         if (used < cap.core) { head.push(s); used++; continue; }
-        if (s.ownedLevel === false && !zeroOk) continue;
+        if (s.ownedLevel === false && !zeroOk) {
+          if (pilotLeft <= 0) continue;
+          const key = String(s.targetKey || '');
+          if (!key || key === C.ZORIN_KEY || !(Number(s.bid) >= C.FLOOR && Number(s.bid) <= C.CAP)) continue;
+          pilotLeft--;
+        }
         tail.push(s); used++;
       }
       return head.concat(tail);
@@ -6009,7 +6208,13 @@ function gdStateHardening(env) {
         + ' | migration ' + (m.at ? m.done.length + '/' + m.ids.length + ' done' : 'waiting for fresh Orders') + (migBudgetWhy(now) && dead ? ' (' + migBudgetWhy(now) + ')' : '');
     }
 
-    return { C, MIG_KIND, isStdOrder, printBook, priceFor, sellersBelow, bidFor, candidates, poolLeft, slotCaps, stdCapFor, orderStreams, probeState, probeGap, probeDue, noteProbe, noteProbeHeld, ownsLevel,
+    function zeroPilotGate(key, now) {
+      if (ownsLevel(String(key)) || zeroLevelsOk(now)) return { why: '', pilot: false };
+      if (openStd().length < C.CORE_SLOTS) return { why: '', pilot: false };
+      const why = ctx.pilotWhy ? ctx.pilotWhy(now) : 'zero-copy level (core only)';
+      return { why, pilot: true };
+    }
+    return { C, MIG_KIND, isStdOrder, printBook, zeroPilotGate, zeroGated: (now) => !zeroLevelsOk(now) && openStd().length >= C.CORE_SLOTS, priceFor, sellersBelow, bidFor, candidates, poolLeft, slotCaps, stdCapFor, orderStreams, probeState, probeGap, probeDue, noteProbe, noteProbeHeld, ownsLevel,
       steadyCancelAllowed, migrationPlan, migrationVictims, migBudgetWhy, migState, noteMigrated, kpiTick, diagLine };
   }
   function emlsIsStd(b) { return !!b && b.id === 'em-leg-std'; }
@@ -6028,7 +6233,7 @@ function gdStateHardening(env) {
     return _v16Ti;
   }
   function emLegStdMod() {
-    if (!_emLegStd) _emLegStd = createGdV16EmLegStd({ S, bucket: () => BUY_BUCKETS.find((b) => emlsIsStd(b)), targetedCompetingTop, itemTopExMine, soldInfoOf, bucketPoolStats, levelNameOf, isQuarantined, orderMatchesBucket, realOrderId, ordersFresh, cancelLog: cancelLogRecent, saveObs, diagTrace, genericFills24h: v163GenericFills24h, probeFast: v164ProbeFast, harvestMax: v164StdHarvestMax, probeRank: v164ProbeRank });
+    if (!_emLegStd) _emLegStd = createGdV16EmLegStd({ S, bucket: () => BUY_BUCKETS.find((b) => emlsIsStd(b)), targetedCompetingTop, itemTopExMine, soldInfoOf, bucketPoolStats, levelNameOf, isQuarantined, orderMatchesBucket, realOrderId, ordersFresh, cancelLog: cancelLogRecent, saveObs, diagTrace, genericFills24h: v163GenericFills24h, pilotWhy: v174PilotWhy, pilotOpen: v174PilotOpen, probeFast: v164ProbeFast, harvestMax: v164StdHarvestMax, probeRank: v164ProbeRank });
     return _emLegStd;
   }
   // v16.4.0 (U1): 5-min probe gap while a non-premium slot (em-leg-std overflow included) is free and regen >= 2,500.
@@ -6583,6 +6788,10 @@ function gdStateHardening(env) {
     if (opp.mode === 'generic' && genericOpenOrders(opp.bucket).length >= streamCapOf(opp.bucket)) { diagSkip('orders', 'generic stream already at its cap'); return false; }
     if (opp.mode === 'targeted' && opp.targetKey && S.openOrders.some((o) => o && String(o.item || '') === 'plain|' + opp.targetKey + '|' + opp.bucket.combo + '|1')) { diagSkip('targeted', 'print already has an open order'); return false; }
     const price = Math.round(opp.bid);
+    if (opp.mode === 'targeted' && opp.targetKey && emlsIsStd(opp.bucket)) {
+      const zg = emLegStdMod().zeroPilotGate(opp.targetKey, Date.now());
+      if (zg.why) { diagSkip('targeted', 'zero-copy Standard: ' + zg.why); return false; }
+    }
     { const ph17 = v171Phase(Date.now()).phase;   // v17.1.0: the k=2 Icon lane needs Phase B; v17.2.0: every order uses the 1.20 floor
       if (opp.v17k2 === true && ph17 !== 'B') { diagSkip('targeted', 'Phase A: k=2 Icon lane stays off while targetable first-copy Icons remain'); return false; }
       if (opp.v17k2 === true && (v17IconOrders().k2.length >= v171K2Target(Date.now()) || price > V171_K2_CEIL)) { diagSkip('targeted', 'k=2 Icon lane target ' + v171K2Target(Date.now()) + ' / ' + V171_K2_CEIL + 'o cap'); return false; }
@@ -6733,8 +6942,17 @@ function gdStateHardening(env) {
       } else if (opp.bucket.combo !== '') {
         note('version picker missing for non-standard print'); return false;
       }
-      const title = panel.querySelector('[class*="bo-title"] h2');
-      if (!title || txt(title).trim().toLowerCase() !== want) { holdPrint30('opened level name mismatch'); return false; }
+      let title = panel.querySelector('[class*="bo-title"] h2');
+      if (!title || txt(title).trim().toLowerCase() !== want) {
+        // Wait briefly for a late title using DOM reads only; exact identity remains required.
+        const readTitle = () => (buyPanel() || panel).querySelector('[class*="bo-title"] h2');
+        await waitFor(() => { const t = readTitle(); return !!t && txt(t).trim().toLowerCase() === want; }, 2000);
+        title = readTitle();
+      }
+      if (!title || txt(title).trim().toLowerCase() !== want) {
+        diagTrace('orders', 'opened level name mismatch: wanted ' + want.slice(0, 60) + ' (' + String(opp.targetKey) + '), shown ' + (title ? txt(title).trim().slice(0, 60) : 'no title'));
+        holdPrint30('opened level name mismatch'); return false;
+      }
       // v16.0.3 verifyPrintTop (hi-leg-std): never place on a print without a fresh competing top for that print. Opening the level
       // makes the site read /api/market/item (passive, zero requests of our own); live Dec 24 Magma Bound went out at 154o blind and
       // was cancelled 39 s later under a 315o top above its 185o cap. Top above the cap -> hold that print 30 min; top at/above our
@@ -6765,6 +6983,13 @@ function gdStateHardening(env) {
       const placeBtn = byText(panel, 'button', /^Place buy order$/i);
       if (!placeBtn || placeBtn.disabled) { note('Place buy order unavailable'); return false; }
       const item = 'plain|' + opp.targetKey + '|' + opp.bucket.combo + '|1';
+      const zg = emlsIsStd(opp.bucket) ? emLegStdMod().zeroPilotGate(opp.targetKey, Date.now()) : { why: '', pilot: false };
+      if (zg.why) { diagSkip('targeted', 'zero-copy Standard: ' + zg.why); return false; }
+      const pilotOrder = zg.pilot;
+      if (pilotOrder) {
+        const fp = targetedCompetingTop(item, Date.now());
+        if (fp === null || fp >= price || price < emLegStdMod().C.FLOOR || price > emLegStdMod().C.CAP) { diagSkip('targeted', 'zero-copy Standard: fresh top or price no longer valid'); return false; }
+      }
       S.orderArm = { until: Date.now() + 25000, maxPrice: price, mode: 'targeted', bucket: opp.bucket.id, item };
       try {
         if (!(await hpress(placeBtn))) return false;
@@ -6773,6 +6998,7 @@ function gdStateHardening(env) {
         if (!res.ok) { note(res.why); return false; }
         if (!settleOrderPost(opp, price, await waitForOrderPost(beforeConfirmT, ORDER_POST_WAIT_MS))) return false;
         S.learn[opp.bucket.id] = Object.assign({ fills: 0, misses: 0, avgWaitMin: 60 }, S.learn[opp.bucket.id], { lastBid: price, lastAt: Date.now() });
+        if (pilotOrder) v174PilotPlaced(item, price, Date.now());
         saveLearn();
         log('Placed targeted order ' + opp.bucket.id + ' (' + name + ') @ ' + price + 'o'); diagCount('targeted', 'placedTargeted');
         v164SearchMissClear(item);   // v16.4.0 (section 1c): a placed print restarts its miss escalation
@@ -8458,6 +8684,7 @@ function gdStateHardening(env) {
       if (stepRes.aborted) {
         S.obs.dqsAbort++;
         S.obs.abortReasons[stepRes.why] = (S.obs.abortReasons[stepRes.why] || 0) + 1;
+        try { v174State().dqsLast = { at: Date.now(), card: String(cardId).slice(0, 80), why: String(stepRes.why).slice(0, 120), bar: String(dqsBarSummary(dqsBarState())).slice(0, 160) }; } catch (_) { /* diagnostic only */ }
         saveObs();
         return bail('abort: ' + stepRes.why + ' (' + dqsBarSummary(dqsBarState()) + ')', DIAG_SEL_MISS_RE.test(String(stepRes.why)));
       }
@@ -8559,6 +8786,7 @@ function gdStateHardening(env) {
       try { noteSlotSample(now); } catch (e) { diagError('slot-sample', e); }
       try { v161IconSitTick(now); } catch (e) { diagError('iconFlow', e); }
       try { v171K2Tick(now); } catch (e) { diagError('v171-k2', e); }
+      try { v174Tick(now); } catch (e) { diagError('v174-telemetry', e); }
 
       try {
         const wEl = $('[data-wallet]');
@@ -8850,6 +9078,7 @@ function gdStateHardening(env) {
       try { L.push('   ' + v165DiagLine(now)); } catch (e) { L.push('   [v16.5] unreadable: ' + String(e && e.message || e)); }
       try { L.push('   ' + v17DiagLine(now)); } catch (e) { L.push('   [v17] unreadable: ' + String(e && e.message || e)); }
       try { L.push('   ' + v172DiagLine(now, pl)); } catch (e) { L.push('   [v17.2 #1] unreadable: ' + String(e && e.message || e)); }
+      try { for (const l of v174DiagLines(now, pl)) L.push('   ' + l); } catch (e) { L.push('   [v17.4] unreadable: ' + String(e && e.message || e)); }
       L.push('   slot plan (v15.3.0 streams, orb shadow ' + orbShadowPrice() + '): D ' + (pl.D.length ? pl.D.map((s) => (s.mode === 'generic' ? 'G:' + s.bucket.id + (s.k ? '#' + (s.k + 1) : '') : 'T:' + s.bucket.id + ':' + (s.targetName || s.targetKey)) + '@' + Math.round(s.order ? s.price : s.bid) + (s.order ? '' : '*') + '(' + Math.round(s.score) + ')').join(' ') : 'none') + ' (* = not open yet; score = surplus pts/h) | unknown open ' + pl.unknownOpen.length);
       L.push('   empty-slot plan ' + (pe.length ? pe.join('+') + ' = ' + diagNum(pe.reduce((a, b) => a + b, 0)) + 'o' : 'none') + ' | funding capacity ' + diagNum(fundingCapacity()) + 'o (wallet - bids not yet in balance ' + heldBidsNotInBalance() + 'o + coverage ' + v161CoverExtra(now) + 'o) | committed ' + diagNum(committedOpenOrders()) + 'o (coverage-weighted ' + diagNum(v16CoverCommitted(v16OpenBook())) + 'o)');
       { const cz = S.day.cancels || {}; const hold = Number(S.obs.sellHoldUntil) || 0; const cb = cancelBudgetWhy(now);
@@ -8860,8 +9089,7 @@ function gdStateHardening(env) {
         const capped = BUY_BUCKETS.filter((b) => b.targetedMax > 0).map((b) => b.id + ' ' + S.openOrders.filter((o) => isTargetedOrder(o) && orderMatchesBucket(o, b)).length + '/' + (emlsIsStd(b) ? emLegStdMod().stdCapFor(now) : b.targetedMax));
         L.push('   cancel backoff ' + (held.length ? held.slice(0, 6).map(([id, e]) => id.slice(0, 8) + ' x' + e.n + ' until ' + diagTs(e.next)).join(', ') : 'none') + ' | generic cut ' + GENERIC_CUT_IDS.join(',') + ' (open generic ' + cutOpen + ') | targeted caps ' + (capped.join(', ') || 'none') + ' | print holds ' + ph.length + (ph.length ? ' [' + ph.slice(0, 4).map((k) => k.slice(16)).join(', ') + ']' : '')); }
       L.push('   short now ' + shortN + v164ShortDetail(now) + ' / short-minutes today ' + Math.round((Number(S.day.shortMs) || 0) / 60000) + ' (short orders count as listed slots, never open selling; uptime counts live non-short only)');
-      { const c = dayClosures(); const lh = c.lifeH.slice().sort((a, b) => a - b); const med = lh.length ? lh[Math.floor(lh.length / 2)] : null;
-        L.push('   closures today: filled ' + c.filled + ' | expired ' + c.expired + (med !== null ? ' (median life ' + med + ' h)' : '') + ' | failed ' + c.failed + ' | cancelled-by-us ' + c.cancelledUs + ' | cancelled-other ' + c.cancelledOther + ' | Surplus Drain Buy now (not buy-order fills) ' + (Number(c.buyNow) || 0) + ' | 7-day ring ' + obsList('closureRing', 300).length); }
+      try { L.push(v174ClosureLine()); } catch (e) { L.push('   closures today: unreadable: ' + String(e && e.message || e)); }
       { const v = obsList('vanish', 20); const e = v[v.length - 1];
         L.push('   book vanish records (Orders read lost >= ' + V161_VANISH_MIN + ' open orders, no script cancel) ' + v.length + (e ? ' | last ' + diagTs(e.at) + ' ET ' + e.before + ' -> ' + e.after + ' open (gone ' + e.gone + ': filled ' + e.filled + ', cancelled ' + e.cancelled + ', other ' + e.other + ', not in closed ' + e.missing + ') bal ' + e.bal + ' pend ' + e.pend + ' | ' + e.items.join(', ') : '')); }
       { const a = obsList('aucSettle', 20); const e = a[a.length - 1];
@@ -8893,7 +9121,8 @@ function gdStateHardening(env) {
       L.push('[DQS-v2] ' + (cfg.dqsOn ? 'ON' : 'OFF') + ' | lastCopy ' + (ALLOW_LAST_COPY_DQS ? 'ON <= ' + cfg.dqsLastCopyMaxLoss + '/o' : 'OFF') + ' | today copies ' + S.day.dqsCopies + '/' + DQS_DAY_COPY_CAP + ' sessions ' + S.day.dqsSessions + '/' + DQS_DAY_SESS_CAP + ' | +' + diagNum(S.day.dqsOrbs) + 'o, -' + diagNum(S.day.dqsLoss) + ' pts | est net ' + diagNum(net) + ' pts');
       L.push('   session: dupe copies sold ' + diagC('dqs', 'dupeCopiesSold') + ' | last copies sold ' + diagC('dqs', 'lastCopiesSold') + ' | aborts ' + S.obs.dqsAbort + ' | pool ready ' + selectDqsCandidates(now).length + (dqsGateReason(now) ? ' (gated: ' + dqsGateReason(now) + ')' : '') + (S.dqsZeroStreak ? ' | empty batches in a row ' + S.dqsZeroStreak : ''));
       L.push('   skip breakdown: locked[' + diagMap(sb.locked, 12) + '] threshold=' + sb.threshold + ' liveBid>QS=' + sb.liveBidBeatsQs + ' quarantined=' + sb.quarantined + ' noQS=' + sb.noQs + ' lastCopyOff=' + sb.lastCopyFlagOff + ' eligible=' + sb.eligible + (sb.note ? ' (' + sb.note + ')' : ''));
-      L.push('   abort reasons: ' + diagMap(S.obs.abortReasons) + ' | skips: ' + diagMap(DIAG.skips.dqs));
+      L.push('   abort reasons: ' + diagMap(S.obs.abortReasons) + ' | skips: ' + diagMap(DIAG.skips.dqs)
+        + (S.obs.v174 && S.obs.v174.dqsLast ? ' | last abort ' + diagTs(S.obs.v174.dqsLast.at) + ' ET ' + S.obs.v174.dqsLast.card + ': ' + S.obs.v174.dqsLast.why + ' (' + S.obs.v174.dqsLast.bar + ')' : ''));
     });
     safe('SBO', () => {
       const c = selectSboCandidates(now);
@@ -13594,6 +13823,7 @@ async function executeAuctionSnipe(cand) {
   if (window.__GD_TEST_MODE__) {
 
     window.__gdV15Test = {
+      v174State, v174Tick, v174DiagLines, v174ClosureLine, v174PilotWhy,
       v1731FailHold, v1731MissDump, V1731_SIT_MISS_HOLD,
       v165SnipeCandidates, v165SnipeWalletWhy, v165SnipeKeep, executeSnipeBuy, v165StdSlow, v165StdKpi, v165StdSitterPlan, v165Obs, v165DiagLine,
       saleFundsSlot, recycleLossCap, computeLambda24, drainBudgetFor, lamState, snipeWin,
