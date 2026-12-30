@@ -1,7 +1,8 @@
 // ==UserScript==
 // @name         GD Gacha - Auto Opener (Points + Signed)
 // @namespace    http://tampermonkey.net/
-// @version      17.5.3
+// @version      17.5.4
+// v17.5.4 (Dec 30 2026): David 6:00 PM ET "Keep 3 second-copy slots and allow bidding down to 1.10 pts/orb" - (1) second-copy (k=2) Legendary Icons bid top + 1 up to 2,606o (1.10/o of 2,867 pts; was 2,389o at 1.20/o) on every k=2 plan / place / reprice / cancel / HUD / diag path (other lanes' floors unchanged); (2) k=2 pricing and ranking use the leg-icon book-wide competing top (live: 2,500o on every print, absent from the bids map) unless a fresh print ladder says otherwise; (3) k=2 print holds from the old 2,389o cap released once when the new cap clears them; (4) k=2 ranked by pts/orb, then 72 h sales; (5) extra-Icon allowance 15,000 -> 16,000o (7 + 3 Icons at ~2,510o); (6) no Standard -> k=2 Icon rotation unless the k=2 candidate is realistically placeable; (7) k=2 readiness diag shows the new cap and the book-wide top.
 // v17.5.3 (Dec 30 2026): hotfix from live v17.5.2 16:25-16:28 ET (every k=2 Icon attempt failed: 2x version not applied, 1x version picker missing, 1x rival 2504o > 2,389o cap, 1x search miss; the 3rd UI failure held the whole leg-icon bucket 15 min) - (1) targeted placement waits up to 5 s for the opened level's own title (the site renders the level panel only after its item read returns; the single search-hit path read the picker 0.8-1.4 s after the click) and up to 2.5 s for its version picker, and waits up to 4 s (was 1.5 s) for the pressed version before / after its one re-press; the order still never goes out without the version confirmed; (2) every picker failure logs level name, key, title, subtitle and each picker button (label, pressed, disabled, price note) to Copy Diag [v17.5.3]; (3) k=2 failures no longer count toward the leg-icon bucket hold: separate k=2 run, 3 in a row -> k=2-only hold 15 min; k=2 print UI-failure holds back off 30 min -> 2 h -> 6 h; (4) k=2 candidates are ranked fresh known top first, then a <= 24 h ladder below the cap, then unknown (a print missing from the bids map is no longer read as 'no rival'), more 72 h tape first; a print whose <= 24 h ladder shows a rival above 2,389o is skipped; (5) rival-above-cap holds for k=2 Icons and targeted Standards back off 2 h -> 6 h -> 24 h (k=1 Icons keep 30 min -> 1 h -> 2 h). Hard locks unchanged.
 // v17.5.2 (Dec 30 2026): follow-up from live 16:05 ET (k=1 7/7, k=2 0/3, 47/48) - (1) the Standard -> Icon rotation at 48/48 may also pick a targeted Standard sitting >= 24 h unfilled with no seller tape (known 0 sellers <= bid at >= 12 h first, then oldest, then lowest pts/orb); 6/day, shared cancel budget and placeable-Icon rule unchanged (live: sellers known on 1/35 Standards, so no victim was ever found); (2) the version picker is re-read from the live panel, waited on up to ~3 s and pressed once more before "version not applied" (the order still never goes out without the version confirmed); (3) a k=2 Icon finding a rival above its 2,389o cap holds that print only and no longer counts toward the 3-in-a-row targeted bucket hold. Hard locks unchanged.
 // v17.5.1 (Dec 30 2026): hotfix from live v17.5.0 (3:40 PM ET: Icons k=1 4/7, k=2 0/3, 5 free slots, 32 first-copy Icons targetable, Sweeper leg-icon cands 0, cheap Standards "not selected by slot / funding") - (1) a targeted placement UI failure (e.g. "version not applied") held only that print 30 min instead of the whole targeted bucket for 30 min (that hold emptied every first-copy candidate and blocked every k=2 stream; same cause as the 11:12 / 12:37 ET Icon gaps); a targeted bucket is held 15 min only after 3 such failures in a row (reset by any placement); (2) while the Icon bucket is held the premium slot reserve keeps only the open Icons; (3) targeted Legendary Standards <= 250o with seller tape may use a bounded allowance of 2,500o beyond the coverage line (raw hard cap cash + 22,000 unchanged; tracked orders are left out of every other lane's coverage view; waits while cap guard drains a pinned regen); (4) Copy Diag [v17.5.1] line: Icon / k=2 / Standard hold reasons, allowance used, targeted failure holds; [v17.5] lane fills labelled with their start time. Hard locks unchanged.
@@ -63,7 +64,7 @@
   if (window.__gdOpenerRunning) return;
   window.__gdOpenerRunning = true;
 
-  const VERSION = '17.5.3';
+  const VERSION = '17.5.4';
   const HUD_ID = 'gdao-v15-hud';
   const SOURCE_URL = 'https://raw.githubusercontent.com/8htysix/k7q2-notes/main/main.user.js';
 
@@ -102,7 +103,10 @@
   const V171_ICON_BID = 2356, V171_ICON_CEIL = Math.floor(4055 / V172_BUY_FLOOR);   // v17.3.0: first-copy Icon ceiling = 1.20/o floor (3,379o), was a flat 2,451o
   const V171_FLOOR_A = V172_BUY_FLOOR, V171_FLOOR_B = V172_BUY_FLOOR, V171_FLOOR_LEFTOVER = 1.15;   // 1.15 only for the surplus drain / leftover orbs
   const V171_K2_SLOTS = 4, V171_K2_REPROBE_SLOTS = 2, V171_K2_BID = 2356;    // Phase B second-copy (k=2) Legendary Icons, open 2,356o
-  const V171_K2_CEIL = 2389;                    // v17.3.0: k=2 Icon cap floor(2867.32 / 1.20); the lane bids max(2,356, top + 1) up to it
+  const V1754_K2_FLOOR = 1.10;                  // v17.5.4: David 6:00 PM ET Dec 30 - second-copy (k=2) Legendary Icons down to 1.10/o (every other lane keeps its floor)
+  const V171_K2_CEIL = Math.floor(2867.32 / V1754_K2_FLOOR);   // v17.5.4: k=2 Icon cap 2,606o (was 2,389o = floor(2867.32 / 1.20)); the lane bids max(2,356, top + 1) up to it
+  const V1754_BOOK_MEM_MS = 24 * 3600000, V1754_BOOK_MIN_N = 3;   // v17.5.4: leg-icon book-wide competing top used for k=2 planning (<= 24 h old, >= 3 sampled prints)
+  const V1754_OLD_K2_CEIL = 2389;               // v17.5.4: the v17.3.0-v17.5.3 k=2 cap floor(2867.32 / 1.20) (only for releasing holds it caused)
   const V171_K2_EVAL_H = 24, V171_K2_PAUSE_MS = 48 * 3600000;                // keep while >= 1 fill per 24 h of funded slot-time
   const V175_K2_A_SLOTS = 3;                    // v17.5.0: k=2 Icon orders open during Phase A too (k=1 keeps placement priority)
   const V175_ICON_MAX = 10;                     // v17.5.0: k=1 + k=2 targeted Legendary Icon orders combined
@@ -116,7 +120,7 @@
   const V1753_K2_RUN_N = 3, V1753_K2_HOLD_MS = 15 * 60000, V1753_K2_PF_HOLDS = [30 * 60000, 2 * 3600000, 6 * 3600000], V1753_K2_PF_MEM_MS = 24 * 3600000;   // v17.5.3: k=2-only failure run / print backoff
   const V1753_TOPCAP_LONG = [2 * 3600000, 6 * 3600000, 24 * 3600000], V1753_LADDER_MEM_MS = 24 * 3600000;   // v17.5.3: k=2 Icon / targeted Standard rival-above-cap backoff; k=2 ranking ladder memory
   const V1751_TGT_FAIL_PRINT_MS = 30 * 60000, V1751_TGT_FAIL_BUCKET_N = 3, V1751_TGT_FAIL_BUCKET_MS = 15 * 60000;   // v17.5.1: targeted UI failure -> print hold; 3 in a row -> bucket hold 15 min
-  const V175_ICON_EXTRA_MAX = 15000;            // v17.5.0: orbs left on the 5th-10th Icon orders kept outside the coverage / cash + 22,000 lines (Icon placements only)
+  const V175_ICON_EXTRA_MAX = 16000;            // v17.5.0: orbs left on the 5th-10th Icon orders kept outside the coverage / cash + 22,000 lines (Icon placements only)
   const V171_BUYNOW_NORMAL = 2451, V171_BUYNOW_SURPLUS = 3050, V171_BUYNOW_SURPLUS_REGEN = 3000, V171_ICON_RESERVE = 2356;
   const V171_AUC_ICON_CEIL = 2451, V171_AUC_ICON_MIN_MS = 120000, V171_AUC_ICON_MAX_MS = 300000;
   const V171_DQS_REGEN_MAX = 3000, V171_DQS_SPACING_MS = 10 * 60000, V171_DQS_BASE = 0.65, V171_DQS_ICON_CAP = 0.80;
@@ -3847,7 +3851,7 @@ function gdStateHardening(env) {
     const p = Number(x.order ? (x.price || x.order.price) : x.bid) || 0;
     return p > 0 ? pts / p : 0;
   }
-  const v172Tier = (x) => { const p = v172StreamPpo(x); return p >= V172_PRIORITY_PPO - 1e-9 ? 0 : p >= V172_BUY_FLOOR - 1e-9 ? 1 : 2; };   // v17.5.0: tier 2 = 1.00-1.19/o Standards, after every >= 1.20/o stream
+  const v172Tier = (x) => { const p = v172StreamPpo(x); return p >= V172_PRIORITY_PPO - 1e-9 ? 0 : p >= (v1754StreamIsK2(x) ? V1754_K2_FLOOR : V172_BUY_FLOOR) - 1e-9 ? 1 : 2; };   // v17.5.4: a k=2 Icon at 1.10-1.19/o keeps tier 1 (as at 2,356o)   // v17.5.0: tier 2 = 1.00-1.19/o Standards, after every >= 1.20/o stream
   // A 1.20-1.34/o stream is placed only while the funding line still has room for it plus one generic Holo / Full Art re-open (540o),
   // so the cheaper tier never takes the coverage a >= 1.35/o stream needs next.
   function v172LowTierRoomOk(x) { return v172Tier(x) === 0 || orderAffordable(Math.round(Number(x && x.bid) || 0) + V17_GENERIC_KEEP); }
@@ -5846,7 +5850,7 @@ function gdStateHardening(env) {
     const pool = bucketPoolKeys(ib);
     if (!Array.isArray(pool) || !pool.length) return '[v17.4 k=2 readiness] unknown (Icon pool not loaded)';
     const open = new Set(S.openOrders.filter(Boolean).map((o) => String(o.item || '')));
-    let owned = 0, ready = 0, ready115 = 0, buried = 0, unknown = 0, held = 0;
+    let owned = 0, ready = 0, viaBook = 0, buried = 0, unknown = 0, held = 0;
     const names = [];
     for (const k0 of pool) {
       const k = String(k0);
@@ -5854,19 +5858,20 @@ function gdStateHardening(env) {
       owned++;
       const item = itemOf(ib, k);
       if (open.has(item) || !levelNameOf(k) || isRecentlyFilledPrint(k + ':legendary:icon:-', now) || isQuarantined('orderfail:print:' + item, now)) { held++; continue; }
-      const top = v17FreshTop(item, now);
-      if (top === null) { unknown++; continue; }
-      const pts = bucketPtsFor(ib, k), ceil = Math.min(V171_K2_CEIL, Math.floor(pts / V171_FLOOR_B));
-      const bid = top + 1 > V171_K2_BID ? top + 1 : V171_K2_BID;
-      if (bid <= ceil && pts / bid >= V171_FLOOR_B) { ready++; if (names.length < 5) names.push(levelNameOf(k) + '@' + bid); }
-      else { buried++; if (bid <= Math.floor(pts / 1.15)) ready115++; }
+      // v17.5.4: the same realistic quote the k=2 planner uses (fresh print ladder, else max(map / 24 h ladder, book-wide top)).
+      const kq = v1754K2Quote(ib, k, now);
+      if (kq.top === null) { unknown++; continue; }
+      if (kq.ok) { ready++; if (kq.src === 'book') viaBook++; if (names.length < 5) names.push(levelNameOf(k) + '@' + kq.bid); }
+      else buried++;
     }
     const ph = v171TargetableK1(now);
-    return '[v17.4 k=2 readiness] ' + (ph.known ? 'Phase ' + (ph.n === 0 ? 'B' : 'A') + ', first-copy targetable ' + ph.n : 'phase unknown')
-      + ' | owned-once ' + owned + ' | would be #1 at <= ' + V171_K2_CEIL + 'o (' + V171_FLOOR_B.toFixed(2) + '/o): ' + ready
-      + (names.length ? ' [' + names.join(', ') + ']' : '')
-      + ' | buried ' + buried + ' (of these, #1 possible at 1.15/o: ' + ready115 + ', read-only)'
-      + ' | unknown top ' + unknown + ' | open/held/unnamed ' + held + ' | v17.5.0: k=2 open in Phase A too (target ' + v171K2Target(now) + ')';
+    const bk = v1754IconBookTop(now);
+    return '[v17.4 k=2 readiness] v17.5.4 ' + (ph.known ? 'Phase ' + (ph.n === 0 ? 'B' : 'A') + ', first-copy targetable ' + ph.n : 'phase unknown')
+      + ' | book-wide leg-icon top ex-mine ' + (bk.known ? bk.top + 'o (' + Math.round(bk.age / 60000) + 'm old, ' + bk.n + ' prints)' : 'unknown (no book <= 24 h)')
+      + ' | owned-once ' + owned + ' | would be #1 at <= ' + V171_K2_CEIL + 'o (' + V1754_K2_FLOOR.toFixed(2) + '/o): ' + ready
+      + (names.length ? ' [' + names.join(', ') + ']' : '') + (viaBook ? ' (' + viaBook + ' priced over the book-wide top)' : '')
+      + ' | rival above the cap ' + buried
+      + ' | unknown top ' + unknown + ' | open/held/unnamed ' + held + ' | k=2 open in Phase A too (target ' + v171K2Target(now) + ')';
   }
   function v174DiagLines(now, pl) {
     const v = v174State(), p = v.pilot, r = v.regen, out = [];
@@ -5900,6 +5905,7 @@ function gdStateHardening(env) {
     try { out.push(v175DiagLine(now)); } catch (e) { out.push('[v17.5] unreadable: ' + String(e && e.message || e)); }
     try { out.push(v1751DiagLine(now)); } catch (e) { out.push('[v17.5.1] unreadable: ' + String(e && e.message || e)); }
     try { out.push(v1753DiagLine(now)); } catch (e) { out.push('[v17.5.3] unreadable: ' + String(e && e.message || e)); }
+    try { out.push(v1754DiagLine(now)); } catch (e) { out.push('[v17.5.4] unreadable: ' + String(e && e.message || e)); }
     return out;
   }
 
@@ -6325,13 +6331,19 @@ function gdStateHardening(env) {
       const price = Number(o.price) || 0;
       if (top === null || !(price > 0) || !(top > price)) continue;
       // v17.3.0: every targeted order (Icons included, now priced up to the 1.20/o floor) is buried only above floor(pts / 1.20).
-      const ceil = Math.floor((orderFillPtsEach(o) || bucketPtsFor(bucket, item.split('|')[1])) / v175FloorOf(bucket));   // v17.5.0: Standards 1.00/o
+      const ceil = v1754CeilFor(bucket, item.split('|')[1], orderFillPtsEach(o));   // v17.5.0: Standards 1.00/o; v17.5.4: k=2 Icons 1.10/o (2,606o cap)
       const key = item;
       // v16.3.0 (P5): a buried cheap targeted Standard (<= 200o) costs nothing to leave open; it is cancelled only when no non-premium slot
       // (overflow included) is free, so the shared 3/h cancel budget stays with the Icon reprices.
       const keepCheap = bucket.id !== 'leg-icon' && price <= emLegStdMod().C.NO_CANCEL_AT_OR_BELOW && S.openOrders.length < effectiveMaxOpen(now);   // v17.1.0: any free slot
       if (top >= ceil) { if (keepCheap || steady) continue; return { kind: 'targeted_outbid_above_floor', key, victim: o, bucket, target: 0, top, ceil, targeted: true }; }
       const key2 = item.split('|')[1];
+      if (bucket.id === 'leg-icon' && v1754IsK2Print(bucket, key2)) {
+        // v17.5.4: an outbid k=2 Icon re-prices to exactly top + 1 (never a wall jump) inside its 2,606o cap; no sit-second / rotate cancel.
+        const tg = top + 1 > V171_K2_BID ? top + 1 : V171_K2_BID;
+        if (tg > price && tg <= ceil && clearsQsAfterFee(bucket, tg)) { if (!(v16Cash() >= tg)) continue; return { kind: 'targeted_outbid', key, victim: o, bucket, target: tg, top, ceil, targeted: true, v1754k2: true }; }
+        continue;
+      }
       if (bucket.id === 'leg-icon') {
         const rp = v16TiMod().repriceFor(bucket, key2, price, now);
         if (rp.action === 'reprice' && rp.bid > price && rp.bid <= ceil && clearsQsAfterFee(bucket, rp.bid)) { if (!(v16Cash() >= rp.bid)) continue; return { kind: 'targeted_outbid', key, victim: o, bucket, target: rp.bid, top, ceil, targeted: true } }
@@ -6828,6 +6840,10 @@ function gdStateHardening(env) {
   const V1751_TGT_FAILS = new Map();
   // v17.5.3: k=2 Icon failure run (separate from V1751_TGT_FAILS / the leg-icon bucket hold) and per-print backoff (in v17Obs().k2).
   const V1753_K2 = { run: 0, holds: 0, last: '' };
+  // v17.5.4: recent k=2 placement outcomes (cap: true = rival above the k=2 cap at the order form, false = placed; in memory, last 6)
+  // and the one-time release of holds from the old 2,389o k=2 cap (v1754K2HoldMigrate).
+  const V1754_K2_ATT = [];
+  const V1754_MIG = { done: false, cleared: 0, lane: false, at: 0, items: [] };
   function v1753K2Held(now) { return isQuarantined('orderfail:k2icon', Number(now) || Date.now()); }
   function v1753NoteK2Fail(why) {
     V1753_K2.run++; V1753_K2.last = String(why || '').slice(0, 80);
@@ -6925,7 +6941,7 @@ function gdStateHardening(env) {
     }
     { const ph17 = v171Phase(Date.now()).phase;   // v17.1.0: the k=2 Icon lane needs Phase B; v17.2.0: every order uses the 1.20 floor
       if (opp.v17k2 === true && (v17IconOrders().k2.length >= v171K2Target(Date.now()) || price > V171_K2_CEIL)) { diagSkip('targeted', 'k=2 Icon lane target ' + v171K2Target(Date.now()) + ' / ' + V171_K2_CEIL + 'o cap'); return false; }
-      const fl = opp.v17k2 === true ? V171_FLOOR_B : v175FloorOf(opp.bucket);   // v17.5.0: 1.00/o targeted Legendary Standards
+      const fl = opp.v17k2 === true ? V1754_K2_FLOOR : v175FloorOf(opp.bucket);   // v17.5.0: 1.00/o targeted Legendary Standards; v17.5.4: k=2 Icons 1.10/o
       if (!(price > 0) || (Number(opp.pts) > 0 ? opp.pts : opp.bucket.pts) / price < fl - 1e-9) return false;
       if (opp.v17k2 !== true && opp.v1751Allow !== true && !v172LowTierRoomOk({ bucket: opp.bucket, pts: opp.pts, bid: price })) {
         if (v1751IsCheapStd(opp) && !v1751StdAllowWhy(opp, Date.now())) opp.v1751Allow = true; else { diagSkip('orders', '1.20-1.34/o order held: funding kept for >= 1.35/o streams'); return false; } } }
@@ -7118,10 +7134,10 @@ function gdStateHardening(env) {
         // v17.3.0: an Icon needs the opened level's own ladder read (a bids map without the print is not proof of no rival bid).
         if (opp.bucket.id === 'leg-icon' && !pRead) { const q5 = S.recentItemQuotes.get(pItem); if (!(q5 && Number(q5.at) > 0 && Date.now() - Number(q5.at) <= 5 * 60000)) { holdPrint30('no fresh competing top read for the Icon print (opened level ladder)'); return false; } }
         const pTop = targetedCompetingTop(pItem, Date.now());   // the open's own read, else a <= 30 min old ladder / bids map
-        const pCeil = Math.floor(bucketPtsFor(opp.bucket, opp.targetKey) / v175FloorOf(opp.bucket));   // v17.5.0: 1.00/o Standards
+        const pCeil = v1754CeilFor(opp.bucket, opp.targetKey);   // v17.5.0: 1.00/o Standards; v17.5.4: k=2 Icons min(2,606o, 1.10/o)
         const pCap = emlsIsStd(opp.bucket) ? Math.min(pCeil, emLegStdMod().C.CAP) : pCeil;   // em-leg-std keeps its own cap (208o in v17.2.0)
         if (pTop === null) { holdPrint30('no fresh competing top read for the print'); return false; }
-        if (pTop + 1 > pCap) { holdPrint30('competing top ' + pTop + 'o above the ' + (pCap < pCeil ? 'em-leg-std' : v175FloorOf(opp.bucket) + '/o') + ' cap ' + pCap + 'o', v1753TopCapHoldMs(opp, pItem, Date.now()), false); if (opp.v17k2 !== true) v1611NoteTopCapFail(opp.bucket.id); return false; }   // v17.5.3: k=2 / Standards 2 h -> 6 h -> 24 h   // v17.5.2: a k=2 rival above 2,389o holds the print only
+        if (pTop + 1 > pCap) { holdPrint30('competing top ' + pTop + 'o above the ' + (pCap < pCeil ? 'em-leg-std' : v1754FloorFor(opp.bucket, opp.targetKey) + '/o') + ' cap ' + pCap + 'o', v1753TopCapHoldMs(opp, pItem, Date.now()), false); if (opp.v17k2 !== true) v1611NoteTopCapFail(opp.bucket.id); else v1754NoteK2Attempt(true, pTop); return false; }   // v17.5.3: k=2 / Standards 2 h -> 6 h -> 24 h   // v17.5.2: a k=2 rival above 2,389o holds the print only
         // v16.3.0 (P2): an E/M Legendary Standard goes out only when the print's own fresh sale tape shows a seller at or below the bid in 7 d;
         // none -> the print is held 6 h (probe or 48 h-tape candidate alike).
         if (emlsIsStd(opp.bucket)) {
@@ -7159,7 +7175,7 @@ function gdStateHardening(env) {
         v164SearchMissClear(item);   // v16.4.0 (section 1c): a placed print restarts its miss escalation
         v1611ResetTopCapFails(opp.bucket.id);   // v16.1.1
         V1751_TGT_FAILS.delete(String(opp.bucket.id));   // v17.5.1: a placement resets the targeted failure run
-        if (opp.v17k2 === true) V1753_K2.run = 0;   // v17.5.3: a k=2 placement resets the k=2 run
+        if (opp.v17k2 === true) { V1753_K2.run = 0; v1754NoteK2Attempt(false, price); }   // v17.5.3: a k=2 placement resets the k=2 run; v17.5.4: outcome kept for the rotation gate
         if (opp.v1751Allow === true) v1751NoteAllow(item, price, Date.now());   // v17.5.1: placed inside the bounded Standard allowance
         return true;
       } finally {
@@ -9585,7 +9601,7 @@ function gdStateHardening(env) {
       if (o.short === true) { st = 'Short (not enough orbs)'; cls = 'bad'; }
       else if (top !== null) {
         if (top <= price) { st = '#1'; cls = 'ok'; }
-        else if (pts > 0 && top > Math.floor(pts / (tgt ? v175FloorOf(b) : LIVE_FLOOR_PPO))) { st = 'Above floor'; cls = 'bad'; }
+        else if (pts > 0 && top > (tgt ? v1754CeilFor(b, item.split('|')[1], pts) : Math.floor(pts / LIVE_FLOOR_PPO))) { st = 'Above floor'; cls = 'bad'; }   // v17.5.4: k=2 Icons 2,606o
         else { st = 'Outbid'; cls = 'bad'; }
       } else if (tgt) st = 'No card bid data';
       const key = tgt ? item.split('|')[1] : '';
@@ -13999,6 +14015,7 @@ async function executeAuctionSnipe(cand) {
       v17NoteCaptureBought, v17Obs, v17CapNow, v17WalletFloor, v17IconOrders, v17IconPlaceOk, v17IconCaptureCandidates, v17IconCaptureWhy, v17IconCaptureCeiling, v17IconViewScanDue, v17IconCaptureKeep, v17OwnedAfterSnipePlan, v17LaneStreams, v17ShortIconNeed, v17DqsIconCap, v17DiagLine, v17CheapPaused, v17SinceOwnFillMs, v17DrainFloorWhy, executeV17IconViewScan, v17IconRoom,
       v171TargetableK1, v171Phase, v171BuyFloor, v171TrueSurplus, v171IconAuctionWhy, v171K2State, v171K2Paused, v171K2Target, v171K2Tick, v171NoteK2Fill, v171K2CancelPlan, v171IconFastRepricePlan, v171PremiumPrint, v171SurDay, v171SurplusGate, v171NoteSurplusSale, v171BestDrainPpo, v171LaneWaiting, v16IconShrinkCancelPlan,
       v1751IsCheapStd, v1751StdAllowWhy, v1751StdAllowRaw, v1751StdCoverExempt, v1751NoteAllow, v1751PruneAllow, v1751State, v1751DiagLine, V1751_TGT_FAILS, V1752_ROT_UNKNOWN_AGE_MS, V1751: { V1751_STD_ALLOW_MAX, V1751_TGT_FAIL_PRINT_MS, V1751_TGT_FAIL_BUCKET_N, V1751_TGT_FAIL_BUCKET_MS },
+      v1754IsK2Print, v1754StreamIsK2, v1754FloorFor, v1754CeilFor, v1754IconBookTop, v1754K2Quote, v1754NoteK2Attempt, v1754K2RotateWhy, v1754K2HoldMigrate, v1754DiagLine, V1754_K2_ATT, V1754_MIG, V1754: { V1754_K2_FLOOR, V1754_BOOK_MEM_MS, V1754_BOOK_MIN_N, V1754_OLD_K2_CEIL, V171_K2_CEIL },
       v175FloorOf, v175ShadowFor, v175IconCoverExempt, v175K2FundWhy, v175K2Wanted, v175Day, v175NoteFill, v175IconWant, v175IconRoomPlan, v175DiagLine, v175K1OkNoSlot, v175IconExtraRaw, v175IconExtraWhy,
       V175: { V175_K2_A_SLOTS, V175_ICON_MAX, V175_ICON_COVER_N, V175_STD_FLOOR, V175_STD_SHADOW_MAX, V175_ROT_DAY_MAX, V175_ICON_EXTRA_MAX },
       v172BidRank, v172RankCounts, v172DiagLine, v172StreamPpo, v172Tier, v172TierSort, v172LowTierRoomOk, v172PinFallbackOk, v165GateStdPlan, planSlotsV164,
@@ -14644,6 +14661,122 @@ async function executeAuctionSnipe(cand) {
     }
     return { cls: 2, top: null };
   }
+  // ── v17.5.4: second-copy (k=2) Legendary Icons at the 1.10/o floor ──
+  // A k=2 print = a leg-icon print owned exactly once (a third copy is never a k=2 print and keeps the 1.20/o floor).
+  function v1754IsK2Print(bucket, key) {
+    try { return !!bucket && bucket.id === 'leg-icon' && key !== undefined && key !== null && String(key) !== '' && v17OwnedN(bucket, String(key)) === 1; } catch (_) { return false; }
+  }
+  function v1754StreamIsK2(x) {
+    if (!x || !x.bucket || x.bucket.id !== 'leg-icon') return false;
+    if (x.v17k2 === true) return true;
+    return !!x.order && v1754IsK2Print(x.bucket, v17OrderKey(x.order));
+  }
+  function v1754FloorFor(bucket, key) { return v1754IsK2Print(bucket, key) ? V1754_K2_FLOOR : v175FloorOf(bucket); }
+  // Cap of one targeted print: k=2 Icon min(2,606o, floor(pts / 1.10)); any other print floor(pts / its lane floor) exactly as before.
+  function v1754CeilFor(bucket, key, pts) {
+    const p = Number(pts) > 0 ? Number(pts) : bucketPtsFor(bucket, key);
+    if (v1754IsK2Print(bucket, key)) return Math.min(V171_K2_CEIL, Math.floor(p / V1754_K2_FLOOR));
+    return Math.floor(p / v175FloorOf(bucket));
+  }
+  // The leg-icon book: the probe opens up to 6 plain Legendary Icon prints and keeps the highest competing price (ours excluded) that
+  // sits on >= half of them (competingTopOf) - a bid every Legendary Icon seller sees, i.e. a bucket-wide (any-print) buy order.
+  // Live Dec 30: top ex-mine 2,500o (n 6), and all 8 k=2 prints opened showed a 2,500-2,510o rival while the bids map had none.
+  function v1754IconBookTop(now) {
+    const t = Number(now) || Date.now();
+    const ib = v17IconBucket();
+    const bk = ib && S.books ? S.books[ib.id] : null;
+    const at = bk && typeof bk === 'object' ? Number(bk.at) || 0 : 0;
+    const n = bk && typeof bk === 'object' ? Math.floor(Number(bk.n) || 0) : 0;
+    if (!(at > 0) || t - at > V1754_BOOK_MEM_MS || at > t + 60000 || n < V1754_BOOK_MIN_N) return { top: 0, known: false, age: null, n };
+    return { top: Math.max(0, Math.floor(Number(bk.top) || 0)), known: true, age: Math.max(0, t - at), n };
+  }
+  // Realistic k=2 quote for one print: a fresh (<= 30 min) print ladder is authoritative (it lists every bid that print's seller sees,
+  // the book-wide one included); otherwise top = max(bids map / <= 24 h ladder top, book-wide top). Bid = max(2,356, top + 1) <= 2,606o.
+  function v1754K2Quote(ib, k, now) {
+    const t = Number(now) || Date.now();
+    const item = itemOf(ib, k);
+    const q = S.recentItemQuotes.get(item);
+    const qAt = q ? Number(q.at) || 0 : 0;
+    const fresh = !!(q && Array.isArray(q.buys) && t - qAt <= TARGET_TOP_MAX_AGE_MS && qAt <= t + 60000);
+    const ti = v1753K2TopInfo(item, t);
+    const bk = v1754IconBookTop(t);
+    let top = ti.top, src = ti.cls === 2 ? 'unknown' : (fresh ? 'ladder' : 'print');
+    if (!fresh && bk.known && (top === null || bk.top > top)) { top = bk.top; src = 'book'; }
+    const pts = bucketPtsFor(ib, k);
+    const ceil = Math.min(V171_K2_CEIL, Math.floor(pts / V1754_K2_FLOOR));
+    const bid = top !== null && top + 1 > V171_K2_BID ? top + 1 : V171_K2_BID;
+    const known = fresh || ti.cls === 0 || ti.cls === 1 || bk.known;
+    return { item, top, src, cls: ti.cls, pts, ceil, bid, known, ok: ti.cls !== 9 && bid <= ceil && pts > 0 && pts / bid >= V1754_K2_FLOOR - 1e-9 };
+  }
+  function v1754NoteK2Attempt(capFail, price) {
+    V1754_K2_ATT.push({ at: Date.now(), cap: capFail === true, p: Math.floor(Number(price) || 0) });
+    while (V1754_K2_ATT.length > 6) V1754_K2_ATT.shift();
+  }
+  // '' when a Standard may be rotated out for this k=2 candidate: lane not held or paused, the latest k=2 attempts are not a run of >= 2
+  // rivals above the cap (6 h), and the candidate's rival top is known (fresh / <= 24 h print data or the book-wide top).
+  function v1754K2RotateWhy(now, s) {
+    const t = Number(now) || Date.now();
+    if (v1753K2Held(t)) return 'k=2 lane held';
+    if (v171K2Paused(t)) return 'k=2 lane paused';
+    let run = 0;   // trailing run of rival-above-cap outcomes in the last 6 h (a placement ends it)
+    for (let i = V1754_K2_ATT.length - 1; i >= 0; i--) { const e = V1754_K2_ATT[i]; if (!e || !e.cap || t - e.at > 6 * 3600000) break; run++; }
+    if (run >= 2) return 'last ' + run + ' k=2 attempts hit rivals above the ' + V171_K2_CEIL + 'o cap';
+    if (!s) return 'no placeable k=2 candidate';
+    if (s.v1754known !== true) return 'k=2 rival top unknown (no print data, no book-wide top)';
+    return '';
+  }
+  // One-time (per page load, once holdings are complete) release of k=2 print holds the old 2,389o cap caused and 2,606o now clears:
+  // a held owned-once Icon print whose remembered rival top (<= 24 h ladder, else the book-wide top) + 1 is > 2,389o and <= 2,606o,
+  // with > 30 min left (rival-above-cap holds are 2 h / 6 h / 24 h) and no picker-failure backoff on it. Also lifts the 15 min k=2 lane hold.
+  function v1754K2HoldMigrate(now) {
+    if (V1754_MIG.done) return V1754_MIG;
+    const t = Number(now) || Date.now();
+    const ib = v17IconBucket();
+    if (!ib || !holdingsComplete() || !S.quar || typeof S.quar !== 'object') return V1754_MIG;
+    V1754_MIG.done = true; V1754_MIG.at = t;
+    const bk = v1754IconBookTop(t);
+    const pf = (v17Obs().k2 || {}).pf || {};
+    for (const id of Object.keys(S.quar)) {
+      const m = /^orderfail:print:(plain\|([^|]+)\|icon\|1)$/.exec(id);
+      if (!m || !isQuarantined(id, t) || !(Number(S.quar[id]) - t > 30 * 60000)) continue;
+      const key = m[2], item = m[1];
+      if (key === AUC_NEVER_KEY || isZorin({ key }) || itemOf(ib, key) !== item || v17OwnedN(ib, key) !== 1) continue;
+      const pe = pf[item];
+      if (pe && typeof pe === 'object' && t - (Number(pe.at) || 0) < V1753_K2_PF_MEM_MS) continue;   // a picker-failure backoff stays
+      let top = null;
+      const q = S.recentItemQuotes.get(item);
+      if (q && Array.isArray(q.buys) && t - (Number(q.at) || 0) <= V1753_LADDER_MEM_MS) {
+        const mine = S.openOrders.filter((o) => o && String(o.item || '') === item).map((o) => Number(o.price) || 0);
+        let lt = 0;
+        for (const bb of q.buys) { const p = Math.floor(Number(bb && bb.price) || 0); const i = mine.indexOf(p); if (i >= 0) { mine.splice(i, 1); continue; } if (p > lt) lt = p; }
+        top = lt;
+      }
+      if (bk.known && (top === null || bk.top > top)) top = bk.top;
+      if (top === null || !(top + 1 > V1754_OLD_K2_CEIL && top + 1 <= V171_K2_CEIL)) continue;
+      delete S.quar[id];
+      V1711_TOPCAP_PRINT.delete(item);
+      V1754_MIG.cleared++;
+      if (V1754_MIG.items.length < 8) V1754_MIG.items.push((levelNameOf(key) || key).slice(0, 18) + '@' + top);
+    }
+    if (isQuarantined('orderfail:k2icon', t)) { delete S.quar['orderfail:k2icon']; V1753_K2.run = 0; V1754_MIG.lane = true; }
+    if (V1754_MIG.cleared || V1754_MIG.lane) {
+      saveQuar();
+      diagTrace('orders', 'v17.5.4 k=2 cap ' + V171_K2_CEIL + 'o: released ' + V1754_MIG.cleared + ' k=2 print hold(s) from the ' + V1754_OLD_K2_CEIL + 'o cap' + (V1754_MIG.items.length ? ' [' + V1754_MIG.items.join(', ') + ']' : '') + (V1754_MIG.lane ? ', k=2 lane hold lifted' : ''));
+    }
+    return V1754_MIG;
+  }
+  function v1754DiagLine(now) {
+    const t = Number(now) || Date.now();
+    const bk = v1754IconBookTop(t);
+    const rec = V1754_K2_ATT.slice(-4).map((e) => diagTs(e.at).slice(0, 5) + (e.cap ? ' cap ' : ' placed ') + e.p + 'o').join(', ') || 'none';
+    let nx = 'none';
+    try { const ls = v17LaneStreams(t); if (ls.length) nx = ls.map((x) => (x.targetName || x.targetKey).slice(0, 16) + '@' + Math.round(x.bid) + '/' + (x.v1754src || '?')).join(', '); } catch (_) { nx = 'n/a'; }
+    let rot = 'n/a';
+    try { const w = v175IconWant(t); rot = !w ? 'no Icon wanted' : w.lane === 'k=1' ? 'k=1 first' : (w.rotWhy ? 'blocked (' + w.rotWhy + ')' : 'ok @' + w.bid + 'o'); } catch (_) { rot = 'n/a'; }
+    return '[v17.5.4] k=2 cap ' + V171_K2_CEIL + 'o (' + V1754_K2_FLOOR.toFixed(2) + '/o, bid top + 1) | book-wide leg-icon top ' + (bk.known ? bk.top + 'o ' + Math.round(bk.age / 60000) + 'm old' : 'unknown')
+      + ' | k=2 next ' + nx + ' | recent k=2 attempts ' + rec + ' | Std->k=2 rotation ' + rot
+      + ' | released old-cap holds ' + (V1754_MIG.done ? V1754_MIG.cleared + (V1754_MIG.lane ? ' + lane hold' : '') : 'pending') + ' | extra-Icon allowance ' + V175_ICON_EXTRA_MAX + 'o';
+  }
   function v1753TapeN(item, now) {
     try { const tp = v161FlowState().tapes[String(item)]; if (!tp || !Array.isArray(tp.s)) return 0; const t = Number(now) || Date.now(); return tp.s.filter((x) => Array.isArray(x) && x[1] * 1000 > t - 72 * 3600000).length; } catch (_) { return 0; }
   }
@@ -14666,6 +14799,7 @@ async function executeAuctionSnipe(cand) {
     if (!ib) return out;
     const io5 = v17IconOrders();
     let room = Math.max(0, Math.min(v171K2Target(t) - io5.k2.length, V175_ICON_MAX - io5.all.length));   // v17.5.0: k=1 + k=2 <= 10
+    try { v1754K2HoldMigrate(t); } catch (_) { /* never blocks planning */ }   // v17.5.4: one-time release of holds from the 2,389o cap
     if (room <= 0) return out;
     if (v1753K2Held(t)) return out;   // v17.5.3: k=2-only hold after 3 failures in a row
     const openItems = new Set(S.openOrders.filter(Boolean).map((o) => String(o.item || '')));
@@ -14680,18 +14814,14 @@ async function executeAuctionSnipe(cand) {
       if (v17OwnedN(ib, k) !== 1 || isRecentlyFilledPrint(k + ':legendary:icon:-', t)) continue;
       if (isQuarantined('orderfail:print:' + item, t)) continue;
       // v17.5.3: rank by what is known about the rival top (a print missing from the bids map is unknown, not 'no rival').
-      const ti = v1753K2TopInfo(item, t);
-      if (ti.cls === 9) continue;   // a <= 24 h ladder shows a rival above the k=2 cap
-      const top = ti.top;
-      const pts = bucketPtsFor(ib, k);
-      const k2Ceil = Math.min(V171_K2_CEIL, Math.floor(pts / V171_FLOOR_B));
-      const bid = top !== null && top + 1 > V171_K2_BID ? top + 1 : V171_K2_BID;   // v17.3.0: top + 1 over a rival, never above the k=2 cap
-      if (bid > k2Ceil) continue;
-      if (!(pts / bid >= V171_FLOOR_B)) continue;
-      cands.push({ k, bid, cls: ti.cls, tape: v1753TapeN(item, t), idx });
+      // v17.5.4: realistic top = fresh print ladder, else max(bids map / <= 24 h ladder, leg-icon book-wide top); bid top + 1 <= 2,606o.
+      const kq = v1754K2Quote(ib, k, t);
+      if (kq.cls === 9 || !kq.ok) continue;   // a rival above the k=2 cap
+      cands.push({ k, bid: kq.bid, cls: kq.cls, src: kq.src, known: kq.known, tape: v1753TapeN(item, t), idx, ppo: kq.pts / kq.bid });
     }
-    cands.sort((a, b) => (a.cls - b.cls) || (b.tape - a.tape) || (a.idx - b.idx));
-    for (const c of cands.slice(0, room)) out.push(v17Mk(ib, c.k, c.bid, { v17k2: true, v17lane: 'k2icon', premium: true, v1753cls: c.cls }));
+    // v17.5.4: best pts/orb first (lowest realistic bid), then 72 h sales, then what is known about the top, then pool order.
+    cands.sort((a, b) => (b.ppo - a.ppo) || (b.tape - a.tape) || (a.cls - b.cls) || (a.idx - b.idx));
+    for (const c of cands.slice(0, room)) out.push(v17Mk(ib, c.k, c.bid, { v17k2: true, v17lane: 'k2icon', premium: true, v1753cls: c.cls, v1754src: c.src, v1754known: c.known }));
     return out;
   }
 
@@ -15086,7 +15216,7 @@ async function executeAuctionSnipe(cand) {
     }
     if (io.k2.length < v171K2Target(t)) {
       const k2 = v17LaneStreams(t).filter((s) => streamPlaceable(s, t) && !v175K2FundWhy(s.bid))[0];
-      if (k2) return { lane: 'k=2', bid: Math.round(k2.bid), name: k2.targetName || k2.targetKey };
+      if (k2) return { lane: 'k=2', bid: Math.round(k2.bid), name: k2.targetName || k2.targetKey, rotWhy: v1754K2RotateWhy(t, k2) };   // v17.5.4
     }
     return null;
   }
@@ -15118,6 +15248,7 @@ async function executeAuctionSnipe(cand) {
     if (!victims.length) return null;
     const want = v175IconWant(t);
     if (!want) return null;
+    if (want.lane === 'k=2' && want.rotWhy) return null;   // v17.5.4: no Standard rotated out for a k=2 Icon that is not realistically placeable
     victims.sort((a, b) => ((b.known ? 1 : 0) - (a.known ? 1 : 0)) || (b.age - a.age) || (a.pp - b.pp));   // known 0 sellers, then oldest, then lowest pts/orb
     const v = victims[0];
     return { kind: 'std_sitter', key: String(v.o.item), victim: v.o, bucket: v.b, target: want.bid, targeted: true, v175: true,
