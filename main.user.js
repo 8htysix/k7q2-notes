@@ -1,7 +1,8 @@
 // ==UserScript==
 // @name         GD Gacha - Auto Opener (Points + Signed)
 // @namespace    http://tampermonkey.net/
-// @version      17.5.4
+// @version      17.5.5
+// v17.5.5 (Dec 31 2026): nightly deep dive on 24 h live data (v17.5.0-v17.5.4) - (1) the 'surplus drain first' hold on extra Icons / k=2 / the Standard allowance applies only while the Surplus Drain has a listing to buy or a rescan due (live 18:44-19:11 ET: Cap Guard + drain 'best none' left the 3rd k=2 slot and the Std->k=2 rotation idle); (2) a targeted Icon whose Icon version reads 'None for sale' in the picker is held 24 h and never counts toward the k=1 bucket / k=2 lane failure runs (Uprise, Clarity); (3) an exact-search miss holds its print (30 min -> 6 h -> 24 h) and no longer counts toward the k=2 3-failure lane hold; (4) short-Icon DQS sells at most 10 copies per action (live 17:26:46 ET sold 30 at once; David Dec 26: small paced chunks); (5) a targeted cancel whose row cannot be matched 1-to-1 three times in a row is not re-planned for 24 h (plain|3471703 retried every 10 min, backoff x48+; nothing is ever clicked on an ambiguous row).
 // v17.5.4 (Dec 30 2026): David 6:00 PM ET "Keep 3 second-copy slots and allow bidding down to 1.10 pts/orb" - (1) second-copy (k=2) Legendary Icons bid top + 1 up to 2,606o (1.10/o of 2,867 pts; was 2,389o at 1.20/o) on every k=2 plan / place / reprice / cancel / HUD / diag path (other lanes' floors unchanged); (2) k=2 pricing and ranking use the leg-icon book-wide competing top (live: 2,500o on every print, absent from the bids map) unless a fresh print ladder says otherwise; (3) k=2 print holds from the old 2,389o cap released once when the new cap clears them; (4) k=2 ranked by pts/orb, then 72 h sales; (5) extra-Icon allowance 15,000 -> 16,000o (7 + 3 Icons at ~2,510o); (6) no Standard -> k=2 Icon rotation unless the k=2 candidate is realistically placeable; (7) k=2 readiness diag shows the new cap and the book-wide top.
 // v17.5.3 (Dec 30 2026): hotfix from live v17.5.2 16:25-16:28 ET (every k=2 Icon attempt failed: 2x version not applied, 1x version picker missing, 1x rival 2504o > 2,389o cap, 1x search miss; the 3rd UI failure held the whole leg-icon bucket 15 min) - (1) targeted placement waits up to 5 s for the opened level's own title (the site renders the level panel only after its item read returns; the single search-hit path read the picker 0.8-1.4 s after the click) and up to 2.5 s for its version picker, and waits up to 4 s (was 1.5 s) for the pressed version before / after its one re-press; the order still never goes out without the version confirmed; (2) every picker failure logs level name, key, title, subtitle and each picker button (label, pressed, disabled, price note) to Copy Diag [v17.5.3]; (3) k=2 failures no longer count toward the leg-icon bucket hold: separate k=2 run, 3 in a row -> k=2-only hold 15 min; k=2 print UI-failure holds back off 30 min -> 2 h -> 6 h; (4) k=2 candidates are ranked fresh known top first, then a <= 24 h ladder below the cap, then unknown (a print missing from the bids map is no longer read as 'no rival'), more 72 h tape first; a print whose <= 24 h ladder shows a rival above 2,389o is skipped; (5) rival-above-cap holds for k=2 Icons and targeted Standards back off 2 h -> 6 h -> 24 h (k=1 Icons keep 30 min -> 1 h -> 2 h). Hard locks unchanged.
 // v17.5.2 (Dec 30 2026): follow-up from live 16:05 ET (k=1 7/7, k=2 0/3, 47/48) - (1) the Standard -> Icon rotation at 48/48 may also pick a targeted Standard sitting >= 24 h unfilled with no seller tape (known 0 sellers <= bid at >= 12 h first, then oldest, then lowest pts/orb); 6/day, shared cancel budget and placeable-Icon rule unchanged (live: sellers known on 1/35 Standards, so no victim was ever found); (2) the version picker is re-read from the live panel, waited on up to ~3 s and pressed once more before "version not applied" (the order still never goes out without the version confirmed); (3) a k=2 Icon finding a rival above its 2,389o cap holds that print only and no longer counts toward the 3-in-a-row targeted bucket hold. Hard locks unchanged.
@@ -64,7 +65,7 @@
   if (window.__gdOpenerRunning) return;
   window.__gdOpenerRunning = true;
 
-  const VERSION = '17.5.4';
+  const VERSION = '17.5.5';
   const HUD_ID = 'gdao-v15-hud';
   const SOURCE_URL = 'https://raw.githubusercontent.com/8htysix/k7q2-notes/main/main.user.js';
 
@@ -88,7 +89,11 @@
   const V165_SIT_AGE_MS = 12 * 3600000;        // a Standard sitting >= 12 h unfilled ...
   const V165_SIT_HOLD_MS = 24 * 3600000;       // ... is held 24 h after rotation
   const V1731_SIT_MISS_N = 3, V1731_SIT_MISS_HOLD_MS = 2 * 3600000;   // v17.3.1: a sitter cancel that misses its row 3 times in a row is not re-planned for 2 h
-  const V1731_SIT_MISS_HOLD = new Map();       // v17.3.1: order id -> hold-until (memory only)
+  const V1731_SIT_MISS_HOLD = new Map();       // v17.3.1: order id -> hold-until (memory only); v17.5.5: also 1-to-1 row-match cancel failures (24 h)
+  const V1755_DQS_COPY_MAX = 10;               // v17.5.5: one short-Icon DQS action sells at most 10 copies (David Dec 26: small paced chunks)
+  const V1755_NOSALE_HOLD_MS = 24 * 3600000;   // v17.5.5: Icon version 'None for sale' in the picker cannot be selected - print held 24 h
+  const V1755_AMBIG_N = 3, V1755_AMBIG_HOLD_MS = 24 * 3600000;   // v17.5.5: targeted cancel row not matched 1-to-1 3 times in a row -> not re-planned 24 h
+  const V1755 = { drainRel: 0, noSale: 0, ambig: 0, capCut: 0 };   // v17.5.5 counters since boot (Copy Diag)
   const V1731_NO_PROBE_IDS = Object.freeze(['em-leg-ff']);   // v17.3.1: planning-only book, never probed while it has no open order
   const V1731_WALLET_WAIT_MAX_MS = 30 * 60000;   // v17.3.1: Place disabled with cash < bid -> bids above cash wait for the wallet (at most 30 min)
   const V165_SNIPE_MIN_PPO = 1.45;
@@ -5906,6 +5911,7 @@ function gdStateHardening(env) {
     try { out.push(v1751DiagLine(now)); } catch (e) { out.push('[v17.5.1] unreadable: ' + String(e && e.message || e)); }
     try { out.push(v1753DiagLine(now)); } catch (e) { out.push('[v17.5.3] unreadable: ' + String(e && e.message || e)); }
     try { out.push(v1754DiagLine(now)); } catch (e) { out.push('[v17.5.4] unreadable: ' + String(e && e.message || e)); }
+    out.push('[v17.5.5] drain-first released ' + V1755.drainRel + ' tick(s) (drain best none, rescan not due) | Icon None-for-sale print holds ' + V1755.noSale + ' (24 h) | 1-to-1 cancel row holds ' + V1755.ambig + ' (24 h) | DQS short-Icon actions capped at ' + V1755_DQS_COPY_MAX + ' copies ' + V1755.capCut + 'x');
     return out;
   }
 
@@ -6321,6 +6327,7 @@ function gdStateHardening(env) {
     const ordered = S.openOrders.filter((o) => o && icoB && orderMatchesBucket(o, icoB)).concat(S.openOrders.filter((o) => !(o && icoB && orderMatchesBucket(o, icoB))));
     for (const o of ordered) {
       if (!o || !isTargetedOrder(o) || !realOrderId(o) || (Number(o.filled) || 0) > 0 || held(o)) continue;
+      if (Number(V1731_SIT_MISS_HOLD.get(String(o.id))) > now) continue;   // v17.5.5: row not matched 1-to-1 3 times in a row (24 h) / v17.3.1 sitter misses
       // v17.2.0: an outbid E/M Legendary Standard <= 200o (steady) is repriced to the winning bid inside its 208o cap; it is still
       // never cancelled only for being buried (no winning bid inside the cap) - it costs nothing to keep.
       const steady = !emLegStdMod().steadyCancelAllowed(o);
@@ -6708,6 +6715,7 @@ function gdStateHardening(env) {
     const fail = (why, kind) => {
       const t = Date.now();
       const wait = noteCancelFail(vid, t, kind, !!plan.victim && v16Cash() < (Number(plan.victim.price) || 0));
+      if (kind === 'ambiguous' && tgt) { const an = Number((cancelFailsMap()[vid] || {}).n) || 0; if (an >= V1755_AMBIG_N) { V1731_SIT_MISS_HOLD.set(vid, t + V1755_AMBIG_HOLD_MS); V1755.ambig++; diagTrace('orders', plan.kind + ' ' + plan.key + ': row not matched 1-to-1 ' + an + ' times in a row - not re-planned for 24 h (nothing clicked)'); } }   // v17.5.5
       const dump = kind === 'miss' ? cxlRowDump() : '';
       if (kind === 'miss' && plan.kind === 'std_sitter') { const mn = Number((cancelFailsMap()[vid] || {}).n) || 0; if (mn >= V1731_SIT_MISS_N) { V1731_SIT_MISS_HOLD.set(vid, t + V1731_SIT_MISS_HOLD_MS); for (const [mk, mu] of V1731_SIT_MISS_HOLD) if (!(mu > t)) V1731_SIT_MISS_HOLD.delete(mk); diagTrace('orders', 'std_sitter ' + plan.key + ': row missed ' + mn + ' times in a row - not re-planned as a sitter for 2 h'); } }
       cxlNote(kind || 'fail', vid, found ? { why, pages: found.pages, scrolls: found.scrolls, settled: found.settled } : { why });
@@ -7043,7 +7051,7 @@ function gdStateHardening(env) {
         diagSkip('targeted', why.replace(/ for .*$/, ''));
         diagTrace('orders', 'search miss ' + missItem + ' held ' + holdLbl + (mismatch ? ' (rarity mismatch)' : ' (miss #' + st.n + ')') + ' | ' + opp.bucket.id + detail + ' | results ' + rows.length + (rows.length ? ' [' + rows.slice(0, 6).map((r) => r.name.slice(0, 24) + (r.sub ? ' (' + r.sub + ')' : '')).join('; ') + ']' : '') + ' | ' + why.slice(0, 60));   // hold + kind first: diagTrace keeps 220 chars
         diagSelMiss('orders', why);
-        if (opp.v17k2 === true) v1753NoteK2Fail(why);   // v17.5.3: k=2-only run
+        // v17.5.5: a search miss is print-specific (held above); it no longer counts toward the k=2 lane run.
       };
       // v16.0.2 (live 23:33:56 Saul Goodman, 23:44:46 VVV, 00:05:56 Mayhem: 'exact search result count 0', yet VVV and Saul Goodman
       // were placed later): one read 0.8-1.4 s after typing missed results that rendered late. Poll up to 4 s for an exact hit, then
@@ -7108,7 +7116,19 @@ function gdStateHardening(env) {
           if (vb2 && shown(vb2) && !isTradeInControl(vb2)) { await hpress(vb2); await pace(600, 1100); await waitFor(() => (pressed(vbNow()) ? true : null), V1753_VER_WAIT_MS); }
           diagTrace('orders', 'targeted ' + opp.bucket.id + ': version picker re-pressed (' + (pressed(vbNow()) ? 'applied' : 'still not applied') + ')');
         }
-        if (!pressed(vbNow())) { v1753NotePickerFail(opp, name, 'version not applied', v1753PickerState(livePn())); note('version not applied'); return false; }
+        if (!pressed(vbNow())) {
+          v1753NotePickerFail(opp, name, 'version not applied', v1753PickerState(livePn()));
+          // v17.5.5: the site does not select a version with no listing ('None for sale'): hold the print 24 h, outside every failure run.
+          const vbS = vbNow();
+          if (vbS && /none for sale/i.test(txt(vbS))) {
+            const nsItem = itemOf(opp.bucket, opp.targetKey);
+            quarantine('orderfail:print:' + nsItem, V1755_NOSALE_HOLD_MS); V1755.noSale++;
+            S.lastError = 'order targeted ' + opp.bucket.id + ': version "' + verLbl + '" None for sale'; warn(S.lastError + ' - print held 24 h');
+            diagSkip('targeted', 'version None for sale'); diagTrace('orders', 'targeted ' + opp.bucket.id + ' ' + nsItem + ': version ' + verLbl + ' None for sale - print held 24 h (no failure run)');
+            return false;
+          }
+          note('version not applied'); return false;
+        }
       } else if (opp.bucket.combo !== '') {
         v1753NotePickerFail(opp, name, 'version picker missing', v1753PickerState(livePn()));
         note('version picker missing for non-standard print'); return false;
@@ -10785,16 +10805,34 @@ function dqsCandidatePool(now) {
     const need = Math.max(0, gate.target - gate.cash);
     const trimmed = v161TrimSession(cands, need);
     const got = trimmed.reduce((a, c) => a + (Number(c.totalOrbs) || 0), 0);
-    if (got >= need) return { cands: trimmed, fundMode: true, need: 0, shortNeed: need, shortIcon: true, episode: gate.episode, chunk: false };
+    if (got >= need) { const cc = v1755CapCopies(trimmed); return { cands: cc.list, fundMode: true, need: 0, shortNeed: need, shortIcon: true, episode: gate.episode, chunk: cc.cut }; }
     // v17.1.1: no full cover -> one paced partial chunk (400-600o, cheapest duplicates <= 0.65/o, <= 300o QS copies) toward the gap.
     const cheap = cands.filter((c) => (Number(c.lossPerOrb) || 0) <= V171_DQS_BASE && (Number(c.qs) || 0) <= V171_SUR_MAX_QS);
     const chunkNeed = Math.min(need, V1711_SI_CHUNK_MAX);
     const part = v161TrimSession(cheap, chunkNeed);
     const pgot = part.reduce((a, c) => a + (Number(c.totalOrbs) || 0), 0);
     if (pgot < Math.min(need, V1711_SI_CHUNK_MIN)) return null;   // chunk too small to matter: regen closes the gap
-    return { cands: part, fundMode: true, need: 0, shortNeed: chunkNeed, shortIcon: true, episode: gate.episode, chunk: pgot < need };
+    const cc = v1755CapCopies(part);
+    return { cands: cc.list, fundMode: true, need: 0, shortNeed: chunkNeed, shortIcon: true, episode: gate.episode, chunk: cc.cut || pgot < need };
   }
   return { cands, fundMode, need: fundMode ? 0 : Math.max(0, gate.target - gate.cash) };
+}
+// v17.5.5: one short-Icon DQS action sells at most V1755_DQS_COPY_MAX copies, lowest loss first (live 17:26:46 ET Dec 30 sold 30
+// copies in one action); the rest waits for the next paced chunk.
+function v1755CapCopies(list) {
+  const out = [];
+  let left = V1755_DQS_COPY_MAX, cut = false;
+  for (const c of list) {
+    if (left <= 0) { cut = true; break; }
+    const q0 = Math.max(0, Math.floor(Number(c.qty) || 0));
+    if (q0 <= left) { out.push(c); left -= q0; continue; }
+    const f = left / q0, orbs = left * c.qs, loss = (Number(c.totalLoss) || 0) * f;
+    const r = (Number(c.totalOrbs) || 0) > 0 ? ((Number(c.netGainPts) || 0) + (Number(c.totalLoss) || 0)) / c.totalOrbs : 0;
+    out.push(Object.assign({}, c, { qty: left, totalOrbs: orbs, totalLoss: loss, lossPerOrb: orbs > 0 ? loss / orbs : 0, netGainPts: orbs * r - loss, includesLast: false }));
+    left = 0; cut = true;
+  }
+  if (cut) V1755.capCut++;
+  return { list: out, cut };
 }
 function selectDqsCandidates(now) {
   const pool = dqsCandidatePool(now);
@@ -14006,6 +14044,7 @@ async function executeAuctionSnipe(cand) {
       v1753K2TopInfo, v1753TapeN, v1753NoteK2Fail, v1753K2Held, v1753K2PrintHoldMs, v1753TopCapHoldMs, v1753PickerState, v1753DiagLine, V1753_K2,
       v174State, v174Tick, v174DiagLines, v174ClosureLine, v174PilotWhy,
       v1731FailHold, v1731MissDump, V1731_SIT_MISS_HOLD,
+      v1755DrainFirst, v1755CapCopies, V1755, V1755C: { V1755_DQS_COPY_MAX, V1755_NOSALE_HOLD_MS, V1755_AMBIG_N, V1755_AMBIG_HOLD_MS },
       v165SnipeCandidates, v165SnipeWalletWhy, v165SnipeKeep, executeSnipeBuy, v165StdSlow, v165StdKpi, v165StdSitterPlan, v165Obs, v165DiagLine,
       saleFundsSlot, recycleLossCap, computeLambda24, drainBudgetFor, lamState, snipeWin,
       GDH: GDH(), lsWriteNow,
@@ -15004,6 +15043,17 @@ async function executeAuctionSnipe(cand) {
     for (const o of v175IconCoverExempt()) n += Math.max(0, Number(orderLeft(o)) || 0);
     return n;
   }
+  // v17.5.5: 'surplus drain first' holds a new order only while the drain can spend: a listing in budget, or a rescan due (live
+  // 18:44-19:11 ET Dec 30: Cap Guard with drain 'best none' held the 3rd k=2 slot 25+ min). An open order spends nothing until it fills.
+  function v1755DrainFirst(now) {
+    const t = Number(now) || Date.now();
+    if (!(capGuardActive(t) && drainNeed() > 0)) return false;
+    let best = null;
+    try { best = drainExchangeCandidates(t)[0] || null; } catch (_) { return true; }
+    if (best || !(t < (Number(S.drain && S.drain.nextScanAt) || 0))) return true;
+    V1755.drainRel++;
+    return false;
+  }
   // A new Icon order at bid: inside the 4-Icon book, or the extra-Icon allowance still covers it; '' = ok.
   function v175IconExtraWhy(bid) {
     let all = 0;
@@ -15011,7 +15061,7 @@ async function executeAuctionSnipe(cand) {
     if (all < V175_ICON_COVER_N) return '';
     // An extra Icon spends no orbs until it fills; while cap guard has regen pinned with a surplus to drain, the drain goes first
     // (placing extra Icons on those ticks left regen pinned: gauntlet G51 / G52).
-    try { if (capGuardActive(Date.now()) && drainNeed() > 0) return 'regen pinned - surplus drain first'; } catch (_) { /* fall through */ }
+    try { if (v1755DrainFirst(Date.now())) return 'regen pinned - surplus drain first'; } catch (_) { /* fall through */ }
     const b = Math.max(0, Math.round(Number(bid) || 0)), used = v175IconExtraRaw();
     return used + b <= V175_ICON_EXTRA_MAX ? '' : 'extra-Icon allowance ' + used + 'o + ' + b + 'o > ' + V175_ICON_EXTRA_MAX + 'o';
   }
@@ -15079,7 +15129,7 @@ async function executeAuctionSnipe(cand) {
     if (!(S.wallet && Number(S.wallet.balance) > 0)) return 'wallet unknown';
     if (shortOrderBlocks()) return 'short order blocks';
     if (v17CheapPaused(x, t)) return 'wallet floor ' + v17WalletFloor(t) + 'o';
-    try { if (capGuardActive(t) && drainNeed() > 0) return 'regen pinned - surplus drain first'; } catch (_) { /* fall through */ }
+    try { if (v1755DrainFirst(t)) return 'regen pinned - surplus drain first'; } catch (_) { /* fall through */ }
     try { v1751PruneAllow(t); } catch (_) { /* state rebuilt on next write */ }
     const used = v1751StdAllowRaw();
     if (used + b > V1751_STD_ALLOW_MAX) return 'Standard allowance ' + used + 'o + ' + b + 'o > ' + V1751_STD_ALLOW_MAX + 'o';
