@@ -1,7 +1,8 @@
 // ==UserScript==
 // @name         GD Gacha - Auto Opener (Points + Signed)
 // @namespace    http://tampermonkey.net/
-// @version      17.6.0
+// @version      17.6.1
+// v17.6.1 (Dec 31 2026): hotfix from live v17.6.0 2:57-3:27 PM ET (all 9 open Legendary Icon orders short, cash 1,353-2,252o < their 2,403-3,001o prices; book stuck at 45/48, outbid-cancelled targeted Standards never re-placed, cap step 48 -> 60 never reachable) - (1) a short Icon no longer blocks placing or re-bidding a targeted E/M / H/I Legendary Standard <= 250o (>= 1.00/o): the Standard allowance skips the short-order block, the wallet-floor pause while a first-copy Icon is short, and line 1 'cash < largest single fill' when that largest fill is a short order; it still needs cash >= its own bid, the fresh #1 checks, the Standard allowance and the raw hard cap (cash + 22,000o); (2) a short first-copy Icon no longer blocks a k=2 Icon, which still needs cash >= its own bid (k=1 keeps placement priority); other cheap lanes keep the short-order block and the wallet floor; (3) while a short order blocks, a premium slot reserved for an Icon / generic premium placement that cannot be placed now is lent to targeted Standards (kept reserved whenever a premium placement can go in); (4) the current-cap / 48-slot uptime and 'peak since deploy' count every open order, short ones included; the cap step-up already counts every listed open order, short ones included (unchanged, tested).
 // v17.6.0 (Dec 31 2026): David 12:43-12:44 PM ET "open up the buy order cap ... with second copies in the mix and the floor lowered to 1.1 pts/orb" / "we can probably go 100+" - (1) open-order ceiling 48 -> 120, reached in steps 48 -> 60 -> 80 -> 100 -> 120: a step needs a clean Orders read (shape guard normal, every accepted placement listed) showing the current level open and >= 15 min at it; an open-order-limit rejection freezes the cap at the count the server accepted (7 d), any other unexpected rejection at a new count at the highest verified count (24 h), and an accepted order the Orders read still does not list after 10 min (a cut-off list) just below the rows it shows (7 d); persisted, shown in Copy Diag [v17.6 cap]; (2) placements above 48 paced: 60-150 s apart, <= 20 per hour; (3) k=2 Icons up to 10 (k=1 7 first, Icons combined <= 17, never a third copy), k=2 slots 4-10 only placed while regen >= 4,200; extra-Icon allowance 16,000 -> 34,000o; (4) cheap-Standard (<= 250o, >= 1.00/o) allowance 2,500 -> 14,000o raw, only the first 2,500o of it counts in the cash + 22,000 raw cap and the drain view; (5) David 1:20 PM ET: panel capped at 80vh with a scrolling body, pinned header Expand/Collapse button, collapsible sections (Open buy orders start collapsed, 12 rows + Show all), state kept in localStorage; (5b) David 1:05 PM ET: k=2 Icon floor 1.10 -> 1.00/o (cap 2,867o, still top + 1) on every k=2 path; targeted E/M Legendary Standards fill the new slots generously: no seller-tape requirement (plan or placement), no harvest pool-size cap, zero-copy levels not core-only, cheap Standards wait for the wallet only while a first-copy Icon is short (250o cap and fresh #1 check kept), allowance 24,000o; (6) the Orders read stays the site's own single /api/market/mine read (no page / next / total in the site bundle; the Buy orders table renders every row) - 50 / 100 row shape guard and the cancel scan (scroll / pager / bottom) unchanged.
 // v17.5.5 (Dec 31 2026): nightly deep dive on 24 h live data (v17.5.0-v17.5.4) - (1) the 'surplus drain first' hold on extra Icons / k=2 / the Standard allowance applies only while the Surplus Drain has a listing to buy or a rescan due (live 18:44-19:11 ET: Cap Guard + drain 'best none' left the 3rd k=2 slot and the Std->k=2 rotation idle); (2) a targeted Icon whose Icon version reads 'None for sale' in the picker is held 24 h and never counts toward the k=1 bucket / k=2 lane failure runs (Uprise, Clarity); (3) an exact-search miss holds its print (30 min -> 6 h -> 24 h) and no longer counts toward the k=2 3-failure lane hold; (4) short-Icon DQS sells at most 10 copies per action (live 17:26:46 ET sold 30 at once; David Dec 26: small paced chunks); (5) a targeted cancel whose row cannot be matched 1-to-1 three times in a row is not re-planned for 24 h (plain|3471703 retried every 10 min, backoff x48+; nothing is ever clicked on an ambiguous row).
 // v17.5.4 (Dec 30 2026): David 6:00 PM ET "Keep 3 second-copy slots and allow bidding down to 1.10 pts/orb" - (1) second-copy (k=2) Legendary Icons bid top + 1 up to 2,606o (1.10/o of 2,867 pts; was 2,389o at 1.20/o) on every k=2 plan / place / reprice / cancel / HUD / diag path (other lanes' floors unchanged); (2) k=2 pricing and ranking use the leg-icon book-wide competing top (live: 2,500o on every print, absent from the bids map) unless a fresh print ladder says otherwise; (3) k=2 print holds from the old 2,389o cap released once when the new cap clears them; (4) k=2 ranked by pts/orb, then 72 h sales; (5) extra-Icon allowance 15,000 -> 16,000o (7 + 3 Icons at ~2,510o); (6) no Standard -> k=2 Icon rotation unless the k=2 candidate is realistically placeable; (7) k=2 readiness diag shows the new cap and the book-wide top.
@@ -66,7 +67,7 @@
   if (window.__gdOpenerRunning) return;
   window.__gdOpenerRunning = true;
 
-  const VERSION = '17.6.0';
+  const VERSION = '17.6.1';
   const HUD_ID = 'gdao-v15-hud';
   const SOURCE_URL = 'https://raw.githubusercontent.com/8htysix/k7q2-notes/main/main.user.js';
 
@@ -3037,6 +3038,18 @@ function gdStateHardening(env) {
     const cash = Math.floor(S.wallet.balance || 0) - heldBidsNotInBalance();
     return S.openOrders.some((o) => o && o.short === true && cash < (Number(o.price) || 0));
   }
+  // v17.6.1: buy orders are not escrowed (an open order spends nothing until it fills), so a short Icon must not keep a cheap
+  // targeted Standard or a k=2 Icon out of an empty slot. True when the largest open order is itself short (cash below it).
+  function v1761LargestOpenShort() {
+    const cash = Math.floor(S.wallet.balance || 0) - heldBidsNotInBalance();
+    let big = null;
+    for (const o of S.openOrders) {
+      if (!o) continue;
+      const q = Math.max(1, Number(o.qty) || 1), f = Math.max(0, Number(o.filled) || 0);
+      if (q - f > 0 && (!big || (Number(o.price) || 0) > (Number(big.price) || 0))) big = o;
+    }
+    return !!big && big.short === true && cash < (Number(big.price) || 0);
+  }
   
 
   function cashSpendable() {
@@ -3870,7 +3883,29 @@ function gdStateHardening(env) {
   function premiumReserve(now, minus) {
     let prem = 0;
     for (const o of S.openOrders) if (o && o !== minus && isPremiumOrder(o)) prem++;
-    return Math.max(0, premiumWanted(now) - prem);
+    const r = Math.max(0, premiumWanted(now) - prem);
+    // v17.6.1: while a short order blocks, a premium slot kept for an Icon / generic that cannot be placed now (cash below its bid,
+    // short-order block, wallet floor) goes to a targeted Standard instead of sitting empty; it stays reserved while any premium placement can go in.
+    if (r > 0 && shortOrderBlocks() && !v1761PremiumPlaceableNow(now)) return 0;
+    return r;
+  }
+  let _v1761PremBusy = false;
+  function v1761PremiumPlaceableNow(now) {
+    if (_v1761PremBusy) return true;
+    _v1761PremBusy = true;
+    try {
+      const t = Number(now) || Date.now(), cash = v16Cash();
+      const bs = buildStreams(t);
+      for (const s of bs.streams) {
+        if (!s || s.order || !isPremiumStream(s)) continue;
+        if (v17IsK1IconStream(s)) { if (streamPlaceable(s, t) && v175K1OkNoSlot(s, t) && cash >= s.bid) return true; continue; }
+        if (s.mode === 'generic' && streamPlaceable(s, t) && orderAffordable(s.bid) && !v17CheapPaused(s, t)) return true;
+      }
+      for (const s of v17LaneStreams(t)) {
+        if (s && s.v17k2 === true && streamPlaceable(s, t) && !v175K2FundWhy(s.bid)) return true;
+      }
+      return false;
+    } catch (_) { return true; } finally { _v1761PremBusy = false; }
   }
   // Physical free slots for a placement right now (minus: an open order about to be cancelled; overflow: an em-leg-std placement).
   function slotRoom(premium, now, minus, overflow) {
@@ -4065,14 +4100,14 @@ function gdStateHardening(env) {
     S.obs.lastSlotAt = now;
     const dt = last > 0 ? Math.max(0, Math.min(120000, now - last)) : 0;
     const shortN = S.openOrders.filter((o) => o && o.short === true).length;
-    if (S.openOrders.length - shortN >= effectiveMaxOpen(now)) S.obs.slot4Samples++;
-    if (S.openOrders.length - shortN >= FISH_PROVEN_OPEN) S.obs.slot48Samples = (Number(S.obs.slot48Samples) || 0) + 1;   // v17.6.0: 48-slot uptime kept comparable
+    if (S.openOrders.length >= effectiveMaxOpen(now)) S.obs.slot4Samples++;   // v17.6.1: every open order counts, short ones included
+    if (S.openOrders.length >= FISH_PROVEN_OPEN) S.obs.slot48Samples = (Number(S.obs.slot48Samples) || 0) + 1;   // v17.6.0: 48-slot uptime kept comparable
     if (S.openOrders.length - shortN >= baseOpenCap(now)) S.obs.slotBaseSamples = (Number(S.obs.slotBaseSamples) || 0) + 1;   // v16.2.0: 20-slot uptime kept comparable
     if (S.openOrders.length - shortN >= Math.min(OPEN_CAP_PROBE_AT, effectiveMaxOpen(now))) S.obs.slot26Samples = (Number(S.obs.slot26Samples) || 0) + 1;   // v16.4.0: 32-slot uptime (the previous cap; obs key name kept so a v16.3.0 rollback reads it)
     { const live = S.openOrders.length - shortN;   // v16.4.0 (Diag): live (non-short) max today + peak since this version booted
       if (live > (Number(S.day.liveMax) || 0)) S.day.liveMax = live;
       if (!S.obs.livePeak || typeof S.obs.livePeak !== 'object' || S.obs.livePeak.v !== VERSION) S.obs.livePeak = { v: VERSION, n: 0, at: now };
-      if (live > (Number(S.obs.livePeak.n) || 0)) { S.obs.livePeak.n = live; S.obs.livePeak.at = now; } }
+      if (S.openOrders.length > (Number(S.obs.livePeak.n) || 0)) { S.obs.livePeak.n = S.openOrders.length; S.obs.livePeak.at = now; } }   // v17.6.1: peak since deploy counts every open order
     if (!(dt > 0)) return;
     if (shortN) { S.day.shortMs = (Number(S.day.shortMs) || 0) + dt * shortN; }
     const dk = etDayKey(now);
@@ -9440,7 +9475,7 @@ function gdStateHardening(env) {
         const ph = Object.keys(S.quar || {}).filter((k) => k.startsWith('orderfail:print:') && isQuarantined(k, now));
         const capped = BUY_BUCKETS.filter((b) => b.targetedMax > 0).map((b) => b.id + ' ' + S.openOrders.filter((o) => isTargetedOrder(o) && orderMatchesBucket(o, b)).length + '/' + (emlsIsStd(b) ? emLegStdMod().stdCapFor(now) : b.targetedMax));
         L.push('   cancel backoff ' + (held.length ? held.slice(0, 6).map(([id, e]) => id.slice(0, 8) + ' x' + e.n + ' until ' + diagTs(e.next)).join(', ') : 'none') + ' | generic cut ' + GENERIC_CUT_IDS.join(',') + ' (open generic ' + cutOpen + ') | targeted caps ' + (capped.join(', ') || 'none') + ' | print holds ' + ph.length + (ph.length ? ' [' + ph.slice(0, 4).map((k) => k.slice(16)).join(', ') + ']' : '')); }
-      L.push('   short now ' + shortN + v164ShortDetail(now) + ' / short-minutes today ' + Math.round((Number(S.day.shortMs) || 0) / 60000) + ' (short orders count as listed slots, never open selling; uptime counts live non-short only)');
+      L.push('   short now ' + shortN + v164ShortDetail(now) + ' / short-minutes today ' + Math.round((Number(S.day.shortMs) || 0) / 60000) + ' (short orders count as listed slots, never open selling; cap uptime, 48-slot uptime and peak since deploy count every open order; 32- / 20-slot uptime and live max today count live non-short only)');
       try { L.push(v174ClosureLine()); } catch (e) { L.push('   closures today: unreadable: ' + String(e && e.message || e)); }
       { const v = obsList('vanish', 20); const e = v[v.length - 1];
         L.push('   book vanish records (Orders read lost >= ' + V161_VANISH_MIN + ' open orders, no script cancel) ' + v.length + (e ? ' | last ' + diagTs(e.at) + ' ET ' + e.before + ' -> ' + e.after + ' open (gone ' + e.gone + ': filled ' + e.filled + ', cancelled ' + e.cancelled + ', other ' + e.other + ', not in closed ' + e.missing + ') bal ' + e.bal + ' pend ' + e.pend + ' | ' + e.items.join(', ') : '')); }
@@ -15344,15 +15379,16 @@ async function executeAuctionSnipe(cand) {
     if (!v1751IsCheapStd(x)) return 'not a targeted Legendary Standard <= ' + V163_CHEAP_COVER_MAX + 'o';
     const b = Math.round(Number(x.bid) || 0);
     if (!(S.wallet && Number(S.wallet.balance) > 0)) return 'wallet unknown';
-    if (shortOrderBlocks()) return 'short order blocks';
-    if (v17CheapPaused(x, t)) return 'wallet floor ' + v17WalletFloor(t) + 'o';
+    // v17.6.1: a short Icon no longer blocks a targeted Standard <= 250o (it spends nothing until filled); cash >= its own bid below.
+    if (v17CheapPaused(x, t) && !(v1751IsCheapStd(x) && shortOrderBlocks())) return 'wallet floor ' + v17WalletFloor(t) + 'o';
     try { if (v1755DrainFirst(t)) return 'regen pinned - surplus drain first'; } catch (_) { /* fall through */ }
     try { v1751PruneAllow(t); } catch (_) { /* state rebuilt on next write */ }
     const used = v1751StdAllowRaw();
     if (used + b > V1751_STD_ALLOW_MAX) return 'Standard allowance ' + used + 'o + ' + b + 'o > ' + V1751_STD_ALLOW_MAX + 'o';
     const st = v16FundState();
     const single = Math.max(b, Number(st.largestOpen) || 0);   // line 1: the next single fill stays payable now
-    if (st.cash < single) return 'cash ' + st.cash + 'o < largest single fill ' + single + 'o';
+    if (st.cash < b) return 'cash ' + st.cash + 'o < this Standard ' + b + 'o';   // v17.6.1: own price always payable
+    if (st.cash < single && !(shortOrderBlocks() && v1761LargestOpenShort())) return 'cash ' + st.cash + 'o < largest single fill ' + single + 'o';   // v17.6.1: a short largest order no longer holds a Standard
     const rawAdd = Math.max(0, Math.min(b, V176_STD_RAW_IN_CAP - used));   // v17.6.0: allowance orbs past the first 2,500o stay outside the raw cap (bounded by the 14,000o allowance)
     if ((Number(st.committedRaw) || 0) + rawAdd > v16RawCommitCap(st.cash)) return 'hard cap: open orders ' + st.committedRaw + 'o + this ' + rawAdd + 'o > cash ' + st.cash + 'o + ' + V161_COVER_AHEAD_MAX + 'o';
     return '';
@@ -15421,8 +15457,7 @@ async function executeAuctionSnipe(cand) {
     if (cash < b) return 'cash ' + cash + 'o < bid ' + b + 'o';
     { let k2n = 0; try { k2n = v17IconOrders().k2.length; } catch (_) { k2n = 0; }
       if (k2n >= V176_K2_BASE && (Number(S.wallet.regen) || 0) < FUND_HIGH_AT_REGEN) return 'k=2 slots ' + (V176_K2_BASE + 1) + '-' + V171_K2_SLOTS + ' only while regen >= ' + FUND_HIGH_AT_REGEN + ' (regen ' + Math.round(Number(S.wallet.regen) || 0) + ')'; }   // v17.6.0
-    const si = v17ShortIconNeed();
-    if (si) return 'first-copy Icon ' + si.price + 'o is short (k=1 first)';
+    // v17.6.1: a short first-copy Icon no longer blocks a k=2 Icon (orders spend nothing until filled; cash >= bid above; k=1 keeps priority).
     return v175IconExtraWhy(b);
   }
   // k=2 Icon slots the premium reserve keeps: open k=2 + placeable funded candidates, at most the lane target (memo 20 s).
