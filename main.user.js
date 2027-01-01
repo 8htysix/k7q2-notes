@@ -1,7 +1,8 @@
 // ==UserScript==
 // @name         GD Gacha - Auto Opener (Points + Signed)
 // @namespace    http://tampermonkey.net/
-// @version      17.6.1
+// @version      17.6.2
+// v17.6.2 (Jan 1 2027): nightly fixes from live v17.6.1 (Dec 31 16:21 - Jan 1 02:08 ET) - (1) v17.6.1 let a short first-copy Icon stop pausing targeted Legendary Standards <= 250o in the planner / ranker / allowance, but executePlaceOrder still applied the v17.6.0 wallet-floor pause (paused exactly while a first-copy Icon is short), so the decided Standard was refused every tick ('wallet floor: cheap placement paused' x20 since the 00:47 boot; place_order em-leg-std @154o decided 4x 00:50-00:54 with no placement while 23 slots sat empty; 1x at 16:51 Dec 31): the wallet floor now never holds a cheap targeted Standard (one rule in v17CheapPaused, read by plan, rank, allowance and execute); it still needs cash >= its own bid, the allowance, line 1 and the raw hard cap; the v17.5 lanes also check the pause when ranked; (2) a search hit that the By list already auto-selected is no longer pressed again (a second press cleared the opened level: 'opened level not shown in 5 s', title '-', picker 0, 7 of 9 DOM misses 16:22-16:51); if the opened level still is not shown and the hit reads unselected, it is pressed once more before the 30 min print hold; (3) HUD/diag live total no longer counts a buy-order fill twice when the Collection read already holding the filled copy lands before the Orders read credits it (placement copy# known, or the site fill time before that read) - display only; (4) Book Probe circuit breaker: after 4 probe failures in a row across buckets with no success, probes pause 10 min (one probe per 10 min until one succeeds) instead of one failing probe every ~20 s (live 00:56-01:06: 11 failures in 10 min).
 // v17.6.1 (Dec 31 2026): hotfix from live v17.6.0 2:57-3:27 PM ET (all 9 open Legendary Icon orders short, cash 1,353-2,252o < their 2,403-3,001o prices; book stuck at 45/48, outbid-cancelled targeted Standards never re-placed, cap step 48 -> 60 never reachable) - (1) a short Icon no longer blocks placing or re-bidding a targeted E/M / H/I Legendary Standard <= 250o (>= 1.00/o): the Standard allowance skips the short-order block, the wallet-floor pause while a first-copy Icon is short, and line 1 'cash < largest single fill' when that largest fill is a short order; it still needs cash >= its own bid, the fresh #1 checks, the Standard allowance and the raw hard cap (cash + 22,000o); (2) a short first-copy Icon no longer blocks a k=2 Icon, which still needs cash >= its own bid (k=1 keeps placement priority); other cheap lanes keep the short-order block and the wallet floor; (3) while a short order blocks, a premium slot reserved for an Icon / generic premium placement that cannot be placed now is lent to targeted Standards (kept reserved whenever a premium placement can go in); (4) the current-cap / 48-slot uptime and 'peak since deploy' count every open order, short ones included; the cap step-up already counts every listed open order, short ones included (unchanged, tested).
 // v17.6.0 (Dec 31 2026): David 12:43-12:44 PM ET "open up the buy order cap ... with second copies in the mix and the floor lowered to 1.1 pts/orb" / "we can probably go 100+" - (1) open-order ceiling 48 -> 120, reached in steps 48 -> 60 -> 80 -> 100 -> 120: a step needs a clean Orders read (shape guard normal, every accepted placement listed) showing the current level open and >= 15 min at it; an open-order-limit rejection freezes the cap at the count the server accepted (7 d), any other unexpected rejection at a new count at the highest verified count (24 h), and an accepted order the Orders read still does not list after 10 min (a cut-off list) just below the rows it shows (7 d); persisted, shown in Copy Diag [v17.6 cap]; (2) placements above 48 paced: 60-150 s apart, <= 20 per hour; (3) k=2 Icons up to 10 (k=1 7 first, Icons combined <= 17, never a third copy), k=2 slots 4-10 only placed while regen >= 4,200; extra-Icon allowance 16,000 -> 34,000o; (4) cheap-Standard (<= 250o, >= 1.00/o) allowance 2,500 -> 14,000o raw, only the first 2,500o of it counts in the cash + 22,000 raw cap and the drain view; (5) David 1:20 PM ET: panel capped at 80vh with a scrolling body, pinned header Expand/Collapse button, collapsible sections (Open buy orders start collapsed, 12 rows + Show all), state kept in localStorage; (5b) David 1:05 PM ET: k=2 Icon floor 1.10 -> 1.00/o (cap 2,867o, still top + 1) on every k=2 path; targeted E/M Legendary Standards fill the new slots generously: no seller-tape requirement (plan or placement), no harvest pool-size cap, zero-copy levels not core-only, cheap Standards wait for the wallet only while a first-copy Icon is short (250o cap and fresh #1 check kept), allowance 24,000o; (6) the Orders read stays the site's own single /api/market/mine read (no page / next / total in the site bundle; the Buy orders table renders every row) - 50 / 100 row shape guard and the cancel scan (scroll / pager / bottom) unchanged.
 // v17.5.5 (Dec 31 2026): nightly deep dive on 24 h live data (v17.5.0-v17.5.4) - (1) the 'surplus drain first' hold on extra Icons / k=2 / the Standard allowance applies only while the Surplus Drain has a listing to buy or a rescan due (live 18:44-19:11 ET: Cap Guard + drain 'best none' left the 3rd k=2 slot and the Std->k=2 rotation idle); (2) a targeted Icon whose Icon version reads 'None for sale' in the picker is held 24 h and never counts toward the k=1 bucket / k=2 lane failure runs (Uprise, Clarity); (3) an exact-search miss holds its print (30 min -> 6 h -> 24 h) and no longer counts toward the k=2 3-failure lane hold; (4) short-Icon DQS sells at most 10 copies per action (live 17:26:46 ET sold 30 at once; David Dec 26: small paced chunks); (5) a targeted cancel whose row cannot be matched 1-to-1 three times in a row is not re-planned for 24 h (plain|3471703 retried every 10 min, backoff x48+; nothing is ever clicked on an ambiguous row).
@@ -67,7 +68,7 @@
   if (window.__gdOpenerRunning) return;
   window.__gdOpenerRunning = true;
 
-  const VERSION = '17.6.1';
+  const VERSION = '17.6.2';
   const HUD_ID = 'gdao-v15-hud';
   const SOURCE_URL = 'https://raw.githubusercontent.com/8htysix/k7q2-notes/main/main.user.js';
 
@@ -137,6 +138,7 @@
   const V1752_ROT_UNKNOWN_AGE_MS = 24 * 3600000;   // v17.5.2: a Standard with no seller tape may be rotated for an Icon after 24 h unfilled
   const V1751_STD_ALLOW_MAX = 24000;   // v17.6.0: 2,500 -> 24,000o (~100 Standards at 154-250o; first 2,500o in the raw cap)
   const V1751_STD_ALLOW_MAX_V1751 = 2500;             // v17.5.1: raw orbs of targeted Legendary Standards <= 250o kept outside the coverage line (raw hard cap unchanged)
+  const V1762_PROBE_RUN = 4, V1762_PROBE_PAUSE_MS = 10 * 60000;   // v17.6.2: Book Probe circuit breaker (4 failures in a row -> 10 min)
   const V1753_OPEN_WAIT_MS = 5000, V1753_PICK_WAIT_MS = 2500, V1753_VER_WAIT_MS = 4000;   // v17.5.3: opened-level title / picker render / version applied waits (DOM reads only)
   const V1753_K2_RUN_N = 3, V1753_K2_HOLD_MS = 15 * 60000, V1753_K2_PF_HOLDS = [30 * 60000, 2 * 3600000, 6 * 3600000], V1753_K2_PF_MEM_MS = 24 * 3600000;   // v17.5.3: k=2-only failure run / print backoff
   const V1753_TOPCAP_LONG = [2 * 3600000, 6 * 3600000, 24 * 3600000], V1753_LADDER_MEM_MS = 24 * 3600000;   // v17.5.3: k=2 Icon / targeted Standard rival-above-cap backoff; k=2 ranking ladder memory
@@ -1372,6 +1374,22 @@ function gdStateHardening(env) {
     const filledNow = Math.max(0, Math.floor(Number(o.filled) || 0));
     return Math.max(1, printOwnedN(pc.card) - filledNow + 1) + fb;
   }
+  // v17.6.2: true when the last complete Collection read (ptsNow) already holds these k filled copies, so the live total must not
+  // add them again (live Dec 31 16:43: +4,055 over the Collection read until the next read). Placement copy# known and the print
+  // count already at it, else the site's fill time >= 30 s before that read. Display / day-pace only; no decision reads it.
+  function v1762FillInCollection(o, c0, k) {
+    try {
+      const colAt = Number(S.v1762ColAnchorAt) || 0;
+      if (!(colAt > 0) || S.colPartial === true) return false;
+      const pc = orderPrintCard(o);
+      const rec = placeCopyMap()[String(o && o.item)];
+      const created = Date.parse(o.createdAt || o.created || '');
+      const fresh = rec && Number(rec.c) >= 1 && !(Number.isFinite(created) && Number(rec.at) < created - 120000);
+      if (pc && !pc.anyPrint && fresh) return printOwnedN(pc.card) >= c0 + Math.max(1, k) - 1;
+      const at = Date.parse(o.lastFillAt || '') || Date.parse(o.closedAt || '') || 0;
+      return at > 0 && at <= colAt - 30000;
+    } catch (_) { return false; }
+  }
   // Raw points of k fills that follow filledBefore fills of this order.
   function orderFillPts(o, filledBefore, k) {
     try {
@@ -1437,7 +1455,9 @@ function gdStateHardening(env) {
           day.orderFills = (Number(day.orderFills) || 0) + k;
           const c0 = fillCopyStart(o, base);
           const addPts = orderFillPts(o, base, k);
+          const inCol = v1762FillInCollection(o, c0, k);
           day.orderPts = ledgerPts((Number(day.orderPts) || 0) + addPts);
+          if (inCol && day.ptsNow !== null && day.ptsNow !== undefined) day.buyPtsAtCol = Math.min(dayBuyPts(), Math.max(0, Number(day.buyPtsAtCol) || 0) + addPts);   // v17.6.2: already inside ptsNow
           if (!day.fillCopies || typeof day.fillCopies !== 'object') day.fillCopies = { c1: 0, c2: 0, c3: 0 };
           for (let i = 0; i < k; i++) { const ci = c0 + i; day.fillCopies[ci <= 1 ? 'c1' : ci === 2 ? 'c2' : 'c3']++; }
           changed = true;
@@ -1728,6 +1748,7 @@ function gdStateHardening(env) {
       log('day start anchored at ' + d.ptsStart + ' (complete Collection read, minus today\'s buys / plus today\'s sell losses)');
     }
     d.ptsNow = score;
+    S.v1762ColAnchorAt = Date.now();   // v17.6.2: time of the Collection read behind ptsNow (memory only)
     d.buyPtsAtCol = dayBuyPts();
     d.sellLossAtCol = Math.max(0, (Number(d.dqsLoss) || 0) + (Number(d.sboLoss) || 0));
     saveDay();
@@ -4062,7 +4083,7 @@ function gdStateHardening(env) {
     const base = pl.D.filter((s) => streamPlaceable(s, now)).map((s) => Object.assign(oppOf(s), { premium: isPremiumStream(s), stdOverflow: isStdOverflowStream(s), probe: s.probe === true, affordable: (v17IsK1IconStream(s) ? v17IconPlaceOk(s, now) && v16Cash() >= s.bid : ((orderAffordable(s.bid) && !v17CheapPaused(s, now) && v172LowTierRoomOk(s)) || (v1751IsCheapStd(s) && !v1751StdAllowWhy(s, now)))) && slotRoomFor(s, now) > 0 }));
     // v17.1.0: k=2 Icon lane stays reachable while a base stream is affordable (v17.5.0: Phase A too, after k=1 and generic Holo / FA).
     base.sort((a, b) => ((b.mode === 'targeted' && b.bucket.id === 'leg-icon' && b.v17k2 !== true) ? 1 : 0) - ((a.mode === 'targeted' && a.bucket.id === 'leg-icon' && a.v17k2 !== true) ? 1 : 0));
-    const v17 = v17LaneStreams(now).filter((s) => streamPlaceable(s, now)).map((s) => Object.assign(oppOf(s), { premium: s.v17k2 === true, stdOverflow: isStdOverflowStream(s), v17k2: s.v17k2 === true, v17lane: s.v17lane, affordable: (s.v17k2 === true ? !v175K2FundWhy(s.bid) : orderAffordable(s.bid)) && slotRoom(s.v17k2 === true, now, undefined, isStdOverflowStream(s)) > 0 }));
+    const v17 = v17LaneStreams(now).filter((s) => streamPlaceable(s, now)).map((s) => Object.assign(oppOf(s), { premium: s.v17k2 === true, stdOverflow: isStdOverflowStream(s), v17k2: s.v17k2 === true, v17lane: s.v17lane, affordable: (s.v17k2 === true ? !v175K2FundWhy(s.bid) : orderAffordable(s.bid) && !v17CheapPaused(s, now)) && slotRoom(s.v17k2 === true, now, undefined, isStdOverflowStream(s)) > 0 }));
     const all = base.concat(v17);
     const pri = (x) => (x.mode === 'targeted' && x.bucket.id === 'leg-icon' ? (x.v17k2 === true ? 3.5 : (v172Tier(x) === 0 ? 0 : 3.4)) : x.bucket.id === 'em-leg-holo' || x.bucket.id === 'em-leg-fa' ? 2 : x.v17lane === 'stdk2' || x.v17lane === 'myth852' ? 5 : 3 + v172Tier(x));   // v17.2.0: 1.20-1.34/o after >= 1.35/o
     // v17.5.0: k=1 Icons (0 / 3.4) > generic Holo / FA (2) > >= 1.35/o Standards (3) > k=2 Icons (3.5) > 1.20-1.34/o (4) > 1.00-1.19/o Standards (5).
@@ -4397,6 +4418,7 @@ function gdStateHardening(env) {
   // v15.1.0: next bucket whose book is missing / stale and not cooling down after a failed probe.
   // Tier-1 first; Tier-2 only once every Tier-1 book is fresh (or cooling down). Active-order buckets use the short TTL.
   function nextBucketToProbe(now) {
+    if (v1762ProbeBreakerLeft(now) > 0) return null;   // v17.6.2
     for (const tier of [1, 2]) {
       for (let i = 0; i < BUY_BUCKETS.length; i++) {
         const b = BUY_BUCKETS[i];
@@ -5349,7 +5371,15 @@ function gdStateHardening(env) {
     const gen = S.openOrders.filter((o) => o && !isTargetedOrder(o) && orderMatchesBucket(o, bucket)).map((o) => Math.floor(Number(o.price) || 0));
     return (q) => gen.concat(S.openOrders.filter((o) => o && o.item && String(o.item) === String(q.item || '')).map((o) => Math.floor(Number(o.price) || 0)));
   }
+  // v17.6.2: 4 probe failures in a row (any buckets, no success between) pause every probe 10 min; each later failure before a
+  // success re-arms it (live 00:56-01:06 Jan 1: 11 failed probes in 10 min, one every ~20 s). Memory only.
+  function v1762ProbeBreakerLeft(now) {
+    const r = S.v1762ProbeRun, t = Number(now) || Date.now(), last = Number(r && r.last) || 0;
+    if (!r || (Number(r.n) || 0) < V1762_PROBE_RUN || last > t + 60000) return 0;   // clock stepped back: no pause
+    return Math.max(0, last + V1762_PROBE_PAUSE_MS - t);
+  }
   function probeFail(bucket, why, selMiss) {
+    { const r = S.v1762ProbeRun || (S.v1762ProbeRun = { n: 0, last: 0, trips: 0 }); r.n = (Number(r.n) || 0) + 1; r.last = Date.now(); if (r.n === V1762_PROBE_RUN) r.trips = (Number(r.trips) || 0) + 1; }
     const prev = S.books[bucket.id] && typeof S.books[bucket.id] === 'object' ? S.books[bucket.id] : { top: 0, at: 0 };
     const fails = (Number(prev.fails) || 0) + 1;
     S.books[bucket.id] = Object.assign({}, prev, { failAt: Date.now(), failWhy: String(why).slice(0, 160), fails });
@@ -5539,6 +5569,7 @@ function gdStateHardening(env) {
       const qual = recentFills.filter((f) => clearsQsAfterFee(bucket, f.p));
       const minFill = qual.length ? Math.min(...qual.map((f) => f.p)) : 0;
       S.obs.bookOk++;
+      if (S.v1762ProbeRun) S.v1762ProbeRun.n = 0;   // v17.6.2: breaker reset on success
       diagCount('probe', 'quotes', quotes.length);
       S.books[bucket.id] = { top, topRaw: ct.topRaw, maxTop, watchUntil: Number(prev.watchUntil) || 0, at: Date.now(), liquid, n: quotes.length, salesLt3, active: activePrints, browseRows: scan.rows, browseActive, sortedBySales, recentFills, minFill, liquidAt, misses, fails: 0, jit: Math.round((Math.random() * 4 - 2) * 60000),
         ownFills: Array.isArray(prev.ownFills) ? prev.ownFills : [], openLog: prev.openLog && typeof prev.openLog === 'object' ? prev.openLog : {} };
@@ -7290,6 +7321,11 @@ function gdStateHardening(env) {
       const livePn = () => buyPanel() || panel;
       const titleNow = () => { const t0 = livePn().querySelector('[class*="bo-title"] h2'); return t0 ? txt(t0).trim().toLowerCase() : ''; };
       if (titleNow() !== want) await waitFor(() => (titleNow() === want ? true : null), V1753_OPEN_WAIT_MS);
+      if (titleNow() !== want && !titleNow() && hit.el && hit.el.isConnected && !hitIsOn(hit.el)) {   // v17.6.2: nothing opened and the hit reads unselected - press it once more
+        S.obs.v1762HitRepress = (Number(S.obs.v1762HitRepress) || 0) + 1;
+        diagTrace('orders', 'targeted ' + name + ': opened level empty after ' + Math.round(V1753_OPEN_WAIT_MS / 1000) + ' s - search hit pressed once more');
+        if (await hpress(hit.el)) { await pace(800, 1400); if (titleNow() !== want) await waitFor(() => (titleNow() === want ? true : null), V1753_OPEN_WAIT_MS); }
+      }
       if (titleNow() !== want) {
         v1753NotePickerFail(opp, name, 'opened level not shown', v1753PickerState(livePn()));
         holdPrint30('opened level name mismatch (level not shown in 5 s)'); return false;
@@ -7438,20 +7474,26 @@ function gdStateHardening(env) {
   // (data-key, shown only for the selected level), else by a fresh item read. DOM reads only; an unresolved name still holds 6 h.
   const hitIsOn = (btn) => !!btn && [...(btn.classList || [])].some((c) => /(^|_)on(_|$)/.test(c));
   const panelLevelKey = (pn) => { const el = pn && pn.querySelector('[class*="bo-right"] [data-key]'); return el ? String(el.getAttribute('data-key') || '') : null; };
+  // v17.6.2: the By list auto-selects its first result; pressing an already-selected hit cleared the opened level (live 16:22-16:51
+  // Dec 31: title '-', picker 0). A selected hit is left as is (counts as pressed).
+  async function v1762PressHit(btn) {
+    if (hitIsOn(btn)) { S.obs.v1762HitKept = (Number(S.obs.v1762HitKept) || 0) + 1; return true; }
+    return hpress(btn);
+  }
   async function pickSearchHit(exact, opp, name, hitsNow) {
     const want = String(opp.targetKey);
     if (!exact.length) return { ok: false, why: 'exact search result count 0 for ' + name };
     if (exact.every((b) => hitKeyOf(b) !== null)) {
       const mine = exact.filter((b) => hitKeyOf(b) === want);
       if (mine.length !== 1) return { ok: false, hold: true, why: 'search hits for ' + name + ' do not name level ' + want + ' (' + exact.length + ' hits, ' + mine.length + ' with that id)' };
-      if (!(await hpress(mine[0]))) return { ok: false, why: 'search hit not pressed' };
+      if (!(await v1762PressHit(mine[0]))) return { ok: false, why: 'search hit not pressed' };
       await pace(800, 1400);
-      return { ok: true, by: exact.length > 1 ? 'level id' : 'single' };
+      return { ok: true, by: exact.length > 1 ? 'level id' : 'single', el: mine[0] };
     }
     if (exact.length === 1) {
-      if (!(await hpress(exact[0]))) return { ok: false, why: 'search hit not pressed' };
+      if (!(await v1762PressHit(exact[0]))) return { ok: false, why: 'search hit not pressed' };
       await pace(800, 1400);
-      return { ok: true, by: 'single' };
+      return { ok: true, by: 'single', el: exact[0] };
     }
     if (exact.length > 3) return { ok: false, hold: true, why: 'exact search result count ' + exact.length + ' for ' + name };
     const n = exact.length;
@@ -9496,7 +9538,7 @@ function gdStateHardening(env) {
     safe('BookProbe', () => {
       const bookPct = S.obs.bookChecks ? Math.round((100 * S.obs.bookOk) / S.obs.bookChecks) : 0;
       L.push('[Book Probe] runs ' + S.obs.bookChecks + ' | ok ' + S.obs.bookOk + ' (' + bookPct + '%) | failed ' + (S.obs.bookChecks - S.obs.bookOk) + ' | live quotes captured ' + diagC('probe', 'quotes') + ' | TTL ' + Math.round(cfg.bookTtlMs / 60000) + 'm');
-      L.push('   last failure: ' + (S.obs.lastProbeFail ? S.obs.lastProbeFail.bucket + ' — ' + S.obs.lastProbeFail.why + ' (' + diagAge(S.obs.lastProbeFail.at, now) + ')' : 'none') + ' | retry backoff 90s/3m/10m (Tier 2 with no open order: 30m after 4 fails, 60m after 6)');
+      L.push('   last failure: ' + (S.obs.lastProbeFail ? S.obs.lastProbeFail.bucket + ' — ' + S.obs.lastProbeFail.why + ' (' + diagAge(S.obs.lastProbeFail.at, now) + ')' : 'none') + ' | retry backoff 90s/3m/10m (Tier 2 with no open order: 30m after 4 fails, 60m after 6)' + ' | breaker ' + ((S.v1762ProbeRun && S.v1762ProbeRun.n) || 0) + '/' + V1762_PROBE_RUN + ' fails in a row, trips ' + ((S.v1762ProbeRun && S.v1762ProbeRun.trips) || 0) + (v1762ProbeBreakerLeft(now) > 0 ? ', paused ' + Math.ceil(v1762ProbeBreakerLeft(now) / 60000) + 'm' : '') + ' | search hits kept selected ' + (Number(S.obs.v1762HitKept) || 0) + ', re-pressed ' + (Number(S.obs.v1762HitRepress) || 0));
     });
     safe('Targeted', () => {
       const tb = bucketOptions(now).filter((x) => x.b.targeted);
@@ -14737,7 +14779,7 @@ async function executeAuctionSnipe(cand) {
     const cash = v16Cash();
     if (cash >= v17WalletFloor(now)) return false;
     if (x && x.bucket && x.bucket.id === 'leg-icon') return false;
-    if (v1751IsCheapStd(x)) { try { return !!v17ShortIconNeed(); } catch (_) { return true; } }   // v17.6.0: a cheap Standard (spends nothing until filled) waits only while a first-copy Icon is short
+    if (v1751IsCheapStd(x)) return false;   // v17.6.2: a cheap targeted Standard (spends nothing until filled) is never held by the wallet floor - v17.6.0 paused it only while a first-copy Icon was short, v17.6.1 waived that in plan / rank / allowance but not in executePlaceOrder
     return true;
   }
 
@@ -15380,7 +15422,7 @@ async function executeAuctionSnipe(cand) {
     const b = Math.round(Number(x.bid) || 0);
     if (!(S.wallet && Number(S.wallet.balance) > 0)) return 'wallet unknown';
     // v17.6.1: a short Icon no longer blocks a targeted Standard <= 250o (it spends nothing until filled); cash >= its own bid below.
-    if (v17CheapPaused(x, t) && !(v1751IsCheapStd(x) && shortOrderBlocks())) return 'wallet floor ' + v17WalletFloor(t) + 'o';
+    if (v17CheapPaused(x, t)) return 'wallet floor ' + v17WalletFloor(t) + 'o';
     try { if (v1755DrainFirst(t)) return 'regen pinned - surplus drain first'; } catch (_) { /* fall through */ }
     try { v1751PruneAllow(t); } catch (_) { /* state rebuilt on next write */ }
     const used = v1751StdAllowRaw();
